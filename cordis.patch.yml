@@ -1,0 +1,14 @@
+# Registers the External Agent preset and the host and client plugin.
+# Extends the workspace directory picker with SSH directories.
+# The profile's default preset and default model remain unchanged.
+- insert:
+    - id: preset-external-agent
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: external-agent
+        name: 'External Agent'
+        description: 'External agent session (routes automatically to local or mounted SSH remote hosts)'
+        order: 20
+        plugins: []
+    - id: dsh-multi-agent
+      name: 'dsh-multi-agent'

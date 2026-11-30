@@ -1,0 +1,75 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  id-token: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          registry-url: 'https://registry.npmjs.org'
+
+      - name: Verify client bundle and run tests
+        run: |
+          npm run check:client
+          npm test
+
+      - name: Pack release tarball and verify tag version
+        id: pack
+        shell: bash
+        run: |
+          PKG_NAME="$(node -p "JSON.parse(require('node:fs').readFileSync('package.json','utf8')).name")"
+          PKG_VERSION="$(node -p "JSON.parse(require('node:fs').readFileSync('package.json','utf8')).version")"
+          TAG_NAME="${GITHUB_REF_NAME}"
+          if [[ "${GITHUB_REF_TYPE}" == "tag" && "${TAG_NAME}" != "v${PKG_VERSION}" ]]; then
+            echo "Tag ${TAG_NAME} does not match package.json version v${PKG_VERSION}" >&2
+            exit 1
+          fi
+          if [[ "${GITHUB_REF_TYPE}" != "tag" ]]; then
+            TAG_NAME="v${PKG_VERSION}"
+          fi
+          TARBALL="$(npm pack --silent | tail -n 1)"
+          cp "${TARBALL}" "${PKG_NAME}.tgz"
+          sha256sum "${TARBALL}" "${PKG_NAME}.tgz" > SHA256SUMS.txt
+          echo "tag=${TAG_NAME}" >> "$GITHUB_OUTPUT"
+          echo "version=${PKG_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tarball=${TARBALL}" >> "$GITHUB_OUTPUT"
+          echo "alias_tarball=${PKG_NAME}.tgz" >> "$GITHUB_OUTPUT"
+
+      - name: Publish GitHub Release with prebuilt tarball
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          TAG="${{ steps.pack.outputs.tag }}"
+          TARBALL="${{ steps.pack.outputs.tarball }}"
+          ALIAS_TARBALL="${{ steps.pack.outputs.alias_tarball }}"
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" "${TARBALL}" "${ALIAS_TARBALL}" SHA256SUMS.txt --clobber
+          else
+            gh release create "${TAG}" "${TARBALL}" "${ALIAS_TARBALL}" SHA256SUMS.txt \
+              --title "${TAG}" \
+              --generate-notes
+          fi
+
+      - name: Publish to npm (when NPM_TOKEN secret is configured)
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        shell: bash
+        run: |
+          if [ -z "${NODE_AUTH_TOKEN:-}" ]; then
+            echo "NPM_TOKEN secret is not configured; skipping npm publish (GitHub Release tarball is already published)."
+            exit 0
+          fi
+          npm publish "${{ steps.pack.outputs.tarball }}" --access public --provenance

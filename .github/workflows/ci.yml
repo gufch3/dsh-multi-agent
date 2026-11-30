@@ -1,0 +1,47 @@
+name: CI
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            node-version: 20
+          - os: ubuntu-latest
+            node-version: 22
+          - os: windows-latest
+            node-version: 22
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+      - run: npm run check:client
+      - run: npm test
+      - name: Check npm package contents
+        if: matrix.os == 'ubuntu-latest' && matrix.node-version == 22
+        shell: bash
+        run: |
+          npm pack --dry-run --json | node --input-type=module -e '
+            import assert from "node:assert/strict";
+            import { readFileSync } from "node:fs";
+            const manifest = JSON.parse(readFileSync("package.json", "utf8"));
+            const stdin = Buffer.concat(await Array.fromAsync(process.stdin)).toString("utf8");
+            const [packed] = JSON.parse(stdin);
+            const files = packed.files.map(({ path }) => path);
+            const rootFiles = new Set(["package.json", ...manifest.files.filter(path => path !== "src")]);
+            for (const path of files) {
+              assert.ok(rootFiles.has(path) || path.startsWith("src/"), `Unexpected package file: ${path}`);
+              assert.doesNotMatch(path, /(^|\/)(scripts|test)(\/|$)|(^|\/)(TODO\.md|start-dsh-remote\.ps1)$/);
+            }
+            for (const path of [...rootFiles, "src/index.js", "src/client/settings-ui.js"]) {
+              assert.ok(files.includes(path), `Missing package file: ${path}`);
+            }
+          '

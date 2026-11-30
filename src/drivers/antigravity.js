@@ -1,0 +1,2390 @@
+import { AcpProcessClient, DEFAULT_ANTIGRAVITY_MODELS } from './acp-client.js';
+import { isAutoApprovePermission, isFullAccessPermission, resolveAcpModeForAgent } from '../permission-bridge.js';
+import { startHostClient } from '../subagent-bridge.js';
+import { MCP_TOOLS } from '../mcp-tools.js';
+import { prepareMainChatAttachments } from '../attachments-bridge.js';
+import {
+  askBridgeApproval,
+  askBridgeUserInput,
+  buildApprovalQuestionItem,
+  formatCompactAcpApprovalDetail,
+} from '../user-questions-bridge.js';
+import {
+  buildAcpToolEvent,
+  createTurnToolTracker,
+  formatPlainToolTrajectory,
+  normalizeToolStatus,
+  resolveAppendPluginRecord,
+} from '../tool-trajectory.js';
+
+export function isAskQuestionToolName(rawName = '') {
+  const n = String(rawName || '').trim().toLowerCase();
+  return n === 'ask_question' || n === 'ask_user_question' || n === 'request_user_input';
+}
+
+export function extractAcpAskQuestions(update) {
+  const input = update?.rawInput ?? update?.args;
+  if (!input || typeof input !== 'object') return [];
+  let raw = input.questions;
+  if (typeof raw === 'string') {
+    try {
+      raw = JSON.parse(raw);
+    } catch {
+      return [];
+    }
+  }
+  return Array.isArray(raw) ? raw : [];
+}
+
+/**
+ * Map Antigravity ACP `ask_question` items into DSH native `ctx.userQuestions.ask`
+ * `.strict()` schema (zero custom popup UI; 100% native DSH question card).
+ */
+export function mapAcpQuestionsToDsh(rawQuestions = []) {
+  const list = Array.isArray(rawQuestions) ? rawQuestions : [];
+  const validCount = list.filter((q) => q && typeof q === 'object' && String(q.question || '').trim()).length;
+  const seenIds = new Set();
+  const out = [];
+  for (let idx = 0; idx < list.length; idx++) {
+    const q = list[idx];
+    if (!q || typeof q !== 'object') continue;
+    const questionText = String(q.question || '').trim();
+    if (!questionText) continue;
+    const rawOpts = Array.isArray(q.options) ? q.options : [];
+    const options = rawOpts
+      .map((opt) => {
+        if (typeof opt === 'string') {
+          const label = opt.trim();
+          return label ? { label } : null;
+        }
+        if (opt && typeof opt === 'object' && typeof opt.label === 'string' && opt.label.trim()) {
+          const desc = typeof opt.description === 'string' && opt.description.trim()
+            ? opt.description.trim()
+            : undefined;
+          return desc ? { label: opt.label.trim(), description: desc } : { label: opt.label.trim() };
+        }
+        return null;
+      })
+      .filter(Boolean);
+    const header = String(q.header || (validCount > 1 ? `Question ${out.length + 1}/${validCount}` : 'Confirmation')).trim();
+    const isMulti = Boolean(q.is_multi_select || q.multiSelect || q.multi_select);
+    const baseId = String(q.id || `acp-q-${out.length + 1}`).trim() || `acp-q-${out.length + 1}`;
+    let uniqueId = baseId;
+    let suffix = 2;
+    while (seenIds.has(uniqueId)) {
+      uniqueId = `${baseId}-${suffix++}`;
+    }
+    seenIds.add(uniqueId);
+    out.push({
+      id: uniqueId,
+      ...(header ? { header } : {}),
+      question: questionText,
+      ...(options.length > 0 ? { options } : {}),
+      ...(isMulti ? { multiSelect: true } : {}),
+    });
+  }
+  return out;
+}
+
+/**
+ * Format DSH native `userQuestions.ask` answer batch into a clear, unambiguous
+ * continuation prompt for `agy acp` (handles single- and multi-question batches).
+ */
+export function formatDshAnswersForAcp(dshQuestions = [], answerResult = null) {
+  const answers = Array.isArray(answerResult?.answers) ? answerResult.answers : [];
+  const byId = new Map();
+  for (const a of answers) {
+    if (a?.id) byId.set(String(a.id), a);
+  }
+
+  const resolved = dshQuestions.map((q, idx) => {
+    const ans = byId.get(String(q.id)) || answers[idx] || null;
+    const parts = [];
+    if (Array.isArray(ans?.selected)) {
+      for (const s of ans.selected) {
+        const clean = String(s || '').trim();
+        if (clean) parts.push(clean);
+      }
+    }
+    if (typeof ans?.custom === 'string' && ans.custom.trim()) {
+      parts.push(ans.custom.trim());
+    }
+    return {
+      question: q.question,
+      answerText: parts.length > 0 ? parts.join('；') : '（用户跳过此问题）',
+    };
+  });
+
+  if (resolved.length === 1) {
+    return resolved[0].answerText;
+  }
+  return resolved
+    .map((item, idx) => {
+      const qShort = item.question.length > 48 ? `${item.question.slice(0, 47)}…` : item.question;
+      return `Q${idx + 1} (${qShort}): ${item.answerText}`;
+    })
+    .join('\n');
+}
+
+export function formatQuestionsAsMarkdownFallback(dshQuestions = []) {
+  const blocks = [];
+  for (let i = 0; i < dshQuestions.length; i++) {
+    const q = dshQuestions[i];
+    const lines = [`**${dshQuestions.length > 1 ? `问题 ${i + 1}：` : ''}${q.question}**`];
+    if (Array.isArray(q.options) && q.options.length > 0) {
+      q.options.forEach((opt, idx) => {
+        lines.push(`${idx + 1}. ${opt.label}${opt.description ? ` — ${opt.description}` : ''}`);
+      });
+    }
+    blocks.push(lines.join('\n'));
+  }
+  return blocks.join('\n\n');
+}
+
+export const ANTIGRAVITY_PROVIDER_ID = 'antigravity';
+export const ANTIGRAVITY_PROVIDER_NAME = 'Antigravity';
+
+const BUILTIN_ACP_SLASH_COMMANDS = [
+  'plan',
+  'goal',
+  'compact',
+  'grill-me',
+  'learn',
+  'boost',
+  'schedule',
+  'browser',
+  'teamwork',
+  'swarm',
+  'run-workflow',
+];
+
+/**
+ * Prevent `agy acp`'s prompt-wide slash-command scanner from injecting workflow
+ * metadata (such as `<PLAN>` or `<SWARM>`) when `/plan` or other command names
+ * appear inside a read-only `/btw` question or quoted conversation transcript.
+ *
+ * Inserts a zero-width space (`\u200B`) after `/` for known command tokens only,
+ * leaving file paths (e.g. `/plan/notes.md`, `foo/plan`) untouched and staying
+ * completely transparent to the model.
+ */
+export function neutralizeSlashCommandsForBtw(text, extraCommands = []) {
+  if (!text || typeof text !== 'string') return text || '';
+  const names = new Set(BUILTIN_ACP_SLASH_COMMANDS);
+  for (const raw of extraCommands || []) {
+    const n = typeof raw === 'string'
+      ? raw.trim().toLowerCase()
+      : (typeof raw?.name === 'string' ? raw.name.trim().toLowerCase() : '');
+    if (n && /^[a-z][a-z0-9_-]*$/.test(n)) names.add(n);
+  }
+  const escaped = [...names]
+    .sort((a, b) => b.length - a.length)
+    .map((n) => n.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+  if (escaped.length === 0) return text;
+  const re = new RegExp(`(?<![A-Za-z0-9_.:/-])/(${escaped.join('|')})(?![A-Za-z0-9_/-])`, 'gi');
+  return text.replace(re, '/\u200B$1');
+}
+
+const EFFORT_ORDER = ['low', 'medium', 'high', 'xhigh', 'max'];
+const EFFORT_LABELS = {
+  low: 'Low',
+  medium: 'Medium',
+  high: 'High',
+  xhigh: 'XHigh',
+  max: 'Max',
+};
+
+export function parseEffortFromModel(m) {
+  const id = String(m?.modelId || '');
+  const match = id.match(/^(.*)-(low|medium|high|xhigh|max)$/);
+  if (!match) return { baseId: id, effort: null, baseName: m?.name || id };
+  const baseId = match[1];
+  const effort = match[2];
+  const baseName =
+    String(m?.name || baseId)
+      .replace(/\s*\((Low|Medium|High|XHigh|Extra|Max)\)\s*$/i, '')
+      .trim() || baseId;
+  return { baseId, effort, baseName };
+}
+
+export function buildGroupedCatalog(rawModels) {
+  const groups = new Map();
+  for (const m of rawModels || []) {
+    if (!m?.modelId) continue;
+    const { baseId, effort, baseName } = parseEffortFromModel(m);
+    if (!effort) {
+      groups.set(baseId, {
+        id: baseId,
+        name: m.name || baseId,
+        compositeByEffort: null,
+      });
+      continue;
+    }
+    let g = groups.get(baseId);
+    if (!g) {
+      g = { id: baseId, name: baseName, compositeByEffort: new Map() };
+      groups.set(baseId, g);
+    }
+    g.compositeByEffort.set(effort, m.modelId);
+  }
+
+  const result = [];
+  for (const g of groups.values()) {
+    if (g.compositeByEffort && g.compositeByEffort.size > 1) {
+      const sortedEfforts = [...g.compositeByEffort.keys()].sort(
+        (a, b) => EFFORT_ORDER.indexOf(a) - EFFORT_ORDER.indexOf(b)
+      );
+      const defaultEffort = sortedEfforts.includes('high')
+        ? 'high'
+        : sortedEfforts[sortedEfforts.length - 1];
+      result.push({
+        id: g.id,
+        name: g.name,
+        efforts: sortedEfforts.map((eid) => ({ id: eid, name: EFFORT_LABELS[eid] || eid })),
+        defaultEffort,
+        compositeByEffort: g.compositeByEffort,
+      });
+    } else if (g.compositeByEffort && g.compositeByEffort.size === 1) {
+      const [[onlyEffort, onlyComposite]] = [...g.compositeByEffort.entries()];
+      result.push({
+        id: onlyComposite,
+        name: `${g.name} (${EFFORT_LABELS[onlyEffort] || onlyEffort})`,
+        efforts: null,
+        defaultEffort: undefined,
+        compositeByEffort: null,
+      });
+    } else {
+      result.push({
+        id: g.id,
+        name: g.name,
+        efforts: null,
+        defaultEffort: undefined,
+        compositeByEffort: null,
+      });
+    }
+  }
+  return result;
+}
+
+export function extractLatestUserPrompt(messages = []) {
+  let lastAssistantIdx = -1;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (messages[i]?.role === 'assistant') {
+      lastAssistantIdx = i;
+      break;
+    }
+  }
+  const trailing = messages.slice(lastAssistantIdx + 1);
+  const parts = [];
+  for (const m of trailing) {
+    if (m?.role !== 'user') continue;
+    const srcKind = String(m.source?.kind || '');
+    if (srcKind === 'runtime-context' || srcKind.startsWith('plugin:')) continue;
+    if (typeof m.content === 'string') {
+      if (m.content.trim()) parts.push(m.content);
+    } else if (Array.isArray(m.content)) {
+      for (const block of m.content) {
+        if (block?.type === 'text' && block.text) parts.push(block.text);
+        else if (block?.type === 'file' && block.attachment?.path) {
+          parts.push(`[Attached file: ${block.attachment.path}]`);
+        }
+      }
+    }
+  }
+  if (parts.length > 0) return parts.join('\n\n');
+
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i];
+    const srcKind = String(m?.source?.kind || '');
+    if (m?.role === 'user' && srcKind !== 'runtime-context' && !srcKind.startsWith('plugin:')) {
+      if (typeof m.content === 'string') return m.content;
+      if (Array.isArray(m.content)) {
+        const t = m.content.filter((b) => b?.type === 'text').map((b) => b.text).join('\n');
+        if (t) return t;
+      }
+    }
+  }
+  return '';
+}
+
+/**
+ * Extract prior seeded conversation turns (before the latest user message) when
+ * a forked/promoted standalone session runs its first turn on a fresh backend session.
+ */
+export function extractPriorMessagesTranscript(messages = [], maxChars = 16000) {
+  if (!Array.isArray(messages) || messages.length === 0) return '';
+  let lastAssistantIdx = -1;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (messages[i]?.role === 'assistant') {
+      lastAssistantIdx = i;
+      break;
+    }
+  }
+  if (lastAssistantIdx < 0) return '';
+
+  const prior = messages.slice(0, lastAssistantIdx + 1);
+  const entries = [];
+  for (const m of prior) {
+    if (!m || (m.role !== 'user' && m.role !== 'assistant')) continue;
+    const srcKind = String(m.source?.kind || '');
+    if (srcKind === 'runtime-context' || srcKind.startsWith('plugin:')) continue;
+    let txt = '';
+    if (typeof m.content === 'string') {
+      txt = m.content;
+    } else if (Array.isArray(m.content)) {
+      txt = m.content
+        .filter((b) => b?.type === 'text' && b.text)
+        .map((b) => b.text)
+        .join('\n');
+    }
+    txt = txt.trim();
+    if (!txt) continue;
+    entries.push(`[${m.role === 'user' ? 'User' : 'Assistant'}]\n${txt.slice(0, 2500)}`);
+  }
+  if (entries.length === 0) return '';
+
+  const picked = [];
+  let total = 0;
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const piece = entries[i];
+    if (total + piece.length > maxChars && picked.length > 0) break;
+    picked.unshift(piece);
+    total += piece.length + 2;
+  }
+  return picked.join('\n\n');
+}
+
+function truncateInline(text, maxLen = 200) {
+  const clean = String(text || '').replace(/\s+/g, ' ').trim();
+  if (!clean) return '';
+  return clean.length > maxLen ? `${clean.slice(0, maxLen - 1)}…` : clean;
+}
+
+function extractToolTarget(update) {
+  if (Array.isArray(update?.locations) && update.locations.length > 0) {
+    const first = update.locations[0];
+    if (typeof first?.path === 'string' && first.path.trim()) {
+      const lineSuffix = typeof first.line === 'number' ? `:${first.line}` : '';
+      return truncateInline(`${first.path.trim()}${lineSuffix}`, 140);
+    }
+  }
+
+  const input = update?.rawInput ?? update?.args;
+  if (input && typeof input === 'object') {
+    const targetKeys = [
+      'command',
+      'CommandLine',
+      'cmd',
+      'path',
+      'file_path',
+      'filePath',
+      'AbsolutePath',
+      'TargetFile',
+      'SearchPath',
+      'DirectoryPath',
+      'url',
+      'Url',
+      'query',
+      'Query',
+    ];
+    for (const k of targetKeys) {
+      if (typeof input[k] === 'string' && input[k].trim()) {
+        return truncateInline(input[k], 140);
+      }
+    }
+  }
+
+  if (typeof update?.title === 'string' && update.title.trim()) {
+    return truncateInline(update.title, 140);
+  }
+  return '';
+}
+
+function extractToolResultSnippet(update) {
+  if (update?.error) {
+    const errText = typeof update.error === 'string'
+      ? update.error
+      : update.error.message || JSON.stringify(update.error);
+    return truncateInline(errText, 220);
+  }
+
+  if (Array.isArray(update?.content)) {
+    const texts = [];
+    for (const item of update.content) {
+      if (!item) continue;
+      if (item.type === 'text' && item.text) texts.push(item.text);
+      else if (item.type === 'content' && item.content?.type === 'text' && item.content.text) {
+        texts.push(item.content.text);
+      } else if (item.type === 'diff' && item.path) {
+        texts.push(`diff ${item.path}`);
+      }
+    }
+    if (texts.length > 0) return truncateInline(texts.join(' '), 220);
+  }
+
+  if (typeof update?.rawOutput === 'string' && update.rawOutput.trim()) {
+    return truncateInline(update.rawOutput, 220);
+  }
+  if (update?.rawOutput && typeof update.rawOutput === 'object') {
+    const candidate = update.rawOutput.error || update.rawOutput.stderr || update.rawOutput.message || update.rawOutput.stdout;
+    if (typeof candidate === 'string' && candidate.trim()) {
+      return truncateInline(candidate, 220);
+    }
+  }
+  return '';
+}
+
+/**
+ * Deterministic, protocol-only structured trajectory formatter (clean emoji-free fallback
+ * for `/btw` sidebar drawer and callers without a DSH session event log).
+ */
+export function formatToolTrajectoryEntry(update) {
+  return formatPlainToolTrajectory(buildAcpToolEvent(update));
+}
+
+export function formatToolApprovalDetail(toolCall) {
+  return formatCompactAcpApprovalDetail(toolCall).en;
+}
+
+export function extractPurposeTitle(messages = [], fallback = 'Antigravity 对话') {
+  const unwrapJsonText = (raw) => {
+    const s = String(raw || '').trim();
+    if (!s || (s[0] !== '[' && s[0] !== '{')) return s;
+    try {
+      const parsed = JSON.parse(s);
+      if (Array.isArray(parsed)) {
+        for (const item of parsed) {
+          const t = typeof item === 'string'
+            ? item
+            : (item?.text || item?.content || '');
+          if (typeof t === 'string' && t.trim()) return t.trim();
+        }
+      } else if (parsed && typeof parsed === 'object') {
+        const t = parsed.title || parsed.text || parsed.content || '';
+        if (typeof t === 'string' && t.trim()) return t.trim();
+      }
+    } catch {}
+    return s;
+  };
+
+  let title = '';
+  for (const m of messages) {
+    if (m?.role !== 'user') continue;
+    const txt =
+      typeof m.content === 'string'
+        ? m.content
+        : Array.isArray(m.content)
+          ? m.content.filter((b) => b?.type === 'text').map((b) => b.text).join('\n')
+          : '';
+    if (!txt) continue;
+    const lines = txt.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    const nonMeta = lines.filter((l) => !/^(Generate|Return|Output|Rules|Format|Title|System|<\/?)/i.test(l));
+    const rawCandidate = nonMeta[nonMeta.length - 1] || '';
+    const candidate = unwrapJsonText(rawCandidate).replace(/\s+/g, ' ').trim();
+    if (candidate && !/^Generate the session/i.test(candidate)) {
+      title = candidate.replace(/^["'`「『]+|["'`」』]+$/g, '').slice(0, 28);
+    }
+  }
+  return title || fallback;
+}
+
+class AsyncQueue {
+  constructor() {
+    this.items = [];
+    this.waiters = [];
+    this.done = false;
+  }
+  push(item) {
+    if (this.done) return;
+    if (this.waiters.length > 0) {
+      const resolve = this.waiters.shift();
+      resolve({ value: item, done: false });
+    } else {
+      this.items.push(item);
+    }
+  }
+  close() {
+    if (this.done) return;
+    this.done = true;
+    while (this.waiters.length > 0) {
+      const resolve = this.waiters.shift();
+      resolve({ value: undefined, done: true });
+    }
+  }
+  async *[Symbol.asyncIterator]() {
+    while (true) {
+      if (this.items.length > 0) {
+        yield this.items.shift();
+        continue;
+      }
+      if (this.done) return;
+      const next = await new Promise((resolve) => this.waiters.push(resolve));
+      if (next.done) return;
+      yield next.value;
+    }
+  }
+}
+
+const READ_ONLY_BTW_TOOL_NAMES = new Set([
+  'read_file',
+  'view_file',
+  'view_file_outline',
+  'view_code_item',
+  'list_dir',
+  'find_by_name',
+  'grep_search',
+  'search_web',
+  'read_resource',
+  'list_resources',
+  'glob',
+  'grep',
+  'read',
+  'ls',
+]);
+
+const READ_ONLY_BTW_TOOL_KINDS = new Set(['read', 'search']);
+
+const TRUSTED_DSH_MCP_TOOL_RE = /^(?:mcp_dsh-subagents(?:_[0-9a-f]{8})?_|dsh-subagents(?:_[0-9a-f]{8})?\/)?(dsh_(?:list_targets|spawn_subagent|wait_subagent|send_subagent_message|list_subagents|schedule|job))$/i;
+const READ_ONLY_DSH_MCP_ACTIONS = new Set([
+  'dsh_list_targets',
+  'dsh_list_subagents',
+  'dsh_wait_subagent',
+]);
+const AUTO_APPROVE_DSH_MCP_ACTIONS = new Set([
+  'dsh_list_targets',
+  'dsh_spawn_subagent',
+  'dsh_wait_subagent',
+  'dsh_send_subagent_message',
+  'dsh_list_subagents',
+]);
+
+function readDshMcpSubAction(toolCallOrUpdate) {
+  let input = toolCallOrUpdate?.rawInput ?? toolCallOrUpdate?.args;
+  if (typeof input === 'string') {
+    try {
+      input = JSON.parse(input);
+    } catch {
+      return '';
+    }
+  }
+  return input && typeof input === 'object' ? String(input.action || '').trim().toLowerCase() : '';
+}
+
+/**
+ * Determine whether a trusted `dsh_*` MCP call is strictly read-only (safe in Plan Mode).
+ * Fail-Closed: missing or unrecognized `action` on `dsh_schedule` / `dsh_job` returns false.
+ */
+export function isReadOnlyDshMcpCall(trustedAction, toolCallOrUpdate) {
+  const act = String(trustedAction || '').trim().toLowerCase();
+  if (!act) return false;
+  if (READ_ONLY_DSH_MCP_ACTIONS.has(act)) return true;
+  const sub = readDshMcpSubAction(toolCallOrUpdate);
+  if (act === 'dsh_schedule') return sub === 'list';
+  if (act === 'dsh_job') return sub === 'list' || sub === 'output';
+  return false;
+}
+
+/**
+ * Determine whether a trusted `dsh_*` MCP call is safe to auto-approve in Standard mode.
+ * Explicitly returns false for `dsh_job(action='start')` and any missing/unknown `dsh_job`
+ * action (Fail-Closed) so arbitrary background shell scripts always prompt in Standard mode.
+ */
+export function isAutoApproveDshMcpCall(trustedAction, toolCallOrUpdate) {
+  const act = String(trustedAction || '').trim().toLowerCase();
+  if (!act) return false;
+  if (AUTO_APPROVE_DSH_MCP_ACTIONS.has(act)) return true;
+  return isReadOnlyDshMcpCall(act, toolCallOrUpdate);
+}
+
+/**
+ * Extract the trusted `dsh_*` MCP action strictly from structured `toolCall.name`.
+ * Never inspects free-form `toolCall.title` so shell commands or arbitrary tools
+ * cannot spoof a trusted DSH subagent tool name to bypass approval or Plan mode.
+ */
+export function extractTrustedDshMcpAction(toolCallOrUpdate) {
+  const rawName = String(toolCallOrUpdate?.name || '').trim();
+  if (!rawName) return '';
+  const m = rawName.match(TRUSTED_DSH_MCP_TOOL_RE);
+  return m ? m[1].toLowerCase() : '';
+}
+
+function canonicalizeValue(val) {
+  if (val === null || val === undefined || typeof val !== 'object') return val;
+  if (Array.isArray(val)) return val.map(canonicalizeValue);
+  const out = {};
+  for (const k of Object.keys(val).sort()) {
+    if (val[k] !== undefined) out[k] = canonicalizeValue(val[k]);
+  }
+  return out;
+}
+
+function canonicalJsonKey(val) {
+  if (val === null || val === undefined) return '';
+  if (typeof val !== 'object') return String(val);
+  try {
+    return JSON.stringify(canonicalizeValue(val));
+  } catch {
+    return '';
+  }
+}
+
+const MCP_ATTRIBUTION_TTL_MS = 120 * 1000;
+const MCP_SYNTHETIC_WRAPPER_KEYS = new Set(['toolSummary', 'tool_summary', '_meta']);
+const MCP_STRONG_DISCRIMINATING_KEYS = [
+  'prompt',
+  'message',
+  'command',
+  'child_id',
+  'child_ids',
+  'job_id',
+  'id',
+  'title',
+];
+const MCP_ALL_DISCRIMINATING_KEYS = [
+  ...MCP_STRONG_DISCRIMINATING_KEYS,
+  'target',
+  'model',
+  'action',
+  'label',
+  'name',
+  'workspace',
+  'host',
+];
+const MCP_TOOL_PROP_KEYS = new Map(
+  (Array.isArray(MCP_TOOLS) ? MCP_TOOLS : []).map((t) => [
+    String(t?.name || '').toLowerCase(),
+    new Set(Object.keys(t?.inputSchema?.properties || {})),
+  ])
+);
+
+function parseRawToolInputObject(rawInput) {
+  let obj = rawInput;
+  if (typeof obj === 'string') {
+    const trimmed = obj.trim();
+    if (!trimmed) return null;
+    try {
+      obj = JSON.parse(trimmed);
+    } catch {
+      return null;
+    }
+  }
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null;
+  return obj;
+}
+
+function normalizeDiscriminatingValue(val) {
+  if (val === undefined || val === null) return '';
+  if (typeof val === 'string') return val.trim();
+  if (typeof val === 'number' || typeof val === 'boolean') return String(val);
+  return canonicalJsonKey(val);
+}
+
+/**
+ * Normalize MCP tool arguments for parent-session attribution across ACP
+ * (`session/update` `tool_call` / `request_permission`) and MCP (`tools/call`).
+ *
+ * Strips ACP-injected synthetic UI keys (notably `toolSummary`, which `agy acp`
+ * adds to every MCP tool's `rawInput` and strips before forwarding to stdio MCP)
+ * and extracts both schema-projected keys and discriminating fields so multi-param
+ * concurrent calls match deterministically without losing Fail-Closed isolation.
+ */
+export function normalizeMcpToolArgs(action = '', rawInput = null) {
+  const obj = parseRawToolInputObject(rawInput);
+  if (!obj) {
+    return { exactKey: '', schemaKey: '', fields: {} };
+  }
+  const act = String(action || '').trim().toLowerCase();
+  const allowedProps = MCP_TOOL_PROP_KEYS.get(act) || null;
+  const exactObj = {};
+  const schemaObj = {};
+
+  for (const [k, v] of Object.entries(obj)) {
+    if (v === undefined || v === null) continue;
+    if (MCP_SYNTHETIC_WRAPPER_KEYS.has(k)) continue;
+    exactObj[k] = v;
+    if (!allowedProps || allowedProps.has(k)) {
+      if (typeof v === 'string' && v.trim() === '') continue;
+      schemaObj[k] = typeof v === 'string' ? v.trim() : v;
+    }
+  }
+
+  const fields = {};
+  for (const dk of MCP_ALL_DISCRIMINATING_KEYS) {
+    if (Object.prototype.hasOwnProperty.call(schemaObj, dk)) {
+      const norm = normalizeDiscriminatingValue(schemaObj[dk]);
+      if (norm) fields[dk] = norm;
+    }
+  }
+
+  return {
+    exactKey: Object.keys(exactObj).length > 0 ? canonicalJsonKey(exactObj) : '',
+    schemaKey: Object.keys(schemaObj).length > 0 ? canonicalJsonKey(schemaObj) : '',
+    fields,
+  };
+}
+
+function hasDiscriminatingConflict(recFields = {}, needleFields = {}) {
+  for (const k of MCP_ALL_DISCRIMINATING_KEYS) {
+    const a = recFields[k];
+    const b = needleFields[k];
+    if (a && b && a !== b) return true;
+  }
+  return false;
+}
+
+function matchesStrongDiscriminatingFields(recFields = {}, needleFields = {}) {
+  if (hasDiscriminatingConflict(recFields, needleFields)) return false;
+  let strongMatched = false;
+  for (const k of MCP_STRONG_DISCRIMINATING_KEYS) {
+    if (recFields[k] && needleFields[k] && recFields[k] === needleFields[k]) {
+      strongMatched = true;
+    }
+  }
+  return strongMatched;
+}
+
+function isAcpSessionNotFoundError(err) {
+  if (!err) return false;
+  if (err?.rpcError?.code === -32002) return true;
+  const msg = String(err?.message || err || '');
+  return /not\s+found|unknown\s+session|does\s+not\s+exist|no\s+such\s+session|invalid\s+session|session.*expired|cannot\s+find/i.test(msg);
+}
+
+export function isReadOnlyBtwToolCall(toolCall) {
+  if (!toolCall || typeof toolCall !== 'object') return false;
+  const rawName = String(toolCall.name || '').trim().toLowerCase();
+  const rawKind = String(toolCall.kind || '').trim().toLowerCase();
+  // Explicitly never allow shell/command/write/edit/delete tools in /btw
+  if (/(edit|write|replace|delete|remove|shell|command|exec|terminal|bash|run_|move|rename|mkdir|create)/i.test(rawName)) {
+    return false;
+  }
+  if (/(edit|write|delete|execute|command|terminal|shell)/i.test(rawKind)) {
+    return false;
+  }
+  if (rawName && READ_ONLY_BTW_TOOL_NAMES.has(rawName)) return true;
+  if (!rawName && rawKind && READ_ONLY_BTW_TOOL_KINDS.has(rawKind)) return true;
+  return false;
+}
+
+export class AntigravityDriver {
+  constructor({ ctx, store, hostRunner, authManager, mountManager, subagentBridge = null, logger = console }) {
+    this.id = ANTIGRAVITY_PROVIDER_ID;
+    this.providerId = ANTIGRAVITY_PROVIDER_ID;
+    this.displayName = ANTIGRAVITY_PROVIDER_NAME;
+
+    this.ctx = ctx;
+    this.store = store;
+    this.hostRunner = hostRunner;
+    this.authManager = authManager;
+    this.mountManager = mountManager;
+    this.subagentBridge = subagentBridge;
+    this.logger = logger;
+
+    this.clients = new Map(); // hostId -> AcpProcessClient
+    this.clientStarts = new Map(); // hostId -> in-flight startup, including SSH retries
+    this.loadedInProc = new Set(); // `${hostId}:${acpSessionId}`
+    this.activeTurns = new Map(); // acpSessionId -> { dshSessionId, hostId, hostLabel, signal, closeOpenBlocks }
+    this.pendingDisposeHosts = new Set(); // hostIds waiting to recycle once active turns drain
+    this.btwSideSessions = new Set(); // active /btw ACP sessionIds (strict read-only permission filter)
+    this.readOnlyEnforcedSessions = new Set(); // ACP sessions where plan/read-only mode degraded -> fail-closed
+    this.sessionLastActiveAt = new Map(); // `${hostId}:${acpSessionId}` -> ms
+    this.hostLastActiveAt = new Map(); // hostId -> ms
+    this.recentMcpToolCalls = []; // [{ toolCallId, acpSessionId, dshSessionId, hostId, action, exactKey, schemaKey, fields, at }]
+    this._mcpRecordWaiters = new Set(); // fn() notified whenever an MCP tool_call is recorded/updated
+    this._idleTimer = null;
+    this._sweeping = false;
+    this.rawCatalog = DEFAULT_ANTIGRAVITY_MODELS;
+    this.availableCommands = [];
+    this.onAvailableCommands = null; // optional callback(commands)
+  }
+
+  _touchActivity(hostId, acpSessionId = '') {
+    const now = Date.now();
+    if (hostId) this.hostLastActiveAt.set(hostId, now);
+    if (hostId && acpSessionId) this.sessionLastActiveAt.set(`${hostId}:${acpSessionId}`, now);
+  }
+
+  _ensureIdleSweeper() {
+    if (this._idleTimer) return;
+    this._idleTimer = setInterval(() => {
+      void this.sweepIdle().catch(() => {});
+    }, 2 * 60 * 1000);
+    this._idleTimer.unref?.();
+  }
+
+  _notifyMcpRecordWaiters() {
+    if (this._mcpRecordWaiters.size === 0) return;
+    for (const fn of [...this._mcpRecordWaiters]) {
+      try { fn(); } catch {}
+    }
+  }
+
+  _recordMcpToolCall({ toolCallId = '', acpSessionId, dshSessionId, hostId, action, rawInput }) {
+    if (!dshSessionId || !action) return;
+    const now = Date.now();
+    const callId = String(toolCallId || '');
+    const normAction = String(action).toLowerCase();
+    const norm = normalizeMcpToolArgs(normAction, rawInput);
+    if (callId) {
+      const existing = this.recentMcpToolCalls.find(
+        (r) => r.toolCallId === callId && r.acpSessionId === String(acpSessionId || '') && now - r.at <= MCP_ATTRIBUTION_TTL_MS
+      );
+      if (existing) {
+        if (norm.exactKey) existing.exactKey = norm.exactKey;
+        if (norm.schemaKey) existing.schemaKey = norm.schemaKey;
+        if (Object.keys(norm.fields).length > 0) {
+          existing.fields = { ...(existing.fields || {}), ...norm.fields };
+        }
+        existing.at = now;
+        this._notifyMcpRecordWaiters();
+        return;
+      }
+    }
+    this.recentMcpToolCalls.push({
+      toolCallId: callId,
+      acpSessionId: String(acpSessionId || ''),
+      dshSessionId: String(dshSessionId),
+      hostId: String(hostId || 'local'),
+      action: normAction,
+      exactKey: norm.exactKey,
+      schemaKey: norm.schemaKey,
+      fields: norm.fields,
+      at: now,
+    });
+    if (this.recentMcpToolCalls.length > 60) {
+      this.recentMcpToolCalls.splice(0, this.recentMcpToolCalls.length - 60);
+    }
+    this._notifyMcpRecordWaiters();
+  }
+
+  _completeMcpToolCall({ toolCallId = '', acpSessionId = '' }) {
+    const callId = String(toolCallId || '');
+    if (!callId) return;
+    const sid = String(acpSessionId || '');
+    for (let i = this.recentMcpToolCalls.length - 1; i >= 0; i--) {
+      const rec = this.recentMcpToolCalls[i];
+      if (rec.toolCallId === callId && (!sid || rec.acpSessionId === sid)) {
+        this.recentMcpToolCalls.splice(i, 1);
+      }
+    }
+  }
+
+  _listLiveParentSessionsForHost(hostId = 'local') {
+    const hid = String(hostId || 'local').trim() || 'local';
+    const matching = [];
+    for (const [acpSid, t] of this.activeTurns.entries()) {
+      if (!t?.dshSessionId) continue;
+      if (t.signal?.aborted) continue;
+      if (this.btwSideSessions.has(acpSid)) continue;
+      if (this.subagentBridge?.isChildSession?.(null, t.dshSessionId)) continue;
+      if (t.hostId && t.hostId !== hid) continue;
+      matching.push(String(t.dshSessionId));
+    }
+    return [...new Set(matching)];
+  }
+
+  resolveActiveToolParentSession({ hostId = 'local', action = '', args = {} } = {}) {
+    const hid = String(hostId || 'local').trim() || 'local';
+    const act = String(action || '').trim().toLowerCase();
+    const now = Date.now();
+    const uniqueActive = this._listLiveParentSessionsForHost(hid);
+
+    // 1. Prefer exact recent tool_call owner attribution from ACP `session/update` / `request_permission`
+    if (act && this.recentMcpToolCalls.length > 0) {
+      const needle = normalizeMcpToolArgs(act, args);
+      const freshIndices = [];
+      for (let i = 0; i < this.recentMcpToolCalls.length; i++) {
+        const rec = this.recentMcpToolCalls[i];
+        if (now - rec.at > MCP_ATTRIBUTION_TTL_MS) continue;
+        if (rec.hostId !== hid || rec.action !== act) continue;
+        if (rec.acpSessionId) {
+          const liveTurn = this.activeTurns.get(rec.acpSessionId);
+          if (!liveTurn || liveTurn.signal?.aborted) continue;
+        }
+        freshIndices.push(i);
+      }
+
+      // 1a. Exact / schema-normalized args match (ignores ACP-injected `toolSummary` & empty optionals)
+      if (needle.exactKey || needle.schemaKey) {
+        for (let k = freshIndices.length - 1; k >= 0; k--) {
+          const idx = freshIndices[k];
+          const rec = this.recentMcpToolCalls[idx];
+          if (
+            (needle.exactKey && rec.exactKey && rec.exactKey === needle.exactKey) ||
+            (needle.schemaKey && rec.schemaKey && rec.schemaKey === needle.schemaKey)
+          ) {
+            const [consumed] = this.recentMcpToolCalls.splice(idx, 1);
+            return consumed.dshSessionId;
+          }
+        }
+      }
+
+      // 1b. Strong discriminating field match (prompt / message / command / child_id / job_id / id / title)
+      // handles ACP normalizing or defaulting optional params like `wait: true` or `timeout_seconds`
+      if (Object.keys(needle.fields).length > 0) {
+        for (let k = freshIndices.length - 1; k >= 0; k--) {
+          const idx = freshIndices[k];
+          const rec = this.recentMcpToolCalls[idx];
+          if (matchesStrongDiscriminatingFields(rec.fields, needle.fields)) {
+            const [consumed] = this.recentMcpToolCalls.splice(idx, 1);
+            return consumed.dshSessionId;
+          }
+        }
+      }
+
+      // 1c. Sole active caller for this `action` on this host, provided no discriminating
+      // field conflicts (covers partial/empty initial `tool_call` rawInput even when another
+      // Antigravity session is concurrently active doing unrelated work).
+      const uniqueFreshOwners = new Set(freshIndices.map((idx) => this.recentMcpToolCalls[idx].dshSessionId));
+      if (uniqueFreshOwners.size === 1) {
+        for (let k = freshIndices.length - 1; k >= 0; k--) {
+          const idx = freshIndices[k];
+          const rec = this.recentMcpToolCalls[idx];
+          if (!hasDiscriminatingConflict(rec.fields, needle.fields)) {
+            const [consumed] = this.recentMcpToolCalls.splice(idx, 1);
+            return consumed.dshSessionId;
+          }
+        }
+      }
+    }
+
+    // 2. Deterministic unique active non-aborted, non-child turn on the matching host
+    if (uniqueActive.length === 1) return uniqueActive[0];
+    return '';
+  }
+
+  /**
+   * Async wrapper that resolves synchronously in the fast path, and if >1 parent
+   * Antigravity session is concurrently active on `hostId`, briefly waits (up to
+   * `timeoutMs`) in case the loopback HTTP `/rpc` beat ACP's stdout `tool_call`
+   * notification by a few milliseconds.
+   */
+  async waitForActiveToolParentSession({ hostId = 'local', action = '', args = {}, timeoutMs = 350 } = {}) {
+    const immediate = this.resolveActiveToolParentSession({ hostId, action, args });
+    if (immediate) return immediate;
+    const uniqueActive = this._listLiveParentSessionsForHost(hostId);
+    if (uniqueActive.length <= 1 || !action || timeoutMs <= 0) return '';
+
+    return new Promise((resolve) => {
+      let done = false;
+      let timer = null;
+      const finish = (sid) => {
+        if (done) return;
+        done = true;
+        this._mcpRecordWaiters.delete(check);
+        if (timer) clearTimeout(timer);
+        resolve(sid || '');
+      };
+      const check = () => {
+        const hit = this.resolveActiveToolParentSession({ hostId, action, args });
+        if (hit) finish(hit);
+      };
+      this._mcpRecordWaiters.add(check);
+      timer = setTimeout(() => {
+        finish(this.resolveActiveToolParentSession({ hostId, action, args }));
+      }, timeoutMs);
+      timer.unref?.();
+    });
+  }
+
+  getRuntimeStatus() {
+    const activeClients = [];
+    for (const [hostId, client] of this.clients.entries()) {
+      if (!client?.isAlive?.()) continue;
+      let activeTurns = 0;
+      for (const t of this.activeTurns.values()) {
+        if (t?.hostId === hostId) activeTurns++;
+      }
+      activeClients.push({
+        engine: 'antigravity',
+        hostId,
+        activeTurns,
+        loadedSessions: [...this.loadedInProc].filter((k) => k.startsWith(`${hostId}:`)).length,
+        lastActiveAt: this.hostLastActiveAt.get(hostId) || null,
+      });
+    }
+    return { activeClients };
+  }
+
+  async sweepIdle({ now = Date.now(), force = false } = {}) {
+    if (this._sweeping) {
+      return { closedBtw: 0, closedSessions: 0, disposedHosts: [], skipped: true };
+    }
+    this._sweeping = true;
+    try {
+      const lc = typeof this.store?.getLifecycleConfig === 'function'
+        ? this.store.getLifecycleConfig()
+        : { idleSessionTtlMinutes: 30, idleBtwTtlMinutes: 15, idleHostTtlMinutes: 35 };
+      const btwTtlMs = Number(lc.idleBtwTtlMinutes || 0) * 60 * 1000;
+      const sessionTtlMs = Number(lc.idleSessionTtlMinutes || 0) * 60 * 1000;
+      const hostTtlMs = Number(lc.idleHostTtlMinutes || 0) * 60 * 1000;
+
+      const closedBtw = 0;
+      let closedSessions = 0;
+      const disposedHosts = [];
+
+      // 1. Close idle loaded ACP sessions (aligned with 30m main / 15m native [BTW] settlement)
+      if (force || sessionTtlMs > 0 || btwTtlMs > 0) {
+        for (const procKey of [...this.loadedInProc]) {
+          const sep = procKey.indexOf(':');
+          if (sep <= 0) continue;
+          const hostId = procKey.slice(0, sep);
+          const acpSessionId = procKey.slice(sep + 1);
+          if (this.activeTurns.has(acpSessionId)) continue;
+          const isBtw = this.btwSideSessions.has(acpSessionId);
+          const ttl = isBtw ? (btwTtlMs || sessionTtlMs) : sessionTtlMs;
+          if (!force && ttl <= 0) continue;
+          const lastTs = this.sessionLastActiveAt.get(procKey) || 0;
+          if (force || (lastTs > 0 && now - lastTs >= ttl)) {
+            this.loadedInProc.delete(procKey);
+            this.sessionLastActiveAt.delete(procKey);
+            this.btwSideSessions.delete(acpSessionId);
+            this.readOnlyEnforcedSessions.delete(acpSessionId);
+            const client = this.clients.get(hostId);
+            if (client?.isAlive?.()) {
+              client.setUpdateListener(acpSessionId, null);
+              try { await client.closeSession(acpSessionId); } catch {}
+            }
+            closedSessions++;
+          }
+        }
+      }
+
+      // 2. Reclaim completely idle per-host `agy acp` processes & SSH tunnels
+      if (force || hostTtlMs > 0) {
+        for (const [hostId, client] of [...this.clients.entries()]) {
+          const hasActiveTurn = [...this.activeTurns.values()].some((t) => t?.hostId === hostId);
+          if (hasActiveTurn) continue;
+          const lastHostTs = this.hostLastActiveAt.get(hostId) || 0;
+          if (force || (lastHostTs > 0 && now - lastHostTs >= hostTtlMs)) {
+            if (client?.isAlive?.() || force) {
+              await this.disposeHost(hostId);
+              disposedHosts.push(hostId);
+            }
+          }
+        }
+      }
+
+      return { closedBtw, closedSessions, disposedHosts };
+    } finally {
+      this._sweeping = false;
+    }
+  }
+
+  isEnabled() {
+    return Boolean(this.store.getEngineConfig('antigravity')?.enabled);
+  }
+
+  getDefaultSelection() {
+    const cfg = this.store.getEngineConfig('antigravity');
+    const visible = this.getVisibleCatalog();
+    const configured = cfg.defaultModel || 'gemini-4-neon';
+    const hiddenSet = new Set(Array.isArray(cfg.hiddenModels) ? cfg.hiddenModels : []);
+    const picked = hiddenSet.has(configured) && visible.length > 0 ? visible[0] : visible.find((g) => g.id === configured);
+    const model = picked?.id || configured;
+    const effort = picked
+      ? (picked.efforts?.some((e) => e.id === cfg.defaultEffort) ? cfg.defaultEffort : (picked.defaultEffort || ''))
+      : (cfg.defaultEffort || 'high');
+    return {
+      provider: this.providerId,
+      model,
+      reasoningEffort: effort,
+    };
+  }
+
+  providerInfo() {
+    return { id: this.providerId, name: this.displayName };
+  }
+
+  getGroupedCatalog() {
+    return buildGroupedCatalog(this.rawCatalog);
+  }
+
+  getVisibleCatalog() {
+    const all = this.getGroupedCatalog();
+    const hidden = new Set(this.store.getEngineConfig('antigravity')?.hiddenModels || []);
+    if (hidden.size === 0) return all;
+    const visible = all.filter((g) => !hidden.has(g.id));
+    return visible.length > 0 ? visible : all;
+  }
+
+  resolveAcpModelSelection(model, reasoningEffort) {
+    const groups = this.getGroupedCatalog();
+    const group = groups.find((g) => g.id === model);
+    if (group) {
+      if (group.compositeByEffort) {
+        const effort =
+          reasoningEffort && group.compositeByEffort.has(reasoningEffort)
+            ? reasoningEffort
+            : group.defaultEffort;
+        return {
+          baseModel: group.id,
+          thoughtLevel: effort,
+          compositeModelId: group.compositeByEffort.get(effort) || `${group.id}-${effort}`,
+        };
+      }
+      return { baseModel: group.id, thoughtLevel: null, compositeModelId: group.id };
+    }
+    const parsed = parseEffortFromModel({ modelId: model, name: model });
+    if (parsed.effort) {
+      return { baseModel: parsed.baseId, thoughtLevel: parsed.effort, compositeModelId: model };
+    }
+    return { baseModel: model, thoughtLevel: reasoningEffort || null, compositeModelId: model };
+  }
+
+  async listModels() {
+    if (!this.isEnabled()) return [];
+    return this.getVisibleCatalog().map((g) => ({
+      provider: this.providerId,
+      id: g.id,
+      name: g.name,
+      inputModalities: ['text', 'image'],
+    }));
+  }
+
+  async resolveModel(model) {
+    const hit = this.getGroupedCatalog().find((g) => g.id === model);
+    if (hit) {
+      return {
+        provider: this.providerId,
+        id: hit.id,
+        name: hit.name,
+        inputModalities: ['text', 'image'],
+        context: { contextWindow: 1048576 },
+        ...(hit.efforts
+          ? {
+              reasoning: {
+                efforts: hit.efforts,
+                defaultEffort: hit.defaultEffort,
+              },
+            }
+          : {}),
+      };
+    }
+    return {
+      provider: this.providerId,
+      id: model,
+      name: model,
+      inputModalities: ['text', 'image'],
+      context: { contextWindow: 1048576 },
+    };
+  }
+
+  _refreshCatalog(availableModels) {
+    if (Array.isArray(availableModels) && availableModels.length > 0) {
+      this.rawCatalog = availableModels;
+      this.ctx?.emit?.('llm/models-updated', this.providerId);
+    }
+  }
+
+  _getClient(host, initialCwd = '') {
+    return startHostClient(this, host, 'antigravity', (bridgeOptions) => {
+      const currentHost = this.store.getHost?.(host.id) || host;
+      const authDir = this.store.getAuthDirForHost(currentHost, 'antigravity');
+      const resolvedInitialCwd =
+        (typeof initialCwd === 'string' && initialCwd.trim()) ||
+        (host.type === 'ssh'
+          ? (this.store.getMounts().find((m) => m.hostId === host.id && m.remotePath)?.remotePath || '')
+          : '');
+      const spec = this.hostRunner.buildAcpSpawnSpec({
+        host: currentHost,
+        engineConfig: this.store.getEngineConfig('antigravity'),
+        authDir,
+        engine: 'antigravity',
+        login: false,
+        initialCwd: resolvedInitialCwd,
+        ...bridgeOptions,
+      });
+      const client = new AcpProcessClient({
+        command: spec.command,
+        args: spec.args,
+        env: spec.env,
+        cwd: spec.cwd,
+        label: `Antigravity (${currentHost.name})`,
+        logger: this.logger,
+      });
+      client.permissionHandler = (params) => this._handlePermission(currentHost.name, params);
+      client.userInputHandler = (method, params) => this._handleUserInputRequest(currentHost.name, method, params);
+      return client;
+    });
+  }
+
+  async _handlePermission(hostLabel, params) {
+    const options = Array.isArray(params?.options) ? params.options : [];
+    const allowOnceOpt =
+      options.find((o) => String(o?.kind || '').toLowerCase() === 'allow_once') ||
+      options.find(
+        (o) =>
+          /allow_once/i.test(String(o?.optionId || '')) ||
+          (/allow/i.test(String(o?.kind || o?.optionId || '')) && !/always/i.test(String(o?.kind || o?.optionId || '')))
+      ) ||
+      null;
+    const alwaysOpt =
+      options.find((o) => String(o?.kind || '').toLowerCase() === 'allow_always') ||
+      options.find((o) => /allow_always/i.test(String(o?.optionId || ''))) ||
+      null;
+    const denyOpt =
+      options.find((o) => /^(reject_once|reject_always|reject|deny)$/i.test(String(o?.kind || ''))) ||
+      options.find((o) => /reject|deny/i.test(String(o?.kind || o?.optionId || ''))) ||
+      null;
+    const allowOpt = allowOnceOpt || alwaysOpt;
+
+    const acpSessionId = params?.sessionId;
+    // `/btw` side sessions and fail-closed read-only sessions silently allow strictly
+    // read-only inspection tools and deny all write/command requests without popping a card.
+    if (acpSessionId && (this.btwSideSessions.has(acpSessionId) || this.readOnlyEnforcedSessions.has(acpSessionId))) {
+      if (isReadOnlyBtwToolCall(params?.toolCall) && allowOpt) {
+        return { outcome: 'selected', optionId: allowOpt.optionId };
+      }
+      return denyOpt ? { outcome: 'selected', optionId: denyOpt.optionId } : { outcome: 'cancelled' };
+    }
+    const active = acpSessionId ? this.activeTurns.get(acpSessionId) : null;
+    const agent = active?.dshSessionId ? this.ctx?.agents?.get?.(active.dshSessionId) : undefined;
+    const userQuestions = typeof this.ctx?.get === 'function' ? this.ctx.get('userQuestions') : this.ctx?.userQuestions;
+    const toolName = params?.toolCall?.name || params?.toolCall?.kind || 'tool';
+    const trustedDshAction = extractTrustedDshMcpAction(params?.toolCall);
+
+    if (!agent) {
+      return denyOpt ? { outcome: 'selected', optionId: denyOpt.optionId } : { outcome: 'cancelled' };
+    }
+
+    // Allow `ask_question` through permission checks (including Plan Mode);
+    // interactive prompting is bridged natively via DSH `ctx.userQuestions.ask`.
+    if (isAskQuestionToolName(toolName) && allowOpt) {
+      return { outcome: 'selected', optionId: allowOpt.optionId };
+    }
+
+    const livePerm = resolveAcpModeForAgent(this.ctx, agent);
+    const isStrictReadOnly =
+      livePerm.preset === 'read-only' || livePerm.sandbox === 'read-only';
+
+    // Strict Fail-Closed read-only guard whenever DSH session is in `read-only` preset.
+    // Evaluated BEFORE trusted DSH MCP auto-approve so write/spawn tools cannot execute.
+    if (isStrictReadOnly) {
+      const isReadOnly = trustedDshAction
+        ? isReadOnlyDshMcpCall(trustedDshAction, params?.toolCall)
+        : isReadOnlyBtwToolCall(params?.toolCall);
+      if (isReadOnly && allowOpt) {
+        if (active && trustedDshAction) {
+          this._recordMcpToolCall({
+            toolCallId: params?.toolCall?.toolCallId,
+            acpSessionId,
+            dshSessionId: active.dshSessionId,
+            hostId: active.hostId || 'local',
+            action: trustedDshAction,
+            rawInput: params?.toolCall?.rawInput ?? params?.toolCall?.args,
+          });
+        }
+        return { outcome: 'selected', optionId: allowOpt.optionId };
+      }
+      return denyOpt ? { outcome: 'selected', optionId: denyOpt.optionId } : { outcome: 'cancelled' };
+    }
+
+    // DSH soft Plan Mode (`planActive === true` without `read-only` preset):
+    // allow strictly read-only tools & read-only DSH MCP calls automatically, deny
+    // mutating DSH MCP calls (`dsh_spawn_subagent`, `dsh_job(start)`, `dsh_schedule(create)`),
+    // and prompt the user for shell/research commands instead of silently deadlocking.
+    if (livePerm.planActive === true) {
+      if (trustedDshAction) {
+        if (isReadOnlyDshMcpCall(trustedDshAction, params?.toolCall) && allowOpt) {
+          if (active) {
+            this._recordMcpToolCall({
+              toolCallId: params?.toolCall?.toolCallId,
+              acpSessionId,
+              dshSessionId: active.dshSessionId,
+              hostId: active.hostId || 'local',
+              action: trustedDshAction,
+              rawInput: params?.toolCall?.rawInput ?? params?.toolCall?.args,
+            });
+          }
+          return { outcome: 'selected', optionId: allowOpt.optionId };
+        }
+        return denyOpt ? { outcome: 'selected', optionId: denyOpt.optionId } : { outcome: 'cancelled' };
+      }
+      if (isReadOnlyBtwToolCall(params?.toolCall) && allowOpt) {
+        return { outcome: 'selected', optionId: allowOpt.optionId };
+      }
+      // Fall through to user approval prompt (never auto-approve writes/commands in Plan Mode)
+    } else {
+      // Record attribution before forwarding trusted MCP calls. The loopback automation
+      // bridge enforces live permissions and asks for approval before executing writes.
+      if (active && trustedDshAction) {
+        this._recordMcpToolCall({
+          toolCallId: params?.toolCall?.toolCallId,
+          acpSessionId,
+          dshSessionId: active.dshSessionId,
+          hostId: active.hostId || 'local',
+          action: trustedDshAction,
+          rawInput: params?.toolCall?.rawInput ?? params?.toolCall?.args,
+        });
+        const subAction = readDshMcpSubAction(params?.toolCall);
+        const automationTool = (trustedDshAction === 'dsh_job' || trustedDshAction === 'dsh_schedule')
+          ? MCP_TOOLS.find(({ name }) => name === trustedDshAction)
+          : null;
+        const delegatesAutomationWrite = Boolean(
+          this.subagentBridge?.automation &&
+          automationTool?.inputSchema?.properties?.action?.enum?.includes(subAction) &&
+          !isReadOnlyDshMcpCall(trustedDshAction, params?.toolCall)
+        );
+        if (delegatesAutomationWrite && allowOnceOpt) {
+          return { outcome: 'selected', optionId: allowOnceOpt.optionId };
+        }
+        if (isAutoApproveDshMcpCall(trustedDshAction, params?.toolCall) && allowOpt) {
+          return { outcome: 'selected', optionId: allowOpt.optionId };
+        }
+      }
+
+      // Honor DSH Full-Access auto-approve using `allow_once` (never `allow_always`, so
+      // switching DSH back to Standard or Read-Only later immediately re-enables prompts).
+      // Do NOT auto-approve unsandboxed ACP commands for `workspace-write + never`.
+      if (isFullAccessPermission(livePerm) && isAutoApprovePermission(livePerm) && allowOpt) {
+        return { outcome: 'selected', optionId: allowOpt.optionId };
+      }
+
+      // In Standard mode, auto-approve strictly read-only inspection tools (read_file,
+      // list_dir, grep_search, find_by_name, search_web, etc.) so reading never nags the user.
+      if (isReadOnlyBtwToolCall(params?.toolCall) && allowOpt) {
+        return { outcome: 'selected', optionId: allowOpt.optionId };
+      }
+    }
+
+    if (!userQuestions) {
+      return denyOpt ? { outcome: 'selected', optionId: denyOpt.optionId } : { outcome: 'cancelled' };
+    }
+
+    const offerAlways = Boolean(
+      !livePerm.planActive && alwaysOpt && alwaysOpt.optionId !== allowOpt?.optionId
+    );
+    const compactDetail = formatCompactAcpApprovalDetail(params?.toolCall);
+    const isCommandTool = /(command|shell|bash|terminal|exec)/i.test(String(toolName));
+    const questionEn = isCommandTool
+      ? `Allow running this command on ${hostLabel}?`
+      : `Allow ${toolName} on ${hostLabel}?`;
+    const questionZh = isCommandTool
+      ? `允许在 ${hostLabel} 运行该命令？`
+      : `允许在 ${hostLabel} 执行 ${toolName}？`;
+    const detailEn = livePerm.planActive
+      ? `${compactDetail.en}\n(Plan mode is active — use /plan off to exit)`
+      : compactDetail.en;
+    const detailZh = livePerm.planActive
+      ? `${compactDetail.zh}\n（当前处于计划模式，可发送 /plan off 退出）`
+      : compactDetail.zh;
+
+    const approvalItem = buildApprovalQuestionItem({
+      id: 'acp-permission',
+      header: `Antigravity (${hostLabel})`,
+      questionEn,
+      questionZh,
+      detailEn,
+      detailZh,
+      subjectName: `${hostLabel} · ${toolName}`,
+      allowAlways: offerAlways,
+    });
+
+    const res = await askBridgeApproval({
+      userQuestions,
+      agent,
+      signal: active?.signal,
+      sessionId: active?.dshSessionId,
+      beforeAsk: active?.closeOpenBlocks,
+      question: approvalItem,
+      logger: this.logger,
+    });
+
+    if (res.outcome === 'aborted' || res.outcome === 'error') {
+      return { outcome: 'cancelled' };
+    }
+    if (res.outcome === 'always' && alwaysOpt) {
+      if (active && trustedDshAction) {
+        this._recordMcpToolCall({
+          toolCallId: params?.toolCall?.toolCallId,
+          acpSessionId,
+          dshSessionId: active.dshSessionId,
+          hostId: active.hostId || 'local',
+          action: trustedDshAction,
+          rawInput: params?.toolCall?.rawInput ?? params?.toolCall?.args,
+        });
+      }
+      return { outcome: 'selected', optionId: alwaysOpt.optionId };
+    }
+    if (res.outcome === 'allow' && allowOpt) {
+      if (active && trustedDshAction) {
+        this._recordMcpToolCall({
+          toolCallId: params?.toolCall?.toolCallId,
+          acpSessionId,
+          dshSessionId: active.dshSessionId,
+          hostId: active.hostId || 'local',
+          action: trustedDshAction,
+          rawInput: params?.toolCall?.rawInput ?? params?.toolCall?.args,
+        });
+      }
+      return { outcome: 'selected', optionId: allowOpt.optionId };
+    }
+    return denyOpt ? { outcome: 'selected', optionId: denyOpt.optionId } : { outcome: 'cancelled' };
+  }
+
+  async _handleUserInputRequest(hostLabel, _method, params) {
+    const acpSessionId = params?.sessionId;
+    const active = acpSessionId ? this.activeTurns.get(acpSessionId) : null;
+    const agent = active?.dshSessionId ? this.ctx?.agents?.get?.(active.dshSessionId) : undefined;
+    const userQuestions = typeof this.ctx?.get === 'function' ? this.ctx.get('userQuestions') : this.ctx?.userQuestions;
+    const rawQuestions = Array.isArray(params?.questions) ? params.questions : [];
+    const dshQuestions = mapAcpQuestionsToDsh(rawQuestions);
+    if (!agent || !userQuestions || agent.session?.header?.origin === 'subagent' || dshQuestions.length === 0) {
+      return { answers: [] };
+    }
+    const res = await askBridgeUserInput({
+      userQuestions,
+      agent,
+      signal: active?.signal,
+      sessionId: active?.dshSessionId,
+      beforeAsk: active?.closeOpenBlocks,
+      questions: dshQuestions,
+      logger: this.logger,
+    });
+    if (!res.ok) {
+      return { answers: [] };
+    }
+    return { answers: Array.isArray(res.answer?.answers) ? res.answer.answers : [] };
+  }
+
+  async exitPlanMode(agent) {
+    const dshSessionId = String(agent?.id || agent?.session?.id || '');
+    if (!dshSessionId) return { ok: false };
+    const existing = this.store.getLink(dshSessionId);
+    if (!existing || existing.engine !== 'antigravity' || !existing.acpSessionId) {
+      return { ok: true, changed: false };
+    }
+    const client = this.clients.get(existing.hostId);
+    const livePerm = resolveAcpModeForAgent(this.ctx, agent);
+    const targetMode = livePerm.mode === 'plan' ? 'accept-edits' : livePerm.mode;
+    if (client?.isAlive?.()) {
+      const fallbackModeId = targetMode === 'auto' ? 'accept-edits' : null;
+      const modeRes = await client.setMode(existing.acpSessionId, targetMode, { fallbackModeId });
+      this.readOnlyEnforcedSessions.delete(existing.acpSessionId);
+      this.store.setLink(dshSessionId, {
+        ...existing,
+        mode: targetMode,
+        ...(modeRes?.ok && modeRes.appliedMode ? { appliedMode: modeRes.appliedMode } : {}),
+      });
+      return { ok: true, changed: true, mode: modeRes?.appliedMode || targetMode };
+    }
+    this.store.setLink(dshSessionId, { ...existing, mode: targetMode });
+    return { ok: true, changed: true, mode: targetMode };
+  }
+
+  _resolveRoute(dshSessionId, rawCwd) {
+    if (this.subagentBridge?.resolveRouteForSession) {
+      return this.subagentBridge.resolveRouteForSession(dshSessionId, rawCwd);
+    }
+    return this.mountManager.resolveRouteForCwd(rawCwd);
+  }
+
+  async _ensureAcpSession(route, dshSessionId, requestedModel, requestedEffort, desiredMode, agent = null, { allowRecreate = true } = {}) {
+    if (this.subagentBridge?.hasEnabledMcpTools?.()) {
+      try { await this.subagentBridge.ensureListening(); } catch {}
+    }
+    const client = await this._getClient(route.host, route.cwd);
+
+    const authDir = this.store.getAuthDirForHost(route.host, 'antigravity');
+    const mcpServers = client.remoteMcpAvailable !== false && this.subagentBridge
+      ? await this.subagentBridge.getAcpMcpServers({
+          host: route.host,
+          dshSessionId,
+          agent,
+          parentEngine: 'antigravity',
+          authDir,
+        })
+      : [];
+
+    const sel = this.resolveAcpModelSelection(requestedModel, requestedEffort);
+    const desiredModelKey = sel.compositeModelId;
+
+    const existing = this.store.getLink(dshSessionId);
+    const btwMeta = this.subagentBridge?.getBtwChildMeta?.(dshSessionId) || null;
+    const isBtwNode = Boolean(btwMeta || existing?.role === 'btw');
+    const effectiveMode = isBtwNode ? 'default' : desiredMode;
+    let recreatedFromLostSession = false;
+
+    if (
+      existing &&
+      existing.engine === 'antigravity' &&
+      existing.hostId === route.hostId &&
+      existing.acpSessionId
+    ) {
+      const procKey = `${route.hostId}:${existing.acpSessionId}`;
+      const wasLoadedInProc = this.loadedInProc.has(procKey);
+      let restored = true;
+      if (!wasLoadedInProc) {
+        try {
+          client.setUpdateListener(existing.acpSessionId, null);
+          const loaded = await client.loadSession(existing.acpSessionId, existing.cwd || route.cwd, mcpServers);
+          this._refreshCatalog(loaded?.models?.availableModels);
+          this.loadedInProc.add(procKey);
+        } catch (err) {
+          if (!allowRecreate || !isAcpSessionNotFoundError(err)) {
+            throw err;
+          }
+          this.logger?.warn?.(
+            `[dsh-agent-bridge] session/load reported missing session ${existing.acpSessionId} on ${route.label}, recreating with preserved metadata: ${err?.message || err}`
+          );
+          restored = false;
+          recreatedFromLostSession = true;
+        }
+      }
+
+      if (restored) {
+        if (isBtwNode) {
+          this.btwSideSessions.add(existing.acpSessionId);
+        }
+        const rec = { ...existing };
+        let dirty = false;
+        if (desiredModelKey && (!wasLoadedInProc || rec.model !== desiredModelKey)) {
+          await client.setModel(rec.acpSessionId, sel.compositeModelId, sel.baseModel, sel.thoughtLevel);
+          rec.model = desiredModelKey;
+          rec.thoughtLevel = sel.thoughtLevel;
+          dirty = true;
+        }
+        if (effectiveMode && (!wasLoadedInProc || rec.mode !== effectiveMode || !rec.appliedMode)) {
+          const prevApplied = rec.appliedMode || rec.mode || '';
+          const fallbackModeId = effectiveMode === 'auto' ? 'accept-edits' : null;
+          const modeRes = await client.setMode(rec.acpSessionId, effectiveMode, { fallbackModeId });
+          if (effectiveMode === 'plan' && (!modeRes?.ok || modeRes.appliedMode !== 'plan')) {
+            this.readOnlyEnforcedSessions.add(rec.acpSessionId);
+          } else if (effectiveMode !== 'plan') {
+            this.readOnlyEnforcedSessions.delete(rec.acpSessionId);
+          }
+          // Fail-closed: if downgrading out of `auto` failed completely, ACP would remain
+          // in `auto` and skip `session/request_permission` callbacks altogether.
+          if (!modeRes?.ok && effectiveMode !== 'auto' && prevApplied === 'auto') {
+            throw new Error(`Failed to downgrade Antigravity session permission from auto to ${effectiveMode}; blocked execution to prevent privilege escalation.`);
+          }
+          rec.mode = effectiveMode;
+          if (modeRes?.ok && modeRes.appliedMode) {
+            rec.appliedMode = modeRes.appliedMode;
+          }
+          dirty = true;
+        }
+        if (dirty) this.store.setLink(dshSessionId, rec);
+        return {
+          client,
+          acpSessionId: rec.acpSessionId,
+          isBtwNode,
+          isFreshPromoted: false,
+          needsTranscriptSeed: false,
+          seedReason: '',
+          promoInfo: null,
+        };
+      }
+    }
+
+    const promoInfo = (!isBtwNode && !recreatedFromLostSession)
+      ? (this.subagentBridge?.consumePromotedSession?.(dshSessionId) || null)
+      : null;
+    const headerParent = (!isBtwNode && !recreatedFromLostSession && agent?.session?.header?.origin !== 'subagent')
+      ? (agent?.session?.header?.parentSession || '')
+      : '';
+    const isFreshPromoted = Boolean(!isBtwNode && !recreatedFromLostSession && (promoInfo || headerParent || agent?.session?.header?.isSeeded));
+
+    const created = await client.newSession(route.cwd, mcpServers);
+    const acpSessionId = created.sessionId;
+    this._refreshCatalog(created?.models?.availableModels);
+
+    if (isBtwNode) {
+      this.btwSideSessions.add(acpSessionId);
+    }
+
+    if (desiredModelKey) {
+      await client.setModel(acpSessionId, sel.compositeModelId, sel.baseModel, sel.thoughtLevel);
+    }
+    let appliedMode = created?.modes?.currentModeId || 'default';
+    if (effectiveMode) {
+      const fallbackModeId = effectiveMode === 'auto' ? 'accept-edits' : null;
+      const modeRes = await client.setMode(acpSessionId, effectiveMode, { fallbackModeId });
+      if (modeRes?.ok && modeRes.appliedMode) appliedMode = modeRes.appliedMode;
+      if (effectiveMode === 'plan' && (!modeRes?.ok || modeRes.appliedMode !== 'plan')) {
+        this.readOnlyEnforcedSessions.add(acpSessionId);
+      } else if (effectiveMode !== 'plan') {
+        this.readOnlyEnforcedSessions.delete(acpSessionId);
+      }
+      if (!modeRes?.ok && effectiveMode !== 'auto' && created?.modes?.currentModeId === 'auto') {
+        await client.closeSession(acpSessionId);
+        throw new Error(`New Antigravity session defaulted to auto and could not be downgraded to ${effectiveMode}; blocked execution.`);
+      }
+    }
+
+    const preserveRouteOverride = Boolean(route.isOverride || existing?.routeOverride);
+    const preservedMountId = route.mount?.id || existing?.mountId || null;
+    this.store.setLink(dshSessionId, {
+      engine: 'antigravity',
+      hostId: route.hostId,
+      acpSessionId,
+      cwd: route.cwd,
+      ...(preserveRouteOverride ? { routeOverride: true, mountId: preservedMountId } : {}),
+      model: desiredModelKey || created?.models?.currentModelId || this.getDefaultSelection().model,
+      thoughtLevel: sel.thoughtLevel,
+      mode: effectiveMode || appliedMode || 'accept-edits',
+      appliedMode,
+      ...(isBtwNode
+        ? {
+            role: 'btw',
+            parentSessionId: btwMeta?.parentSessionId || existing?.parentSessionId || '',
+            btwLabel: btwMeta?.label || existing?.btwLabel || '[BTW]',
+            btwQuestion: btwMeta?.question || existing?.btwQuestion || '',
+            seededParentContext: false,
+            syncedParentMsgCount: 0,
+          }
+        : (isFreshPromoted
+            ? { promotedFrom: promoInfo?.sourceSessionId || headerParent }
+            : (existing?.promotedFrom ? { promotedFrom: existing.promotedFrom } : {}))),
+    });
+    this.loadedInProc.add(`${route.hostId}:${acpSessionId}`);
+    return {
+      client,
+      acpSessionId,
+      isBtwNode,
+      isFreshPromoted,
+      needsTranscriptSeed: Boolean(recreatedFromLostSession && !isBtwNode),
+      seedReason: recreatedFromLostSession ? 'recovered' : (isFreshPromoted ? 'promoted' : ''),
+      promoInfo,
+    };
+  }
+
+  async *stream(options) {
+    // Handle lightweight metadata purposes (e.g., auto session title generation) deterministically
+    if (options.purpose) {
+      const title = extractPurposeTitle(options.messages);
+      yield { type: 'block-start', index: 0, blockType: 'text' };
+      yield { type: 'text-delta', index: 0, text: title };
+      yield { type: 'block-end', index: 0, block: { type: 'text', text: title } };
+      yield { type: 'finish', reason: { kind: 'stop' } };
+      return;
+    }
+
+    if (!this.isEnabled()) {
+      yield {
+        type: 'finish',
+        reason: {
+          kind: 'error',
+          failure: {
+            code: 'INVALID_REQUEST',
+            message: 'Antigravity engine is disabled in Settings -> External Agents. Enable it before sending messages.',
+          },
+        },
+      };
+      return;
+    }
+
+    const dshSessionId = String(options.sessionId || `ephemeral-${Date.now()}`);
+    const agent = options.sessionId ? this.ctx?.agents?.get?.(options.sessionId) : undefined;
+    const expectedPresetId = this.store.getPresetId();
+    const currentPresetId = agent?.session ? this.ctx?.agentPresets?.presetForSession?.(agent.session) : expectedPresetId;
+
+    if (currentPresetId !== expectedPresetId) {
+      yield {
+        type: 'finish',
+        reason: {
+          kind: 'error',
+          failure: {
+            code: 'INVALID_REQUEST',
+            message: `External Agent sessions cannot run inside Standard mode. Switch to the "External Agent" (${expectedPresetId}) preset when starting a conversation.`,
+          },
+        },
+      };
+      return;
+    }
+
+    const rawCwd = agent?.session?.header?.cwd;
+    const route = this._resolveRoute(dshSessionId, rawCwd);
+    if (!route.ok) {
+      yield {
+        type: 'finish',
+        reason: {
+          kind: 'error',
+          failure: {
+            code: route.code || 'INVALID_DIRECTORY',
+            message: route.reason,
+          },
+        },
+      };
+      return;
+    }
+
+    if (!this.authManager.isAuthorizedForRun(route.host, 'antigravity')) {
+      yield {
+        type: 'finish',
+        reason: {
+          kind: 'error',
+          failure: {
+            code: 'INVALID_REQUEST',
+            message: `Host "${route.label}" is not signed in to Antigravity. Open Settings -> External Agents to sign in for this host.`,
+          },
+        },
+      };
+      return;
+    }
+
+    let preparedInput;
+    try {
+      preparedInput = await prepareMainChatAttachments({
+        ctx: this.ctx,
+        messages: options.messages,
+        route,
+        dshSessionId,
+        authDir: this.store.getAuthDirForHost(route.host, 'antigravity'),
+        signal: options.signal,
+        logger: this.logger,
+      });
+    } catch (err) {
+      if (options.signal?.aborted) {
+        yield {
+          type: 'finish',
+          reason: { kind: 'aborted', failure: { code: 'ABORTED', message: err?.message || 'Aborted' } },
+        };
+        return;
+      }
+      preparedInput = { promptText: extractLatestUserPrompt(options.messages), images: [] };
+    }
+
+    const promptText = preparedInput.promptText;
+    const preparedImages = Array.isArray(preparedInput.images) ? preparedInput.images : [];
+    if (!promptText && preparedImages.length === 0) {
+      yield { type: 'block-start', index: 0, blockType: 'text' };
+      yield { type: 'text-delta', index: 0, text: '(空消息)' };
+      yield { type: 'block-end', index: 0, block: { type: 'text', text: '(空消息)' } };
+      yield { type: 'finish', reason: { kind: 'stop' } };
+      return;
+    }
+
+    const perm = resolveAcpModeForAgent(this.ctx, agent);
+    const queue = new AsyncQueue();
+    let client;
+    let acpSessionId;
+    let reasoningOpen = false;
+    let reasoningText = '';
+    let textOpen = false;
+    let textContent = '';
+    let nextBlockIndex = 0;
+    let reasoningIndex = -1;
+    let textIndex = -1;
+    const seenToolStates = new Map();
+    const appendPluginRecord = await resolveAppendPluginRecord(this.ctx, this.logger);
+    const toolTracker = createTurnToolTracker(agent?.session, {
+      engine: 'antigravity',
+      hostLabel: route.label,
+      isRemote: Boolean(route.isRemote),
+      appendPluginRecord,
+      logger: this.logger,
+    });
+
+    const ensureReasoning = () => {
+      if (!reasoningOpen) {
+        if (textOpen) {
+          queue.push({ type: 'block-end', index: textIndex, block: { type: 'text', text: textContent } });
+          textOpen = false;
+          textContent = '';
+        }
+        reasoningIndex = nextBlockIndex++;
+        reasoningOpen = true;
+        reasoningText = '';
+        queue.push({ type: 'block-start', index: reasoningIndex, blockType: 'reasoning' });
+      }
+    };
+
+    const ensureText = () => {
+      if (!textOpen) {
+        if (reasoningOpen) {
+          queue.push({ type: 'block-end', index: reasoningIndex, block: { type: 'reasoning', text: reasoningText } });
+          reasoningOpen = false;
+          reasoningText = '';
+        }
+        textIndex = nextBlockIndex++;
+        textOpen = true;
+        textContent = '';
+        queue.push({ type: 'block-start', index: textIndex, blockType: 'text' });
+      }
+    };
+
+    const closeOpenBlocks = () => {
+      if (reasoningOpen) {
+        queue.push({ type: 'block-end', index: reasoningIndex, block: { type: 'reasoning', text: reasoningText } });
+        reasoningOpen = false;
+      }
+      if (textOpen) {
+        queue.push({ type: 'block-end', index: textIndex, block: { type: 'text', text: textContent } });
+        textOpen = false;
+      }
+    };
+
+    const runPromise = (async () => {
+      try {
+        const ensured = await this._ensureAcpSession(
+          route,
+          dshSessionId,
+          options.model,
+          options.reasoningEffort,
+          perm.mode,
+          agent
+        );
+        client = ensured.client;
+        acpSessionId = ensured.acpSessionId;
+        this._touchActivity(route.hostId, acpSessionId);
+
+        this.activeTurns.set(acpSessionId, {
+          dshSessionId: options.sessionId,
+          hostId: route.hostId,
+          hostLabel: route.label,
+          signal: options.signal,
+          closeOpenBlocks,
+        });
+
+        const pendingAskQuestions = new Map(); // callId -> { callId, questions }
+        const answeredAskCallIds = new Set();
+
+        client.setUpdateListener(acpSessionId, (update) => {
+          const kind = update?.sessionUpdate;
+          if (kind === 'agent_thought_chunk') {
+            const delta = update?.content?.text || '';
+            if (delta) {
+              ensureReasoning();
+              reasoningText += delta;
+              queue.push({ type: 'reasoning-delta', index: reasoningIndex, text: delta });
+            }
+          } else if (kind === 'agent_message_chunk') {
+            const delta = update?.content?.text || '';
+            if (delta) {
+              ensureText();
+              textContent += delta;
+              queue.push({ type: 'text-delta', index: textIndex, text: delta });
+            }
+          } else if (kind === 'available_commands_update' && Array.isArray(update?.availableCommands)) {
+            this.availableCommands = update.availableCommands;
+            try {
+              this.onAvailableCommands?.(update.availableCommands);
+            } catch {}
+          } else if (kind === 'session_info_update' && update?.title && agent?.session && !ensured.isBtwNode && !this.subagentBridge?.isManagedChild?.(dshSessionId)) {
+            try {
+              const titleSvc = this.ctx?.get?.('sessionTitle');
+              const rawTitle = typeof update.title === 'string' ? update.title.trim() : '';
+              if (titleSvc?.rename && rawTitle) {
+                titleSvc.rename(agent.session, rawTitle);
+              }
+            } catch {}
+          } else if (kind === 'tool_call' || kind === 'tool_call_update') {
+            const trustedAction = extractTrustedDshMcpAction(update);
+            if (trustedAction) {
+              const tStatus = normalizeToolStatus(update?.status, 'running');
+              if (tStatus === 'completed' || tStatus === 'failed') {
+                this._completeMcpToolCall({
+                  toolCallId: update?.toolCallId,
+                  acpSessionId,
+                });
+              } else {
+                this._recordMcpToolCall({
+                  toolCallId: update?.toolCallId,
+                  acpSessionId,
+                  dshSessionId: options.sessionId,
+                  hostId: route.hostId,
+                  action: trustedAction,
+                  rawInput: update?.rawInput ?? update?.args,
+                });
+              }
+            }
+            // Track pending `ask_question` calls so paused ACP turns automatically
+            // surface DSH's native `ctx.userQuestions.ask` interactive popup.
+            if (isAskQuestionToolName(update?.name)) {
+              const qCallId = String(update?.toolCallId || 'ask_question');
+              const qStatus = normalizeToolStatus(update?.status, 'running');
+              if (qStatus === 'completed' || qStatus === 'failed') {
+                pendingAskQuestions.delete(qCallId);
+              } else if (!answeredAskCallIds.has(qCallId)) {
+                const extracted = extractAcpAskQuestions(update);
+                const prev = pendingAskQuestions.get(qCallId);
+                pendingAskQuestions.set(qCallId, {
+                  callId: qCallId,
+                  questions: extracted.length > 0 ? extracted : (prev?.questions || []),
+                });
+              }
+            }
+            const toolPayload = buildAcpToolEvent(update, {
+              engine: 'antigravity',
+              hostLabel: route.label,
+              isRemote: Boolean(route.isRemote),
+            });
+            if (!toolTracker.emit(toolPayload)) {
+              const formatted = formatPlainToolTrajectory(toolPayload);
+              const callId = toolPayload.callId;
+              if (seenToolStates.get(callId) !== formatted) {
+                seenToolStates.set(callId, formatted);
+                ensureReasoning();
+                const chunk = `\n${formatted}\n`;
+                reasoningText += chunk;
+                queue.push({ type: 'reasoning-delta', index: reasoningIndex, text: chunk });
+              }
+            }
+          }
+        });
+
+        let wirePromptText = promptText;
+        if (ensured.isBtwNode) {
+          const btwMeta = this.subagentBridge?.getBtwChildMeta?.(dshSessionId) || null;
+          const link = this.store.getLink(dshSessionId);
+          const parentId = btwMeta?.parentSessionId || link?.parentSessionId || agent?.session?.header?.parentSession || '';
+          const parentAgent = parentId ? this.ctx?.agents?.get?.(parentId) : null;
+
+          if (!link?.seededParentContext) {
+            const snap = parentAgent
+              ? this._buildSessionTranscriptSnapshot(parentAgent, 14000, 0)
+              : { text: btwMeta?.parentContextText || '', totalEntries: btwMeta?.syncedParentMsgCount || 0 };
+            const ctxText = snap.text || btwMeta?.parentContextText || '';
+            const rawBody = [
+              '这是一条旁路快问（/btw）只读分支对话，仅作答疑与只读查证，不会写入主对话历史，也请不要修改任何文件或执行会产生副作用的命令。请结合当前工作区与下方主对话摘要，用清晰易读的 Markdown 直接回答用户的问题。',
+              ctxText ? `\n<current_conversation_context>\n${ctxText}\n</current_conversation_context>` : '',
+              `\n[旁路提问]\n${promptText}`,
+            ].filter(Boolean).join('\n');
+            wirePromptText = neutralizeSlashCommandsForBtw(rawBody, this.availableCommands);
+            if (link) {
+              this.store.setLink(dshSessionId, {
+                ...link,
+                seededParentContext: true,
+                syncedParentMsgCount: snap.totalEntries || btwMeta?.syncedParentMsgCount || 0,
+              });
+            }
+          } else {
+            const prevCount = Number(link.syncedParentMsgCount || 0);
+            const deltaSnap = parentAgent
+              ? this._buildSessionTranscriptSnapshot(parentAgent, 8000, prevCount)
+              : { text: '', totalEntries: prevCount };
+            const rawBody = [
+              deltaSnap.text ? `<main_conversation_new_turns>\n${deltaSnap.text}\n</main_conversation_new_turns>\n` : '',
+              promptText,
+            ].filter(Boolean).join('\n');
+            wirePromptText = neutralizeSlashCommandsForBtw(rawBody, this.availableCommands);
+            if (deltaSnap.totalEntries > prevCount) {
+              this.store.setLink(dshSessionId, {
+                ...link,
+                syncedParentMsgCount: deltaSnap.totalEntries,
+              });
+            }
+          }
+        } else if (ensured.isFreshPromoted || ensured.needsTranscriptSeed) {
+          const priorSeed = extractPriorMessagesTranscript(options.messages, 16000);
+          const parentSnap = ensured.promoInfo?.sourceBtwMeta?.parentContextText || '';
+          const parts = [];
+          if (parentSnap) {
+            parts.push(`<origin_parent_context>\n${parentSnap.slice(0, 8000)}\n</origin_parent_context>`);
+          }
+          if (priorSeed) {
+            parts.push(`<inherited_conversation_history>\n${priorSeed}\n</inherited_conversation_history>`);
+          }
+          if (parts.length > 0) {
+            if (ensured.seedReason === 'recovered') {
+              parts.push('[说明：底层 Antigravity 会话已重建，请基于以上历史上下文继续回应用户最新消息。]');
+            } else if (perm.mode === 'plan') {
+              parts.push('[说明：请基于以上历史上下文，在当前只读/规划模式下继续回应用户最新消息。]');
+            } else {
+              parts.push('[说明：本会话已由旁路/分支对话转为独立主对话，现已恢复正常读写与命令权限，请基于以上完整上下文继续回应用户最新消息。]');
+            }
+            parts.push(promptText);
+            wirePromptText = parts.join('\n\n');
+          }
+        }
+
+        const MAX_ASK_ROUNDS = 6;
+        let currentPromptText = wirePromptText;
+        let stopReason = null;
+        let aggUsage = null;
+
+        for (let askRound = 0; askRound <= MAX_ASK_ROUNDS; askRound++) {
+          const promptBlocks = [{ type: 'text', text: currentPromptText }];
+          if (askRound === 0 && preparedImages.length > 0) {
+            for (const img of preparedImages) {
+              if (img?.data) {
+                promptBlocks.push({
+                  type: 'image',
+                  mimeType: String(img.mimeType || 'image/png'),
+                  data: img.data,
+                });
+              }
+            }
+          }
+          const res = await client.prompt(
+            acpSessionId,
+            promptBlocks,
+            options.signal
+          );
+          stopReason = res?.stopReason;
+
+          if (res?.usage) {
+            const cachedRead = Number(res.usage.cachedReadTokens || 0);
+            const cachedWrite = Number(res.usage.cachedWriteTokens || 0);
+            const thoughtTok = Number(res.usage.thoughtTokens || 0);
+            const rawIn = Number(res.usage.inputTokens || 0);
+            const uncachedIn = Math.max(0, rawIn - cachedRead);
+            const out = Number(res.usage.outputTokens || 0);
+            const totalTok = Number(res.usage.totalTokens || 0);
+            if (!aggUsage) {
+              aggUsage = {
+                inputTokens: uncachedIn,
+                outputTokens: out,
+                cacheReadTokens: cachedRead,
+                cacheWriteTokens: cachedWrite,
+                reasoningTokens: thoughtTok,
+                totalTokens: totalTok,
+              };
+            } else {
+              aggUsage.inputTokens += uncachedIn;
+              aggUsage.outputTokens += out;
+              aggUsage.cacheReadTokens += cachedRead;
+              aggUsage.cacheWriteTokens += cachedWrite;
+              aggUsage.reasoningTokens += thoughtTok;
+              aggUsage.totalTokens += totalTok;
+            }
+          }
+
+          if (stopReason === 'cancelled' || options.signal?.aborted) break;
+
+          // If `agy acp` paused the turn with an uncompleted `ask_question` tool_call,
+          // bridge it seamlessly into DSH's native `ctx.userQuestions.ask` interactive card
+          // and immediately feed the user's answer back in the next `session/prompt`.
+          const pendingList = [...pendingAskQuestions.values()].filter(
+            (entry) => entry && entry.questions.length > 0 && !answeredAskCallIds.has(entry.callId)
+          );
+          const pendingAsk = pendingList.length > 0 ? pendingList[pendingList.length - 1] : null;
+          if (!pendingAsk || askRound >= MAX_ASK_ROUNDS) break;
+
+          const dshQuestions = mapAcpQuestionsToDsh(pendingAsk.questions);
+          if (dshQuestions.length === 0) break;
+
+          answeredAskCallIds.add(pendingAsk.callId);
+          pendingAskQuestions.delete(pendingAsk.callId);
+          closeOpenBlocks();
+
+          const userQuestions = typeof this.ctx?.get === 'function' ? this.ctx.get('userQuestions') : this.ctx?.userQuestions;
+          const canUseNativeQuestionUi = Boolean(
+            userQuestions &&
+            agent &&
+            agent.session?.header?.origin !== 'subagent' &&
+            !ensured.isBtwNode
+          );
+
+          if (canUseNativeQuestionUi) {
+            const askRes = await askBridgeUserInput({
+              userQuestions,
+              agent,
+              signal: options.signal,
+              sessionId: dshSessionId,
+              beforeAsk: closeOpenBlocks,
+              questions: dshQuestions,
+              logger: this.logger,
+            });
+            if (askRes.aborted || options.signal?.aborted) {
+              stopReason = 'cancelled';
+              break;
+            }
+            if (askRes.ok) {
+              currentPromptText = formatDshAnswersForAcp(dshQuestions, askRes.answer);
+              continue;
+            }
+          }
+
+          // Graceful fallback (e.g. inside subagents or headless environments without UI):
+          // render the questions as readable Markdown so they are never hidden inside a collapsed tool row.
+          const fallbackMd = formatQuestionsAsMarkdownFallback(dshQuestions);
+          if (fallbackMd) {
+            ensureText();
+            const prefix = textContent.trim() ? '\n\n' : '';
+            const block = prefix + fallbackMd;
+            textContent += block;
+            queue.push({ type: 'text-delta', index: textIndex, text: block });
+          }
+          break;
+        }
+
+        closeOpenBlocks();
+
+        if (aggUsage) {
+          queue.push({
+            type: 'usage',
+            usage: {
+              inputTokens: aggUsage.inputTokens,
+              outputTokens: aggUsage.outputTokens,
+              ...(aggUsage.cacheReadTokens > 0 ? { cacheReadTokens: aggUsage.cacheReadTokens } : {}),
+              ...(aggUsage.cacheWriteTokens > 0 ? { cacheWriteTokens: aggUsage.cacheWriteTokens } : {}),
+              ...(aggUsage.reasoningTokens > 0 ? { reasoningTokens: aggUsage.reasoningTokens } : {}),
+              ...(aggUsage.totalTokens > 0 ? { totalTokens: aggUsage.totalTokens } : {}),
+            },
+          });
+        }
+
+        if (stopReason === 'cancelled' || options.signal?.aborted) {
+          queue.push({
+            type: 'finish',
+            reason: { kind: 'aborted', failure: { code: 'ABORTED', message: 'ACP turn cancelled' } },
+          });
+        } else {
+          queue.push({ type: 'finish', reason: { kind: 'stop' } });
+        }
+      } catch (err) {
+        closeOpenBlocks();
+        if (options.signal?.aborted) {
+          queue.push({
+            type: 'finish',
+            reason: { kind: 'aborted', failure: { code: 'ABORTED', message: err?.message || 'Aborted' } },
+          });
+        } else {
+          queue.push({
+            type: 'finish',
+            reason: {
+              kind: 'error',
+              failure: {
+                code: 'TRANSPORT',
+                message: `[Antigravity (${route.label})] ${err?.message || String(err)}`,
+              },
+            },
+          });
+        }
+      } finally {
+        toolTracker.finalizeRunning(options.signal?.aborted ? 'Interrupted' : 'Turn ended unexpectedly');
+        if (acpSessionId) {
+          this.activeTurns.delete(acpSessionId);
+          client?.setUpdateListener(acpSessionId, null);
+          this._touchActivity(route.hostId, acpSessionId);
+        }
+        if (this.pendingDisposeHosts.has(route.hostId) && !this.hasActiveTurnsForHost(route.hostId)) {
+          this.pendingDisposeHosts.delete(route.hostId);
+          void this.disposeHost(route.hostId).catch(() => {});
+        }
+        queue.close();
+      }
+    })();
+
+    for await (const chunk of queue) {
+      yield chunk;
+    }
+    await runPromise;
+  }
+
+  /**
+   * Extract visible user/assistant message entries from a DSH session log for `/btw` context sync.
+   * Never mutates the session or main ACP history.
+   */
+  _extractSessionTranscriptEntries(agent) {
+    const extractFromMsg = (msg) => {
+      if (!msg || typeof msg !== 'object') return null;
+      const role = msg.role;
+      if (role !== 'user' && role !== 'assistant') return null;
+      if (msg.source?.kind === 'runtime-context') return null;
+      let txt = '';
+      if (typeof msg.content === 'string') {
+        txt = msg.content;
+      } else if (Array.isArray(msg.content)) {
+        txt = msg.content
+          .filter((b) => b?.type === 'text' && b.text)
+          .map((b) => b.text)
+          .join('\n');
+      }
+      txt = txt.trim();
+      if (!txt) return null;
+      return `[${role === 'user' ? 'User' : 'Assistant'}]\n${txt.slice(0, 2000)}`;
+    };
+
+    const entries = [];
+    // 1. Prefer session.messages() if exposed by DSH Session
+    try {
+      if (typeof agent?.session?.messages === 'function') {
+        const msgs = agent.session.messages();
+        if (Array.isArray(msgs)) {
+          for (const m of msgs) {
+            const line = extractFromMsg(m);
+            if (line) entries.push(line);
+          }
+        }
+      }
+    } catch {}
+
+    // 2. Fallback to scanning session.log directly for user/message & assistant/message
+    if (entries.length === 0 && Array.isArray(agent?.session?.log)) {
+      for (const ev of agent.session.log) {
+        if (!ev || !ev.data) continue;
+        if (ev.type === 'user/message' || ev.type === 'assistant/message' || ev.type === 'message') {
+          const msg = ev.data.message || ev.data;
+          const inferredRole = msg.role || (ev.type === 'user/message' ? 'user' : ev.type === 'assistant/message' ? 'assistant' : null);
+          const line = extractFromMsg(inferredRole ? { ...msg, role: inferredRole } : msg);
+          if (line) entries.push(line);
+        }
+      }
+    }
+    return entries;
+  }
+
+  _buildSessionTranscriptSnapshot(agent, maxChars = 14000, startIndex = 0) {
+    const all = this._extractSessionTranscriptEntries(agent);
+    const slice = startIndex > 0 ? all.slice(startIndex) : all;
+    if (slice.length === 0) return { text: '', totalEntries: all.length };
+    const picked = [];
+    let total = 0;
+    for (let i = slice.length - 1; i >= 0; i--) {
+      const piece = slice[i];
+      if (total + piece.length > maxChars && picked.length > 0) break;
+      picked.unshift(piece);
+      total += piece.length + 2;
+    }
+    return { text: picked.join('\n\n'), totalEntries: all.length };
+  }
+
+  /**
+   * Execute `/compact` natively against the active Antigravity ACP session.
+   */
+  async runCompact({ agent, instructions = '', signal } = {}) {
+    if (!this.isEnabled()) {
+      throw new Error('Antigravity engine is disabled in Settings.');
+    }
+    const dshSessionId = agent?.id || agent?.session?.id;
+    if (!dshSessionId) {
+      throw new Error('Unable to locate the current session.');
+    }
+    const existing = this.store.getLink(dshSessionId);
+    if (!existing || existing.engine !== 'antigravity' || !existing.acpSessionId) {
+      return { text: 'No Antigravity conversation history to compact yet.' };
+    }
+    if (this.activeTurns.has(existing.acpSessionId)) {
+      throw new Error('A turn is currently running; wait for it to finish before running /compact.');
+    }
+
+    const rawCwd = agent?.session?.header?.cwd;
+    const route = this._resolveRoute(dshSessionId, rawCwd);
+    if (!route.ok) throw new Error(route.reason);
+    if (!this.authManager.isAuthorizedForRun(route.host, 'antigravity')) {
+      throw new Error(`Host "${route.label}" is not signed in to Antigravity.`);
+    }
+
+    const curModel = agent?.model?.current?.();
+    const perm = resolveAcpModeForAgent(this.ctx, agent);
+    const { client, acpSessionId } = await this._ensureAcpSession(
+      route,
+      dshSessionId,
+      curModel?.model || existing.model,
+      curModel?.reasoningEffort || existing.thoughtLevel,
+      perm.mode,
+      agent,
+      { allowRecreate: false }
+    );
+    this._touchActivity(route.hostId, acpSessionId);
+    this.activeTurns.set(acpSessionId, {
+      dshSessionId,
+      hostId: route.hostId,
+      hostLabel: route.label,
+      signal,
+    });
+
+    let beforeUsed = null;
+    let afterUsed = null;
+    let contextSize = null;
+    let replyText = '';
+
+    client.setUpdateListener(acpSessionId, (update) => {
+      if (update?.sessionUpdate === 'usage_update') {
+        const used = Number(update.used || 0);
+        if (beforeUsed === null && used > 0) beforeUsed = used;
+        if (used > 0) afterUsed = used;
+        if (update.size) contextSize = Number(update.size);
+      } else if (update?.sessionUpdate === 'agent_message_chunk' && update?.content?.text) {
+        replyText += update.content.text;
+      } else if (update?.sessionUpdate === 'available_commands_update' && Array.isArray(update.availableCommands)) {
+        this.availableCommands = update.availableCommands;
+        try { this.onAvailableCommands?.(update.availableCommands); } catch {}
+      }
+    });
+
+    const compactLine = instructions ? `/compact ${instructions}` : '/compact';
+    try {
+      const res = await client.prompt(acpSessionId, [{ type: 'text', text: compactLine }], signal);
+      const usageTotal = Number(res?.usage?.totalTokens || 0);
+      const formatTok = (n) => (n >= 1000 ? `${(n / 1000).toFixed(1)}K` : String(n));
+      const detailParts = [];
+      if (afterUsed && contextSize) {
+        detailParts.push(`context usage ${formatTok(afterUsed)} / ${formatTok(contextSize)} tokens`);
+      } else if (usageTotal > 0) {
+        detailParts.push(`summary used ${formatTok(usageTotal)} tokens`);
+      }
+      const header = `Compacted Antigravity (${route.label}) context${detailParts.length ? ` (${detailParts.join(', ')})` : ''}.`;
+      const trimmedReply = replyText.trim();
+      return { text: trimmedReply ? `${header}\n\n${trimmedReply}` : header };
+    } finally {
+      this.activeTurns.delete(acpSessionId);
+      client.setUpdateListener(acpSessionId, null);
+      this._touchActivity(route.hostId, acpSessionId);
+      if (this.pendingDisposeHosts.has(route.hostId) && !this.hasActiveTurnsForHost(route.hostId)) {
+        this.pendingDisposeHosts.delete(route.hostId);
+        void this.disposeHost(route.hostId).catch(() => {});
+      }
+    }
+  }
+
+  hasActiveTurnsForHost(hostId = null) {
+    if (!hostId) return this.activeTurns.size > 0;
+    for (const t of this.activeTurns.values()) {
+      if (t?.hostId === hostId) return true;
+    }
+    return false;
+  }
+
+  async disposeHost(hostId, { deferIfBusy = false } = {}) {
+    if (deferIfBusy && this.hasActiveTurnsForHost(hostId)) {
+      this.pendingDisposeHosts.add(hostId);
+      return { disposed: false, deferred: true };
+    }
+    this.pendingDisposeHosts.delete(hostId);
+    this.clientStarts.delete(hostId);
+    const client = this.clients.get(hostId);
+    this.clients.delete(hostId);
+    this.hostLastActiveAt.delete(hostId);
+    for (const k of [...this.loadedInProc]) {
+      if (k.startsWith(`${hostId}:`)) {
+        const sid = k.slice(hostId.length + 1);
+        this.loadedInProc.delete(k);
+        this.btwSideSessions.delete(sid);
+        this.readOnlyEnforcedSessions.delete(sid);
+      }
+    }
+    for (const k of [...this.sessionLastActiveAt.keys()]) {
+      if (k.startsWith(`${hostId}:`)) this.sessionLastActiveAt.delete(k);
+    }
+    this.recentMcpToolCalls = this.recentMcpToolCalls.filter((r) => r.hostId !== hostId);
+    if (client) {
+      await client.dispose();
+    }
+    return { disposed: true, deferred: false };
+  }
+
+  async disposeAll({ deferIfBusy = false } = {}) {
+    if (deferIfBusy) {
+      const hostIds = new Set([...this.clients.keys(), ...this.clientStarts.keys()]);
+      for (const t of this.activeTurns.values()) {
+        if (t?.hostId) hostIds.add(t.hostId);
+      }
+      const deferredHosts = [];
+      for (const hostId of hostIds) {
+        const res = await this.disposeHost(hostId, { deferIfBusy: true });
+        if (res.deferred) deferredHosts.push(hostId);
+      }
+      return { deferred: deferredHosts.length > 0, deferredHosts };
+    }
+    this.pendingDisposeHosts.clear();
+    this.clientStarts.clear();
+    if (this._idleTimer) {
+      clearInterval(this._idleTimer);
+      this._idleTimer = null;
+    }
+    const all = [...this.clients.values()];
+    this.clients.clear();
+    this.loadedInProc.clear();
+    this.sessionLastActiveAt.clear();
+    this.hostLastActiveAt.clear();
+    this.btwSideSessions.clear();
+    this.readOnlyEnforcedSessions.clear();
+    this.recentMcpToolCalls = [];
+    await Promise.allSettled(all.map((c) => c.dispose()));
+    return { deferred: false, deferredHosts: [] };
+  }
+}

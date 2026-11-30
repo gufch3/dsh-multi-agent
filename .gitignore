@@ -1,0 +1,11 @@
+node_modules/
+.DS_Store
+.env
+.env.*
+*.log
+*.tmp
+*.tgz
+
+# Local plugin state if dataDir points to the checkout root.
+/links.json
+/config.json
