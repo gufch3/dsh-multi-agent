@@ -1,6 +1,12 @@
 import { isAutoApprovePermission, mapToCodexPolicy, readSessionPermissions } from '../permission-bridge.js';
 import { CodexAppServerClient, DEFAULT_CODEX_MODELS } from './codex-client.js';
-import { extractLatestUserPrompt, extractPriorMessagesTranscript, extractPurposeTitle } from './antigravity.js';
+import {
+  extractLatestUserPrompt,
+  extractPriorMessagesTranscript,
+  extractPurposeTitle,
+  toNonNegInt,
+  uncachedPromptTokens,
+} from './antigravity.js';
 import { startHostClient } from '../subagent-bridge.js';
 import { prepareMainChatAttachments } from '../attachments-bridge.js';
 import {
@@ -54,6 +60,13 @@ class AsyncQueue {
   }
 }
 
+export function inferCodexContextWindow(modelId, explicitWindow = null) {
+  const window = toNonNegInt(explicitWindow);
+  if (window > 0) return window;
+  const id = String(modelId || '').toLowerCase();
+  return /^o[134](?:-|$)/.test(id) ? 200000 : 400000;
+}
+
 export function normalizeCodexCatalog(rawModels = DEFAULT_CODEX_MODELS) {
   const list = Array.isArray(rawModels) && rawModels.length > 0 ? rawModels : DEFAULT_CODEX_MODELS;
   const out = [];
@@ -79,12 +92,16 @@ export function normalizeCodexCatalog(rawModels = DEFAULT_CODEX_MODELS) {
     const defaultEffort = m.defaultReasoningEffort && seenEf.has(String(m.defaultReasoningEffort).toLowerCase())
       ? String(m.defaultReasoningEffort).toLowerCase()
       : (efforts[0]?.id || '');
+    const contextWindow = [m.contextWindow, m.modelContextWindow, m.contextLength,
+      m.maxContextTokens, m.maxInputTokens, m.context_window, m.model_context_window]
+      .map(toNonNegInt).find((size) => size > 0);
     out.push({
       id,
       name,
       efforts: efforts.length > 0 ? efforts : null,
       defaultEffort: defaultEffort || null,
       isDefault: Boolean(m.isDefault),
+      ...(contextWindow === undefined ? {} : { contextWindow }),
     });
   }
   return out;
@@ -115,16 +132,33 @@ export function formatCodexItemTrajectory(item, phase = 'started') {
   return payload ? formatPlainToolTrajectory(payload) : null;
 }
 
-function normalizeCodexTokenUsage(tokenUsage) {
-  const b = tokenUsage?.last || tokenUsage?.total;
-  if (!b || typeof b !== 'object') return null;
-  const cachedRead = Number(b.cachedInputTokens || 0);
-  const cachedWrite = Number(b.cacheWriteInputTokens || 0);
-  const rawIn = Number(b.inputTokens || 0);
-  const uncachedIn = Math.max(0, rawIn - cachedRead);
-  const out = Number(b.outputTokens || 0);
-  const reasoningTok = Number(b.reasoningOutputTokens || 0);
-  const total = Number(b.totalTokens || rawIn + out);
+export function extractCodexContextWindow(tokenUsage) {
+  return [tokenUsage?.modelContextWindow, tokenUsage?.model_context_window,
+    tokenUsage?.contextWindow, tokenUsage?.context_window]
+    .map(toNonNegInt).find((size) => size > 0) ?? null;
+}
+
+function hasNonZeroUsage(bucket) {
+  return bucket && typeof bucket === 'object'
+    && [bucket.inputTokens, bucket.outputTokens, bucket.cachedInputTokens,
+      bucket.cacheWriteInputTokens, bucket.reasoningOutputTokens, bucket.totalTokens]
+      .some((tokens) => toNonNegInt(tokens) > 0);
+}
+
+export function normalizeCodexTokenUsage(tokenUsage, { preferLastOnly = false } = {}) {
+  let b = tokenUsage?.last;
+  if (!hasNonZeroUsage(b)) {
+    if (preferLastOnly || !hasNonZeroUsage(tokenUsage?.total)) return null;
+    b = tokenUsage.total;
+  }
+  const cachedRead = toNonNegInt(b.cachedInputTokens);
+  const cachedWrite = toNonNegInt(b.cacheWriteInputTokens);
+  const rawIn = toNonNegInt(b.inputTokens);
+  const out = toNonNegInt(b.outputTokens);
+  const reasoningTok = toNonNegInt(b.reasoningOutputTokens);
+  const reportedTotal = toNonNegInt(b.totalTokens);
+  const uncachedIn = uncachedPromptTokens(rawIn, cachedRead, cachedWrite, out, reportedTotal);
+  const total = reportedTotal || toNonNegInt(uncachedIn + cachedRead + cachedWrite + out);
   return {
     inputTokens: uncachedIn,
     outputTokens: out,
@@ -159,6 +193,7 @@ export class CodexDriver {
     this.clients = new Map(); // hostId -> CodexAppServerClient
     this.clientStarts = new Map(); // hostId -> in-flight startup, including SSH retries
     this.loadedInProc = new Set(); // `${hostId}:${threadId}`
+    this.threadStates = new WeakMap(); // app-server client -> threadId -> usage and model state
     this.activeTurns = new Map(); // threadId -> { dshSessionId, hostId, hostLabel, signal, closeOpenBlocks }
     this.pendingDisposeHosts = new Set(); // hostIds waiting to recycle once active turns drain
     this.btwSideThreads = new Set(); // active /btw Codex threadIds (strictly deny approvals)
@@ -167,6 +202,7 @@ export class CodexDriver {
     this._idleTimer = null;
     this._sweeping = false;
     this.rawCatalog = DEFAULT_CODEX_MODELS;
+    this.learnedContextWindows = new Map();
   }
 
   _touchActivity(hostId, threadId = '') {
@@ -300,39 +336,41 @@ export class CodexDriver {
     }));
   }
 
+  _recordLearnedContextWindow(modelId, size) {
+    const window = toNonNegInt(size);
+    if (!modelId || window === 0 || this.learnedContextWindows.get(modelId) === window) return;
+    this.learnedContextWindows.set(modelId, window);
+    try {
+      this.ctx?.emit?.('llm/models-updated', this.providerId);
+    } catch {}
+  }
+
+  resolveContextWindow(model) {
+    const learned = this.learnedContextWindows.get(model);
+    if (learned !== undefined) return learned;
+    const group = this.getGroupedCatalog().find((g) => g.id === model);
+    return inferCodexContextWindow(model, group?.contextWindow);
+  }
+
   async resolveModel(model) {
     const hit = this.getGroupedCatalog().find((g) => g.id === model);
-    if (hit) {
-      return {
-        provider: this.providerId,
-        id: hit.id,
-        name: hit.name,
-        inputModalities: ['text', 'image'],
-        context: { contextWindow: 400000 },
-        ...(hit.efforts
-          ? {
-              reasoning: {
-                efforts: hit.efforts,
-                defaultEffort: hit.defaultEffort,
-              },
-            }
-          : {}),
-      };
-    }
     return {
       provider: this.providerId,
-      id: model,
-      name: model,
+      id: hit ? hit.id : model,
+      name: hit ? hit.name : model,
       inputModalities: ['text', 'image'],
-      context: { contextWindow: 400000 },
+      context: { contextWindow: this.resolveContextWindow(hit ? hit.id : model) },
+      ...(hit?.efforts ? { reasoning: { efforts: hit.efforts, defaultEffort: hit.defaultEffort } } : {}),
     };
   }
 
   _refreshCatalog(modelsData) {
     if (!Array.isArray(modelsData) || modelsData.length === 0) return;
-    const prevKey = this.getGroupedCatalog().map((g) => `${g.id}:${(g.efforts || []).map((e) => e.id).join(',')}`).join('|');
+    const catalogKey = (groups) => groups
+      .map((g) => `${g.id}:${g.contextWindow ?? ''}:${(g.efforts || []).map((e) => e.id).join(',')}`).join('|');
+    const prevKey = catalogKey(this.getGroupedCatalog());
     this.rawCatalog = modelsData;
-    const nextKey = this.getGroupedCatalog().map((g) => `${g.id}:${(g.efforts || []).map((e) => e.id).join(',')}`).join('|');
+    const nextKey = catalogKey(this.getGroupedCatalog());
     if (prevKey !== nextKey) {
       try {
         this.ctx?.emit?.('llm/models-updated', this.providerId);
@@ -584,6 +622,18 @@ export class CodexDriver {
       : policy;
 
     const sel = this.resolveCodexModelSelection(requestedModel, requestedEffort);
+    let threadStates = this.threadStates.get(client);
+    if (!threadStates) {
+      threadStates = new Map();
+      this.threadStates.set(client, threadStates);
+    }
+    const rememberThread = (threadId, result, hasHistory) => {
+      const model = result?.model || sel.model;
+      const state = { model, hasHistory, usageModel: hasHistory ? null : model };
+      threadStates.set(threadId, state);
+      this.loadedInProc.add(`${route.hostId}:${threadId}`);
+      return state;
+    };
     let recreatedFromLostThread = false;
     if (
       existing &&
@@ -595,7 +645,7 @@ export class CodexDriver {
       let restored = true;
       if (!this.loadedInProc.has(procKey)) {
         try {
-          await client.resumeThread({
+          const resumed = await client.resumeThread({
             threadId: existing.threadId,
             cwd: existing.cwd || route.cwd,
             model: sel.model,
@@ -603,7 +653,7 @@ export class CodexDriver {
             approvalPolicy: effectivePolicy.approvalPolicy,
             config: mcpConfig,
           });
-          this.loadedInProc.add(procKey);
+          rememberThread(existing.threadId, resumed, true);
         } catch (err) {
           if (!allowRecreate || !isCodexThreadNotFoundError(err)) {
             throw err;
@@ -616,6 +666,7 @@ export class CodexDriver {
         }
       }
       if (restored) {
+        const threadState = threadStates.get(existing.threadId) ?? rememberThread(existing.threadId, existing, true);
         if (isBtwNode) {
           this.btwSideThreads.add(existing.threadId);
         }
@@ -636,6 +687,7 @@ export class CodexDriver {
         return {
           client,
           threadId: existing.threadId,
+          threadState,
           sel,
           isBtwNode,
           promotedViaFork: false,
@@ -663,10 +715,11 @@ export class CodexDriver {
       );
 
       let threadId = null;
+      let threadResult;
       let forkedFromParentThread = false;
       if (canForkParent) {
         try {
-          const forked = await client.forkThread({
+          threadResult = await client.forkThread({
             threadId: parentLink.threadId,
             cwd: route.cwd,
             model: sel.model,
@@ -675,7 +728,7 @@ export class CodexDriver {
             config: { mcp_servers: {} },
             ephemeral: false,
           });
-          threadId = forked?.thread?.id || null;
+          threadId = threadResult?.thread?.id || null;
           if (threadId) forkedFromParentThread = true;
         } catch (err) {
           this.logger?.warn?.(`[dsh-agent-bridge] codex BTW node thread/fork fallback to fresh read-only thread: ${err?.message || err}`);
@@ -683,7 +736,7 @@ export class CodexDriver {
       }
 
       if (!threadId) {
-        const started = await client.startThread({
+        threadResult = await client.startThread({
           cwd: route.cwd,
           model: sel.model,
           sandbox: 'read-only',
@@ -691,7 +744,7 @@ export class CodexDriver {
           config: { mcp_servers: {} },
           ephemeral: false,
         });
-        threadId = started?.thread?.id;
+        threadId = threadResult?.thread?.id;
       }
       if (!threadId) throw new Error('Codex BTW 旁路线程创建失败');
 
@@ -716,10 +769,10 @@ export class CodexDriver {
         btwPromptedOnce: false,
         syncedParentMsgCount: forkedFromParentThread ? Number(btwMeta?.syncedParentMsgCount || 0) : 0,
       });
-      this.loadedInProc.add(`${route.hostId}:${threadId}`);
       return {
         client,
         threadId,
+        threadState: rememberThread(threadId, threadResult, forkedFromParentThread),
         sel,
         isBtwNode: true,
         promotedViaFork: false,
@@ -770,10 +823,10 @@ export class CodexDriver {
               approvalPolicy: effectivePolicy.approvalPolicy,
               promotedFrom: sourceSessionId,
             });
-            this.loadedInProc.add(`${route.hostId}:${threadId}`);
             return {
               client,
               threadId,
+              threadState: rememberThread(threadId, forked, true),
               sel,
               isBtwNode: false,
               promotedViaFork: true,
@@ -809,10 +862,10 @@ export class CodexDriver {
         approvalPolicy: effectivePolicy.approvalPolicy,
         promotedFrom: sourceSessionId,
       });
-      this.loadedInProc.add(`${route.hostId}:${threadId}`);
       return {
         client,
         threadId,
+        threadState: rememberThread(threadId, started, false),
         sel,
         isBtwNode: false,
         promotedViaFork: false,
@@ -844,10 +897,10 @@ export class CodexDriver {
       sandbox: effectivePolicy.sandbox,
       approvalPolicy: effectivePolicy.approvalPolicy,
     });
-    this.loadedInProc.add(`${route.hostId}:${threadId}`);
     return {
       client,
       threadId,
+      threadState: rememberThread(threadId, started, false),
       sel,
       isBtwNode: false,
       promotedViaFork: false,
@@ -977,7 +1030,6 @@ export class CodexDriver {
     let nextBlockIndex = 0;
     let reasoningIndex = -1;
     let textIndex = -1;
-    let latestUsage = null;
     const seenItems = new Map();
     const appendPluginRecord = await resolveAppendPluginRecord(this.ctx, this.logger);
     const toolTracker = createTurnToolTracker(agent?.session, {
@@ -1062,7 +1114,13 @@ export class CodexDriver {
         );
         client = ensured.client;
         threadId = ensured.threadId;
-        const sel = ensured.sel;
+        const { sel, threadState } = ensured;
+        // Cumulative usage is only attributable to this turn on a fresh thread.
+        const allowTotalFallback = !threadState.hasHistory;
+        const needsModelStep = threadState.model !== sel.model || threadState.usageModel !== sel.model;
+        let turnRequested = false;
+        let latestUsage = null;
+        let fallbackUsage = null;
         this._touchActivity(route.hostId, threadId);
 
         this.activeTurns.set(threadId, {
@@ -1080,6 +1138,7 @@ export class CodexDriver {
 
         client.setThreadListener(threadId, (method, params) => {
           if (method === 'turn/started') {
+            if (turnRequested) threadState.model = sel.model;
             if (params?.turn?.id) {
               turnId = params.turn.id;
               resolveTurnIdReady?.(turnId);
@@ -1127,8 +1186,19 @@ export class CodexDriver {
               }
             }
           } else if (method === 'thread/tokenUsage/updated') {
-            const u = normalizeCodexTokenUsage(params?.tokenUsage);
-            if (u) latestUsage = u;
+            const tokenUsage = params?.tokenUsage;
+            const usage = turnRequested ? normalizeCodexTokenUsage(tokenUsage, { preferLastOnly: true }) : null;
+            const contextWindow = extractCodexContextWindow(tokenUsage);
+            if (contextWindow !== null && (!needsModelStep || usage)) {
+              this._recordLearnedContextWindow(sel.model, contextWindow);
+            }
+            if (usage) {
+              latestUsage = usage;
+              threadState.model = sel.model;
+              threadState.usageModel = sel.model;
+            } else if (turnRequested && allowTotalFallback && !latestUsage) {
+              fallbackUsage = normalizeCodexTokenUsage(tokenUsage) ?? fallbackUsage;
+            }
           } else if (method === 'turn/completed') {
             resolveTurn(params?.turn || { status: 'completed' });
           } else if (method === 'error' && !params?.willRetry) {
@@ -1223,6 +1293,8 @@ export class CodexDriver {
           }
         }
 
+        turnRequested = true;
+        threadState.hasHistory = true;
         const startRes = await client.startTurn({
           threadId,
           input: turnInput,
@@ -1232,6 +1304,7 @@ export class CodexDriver {
           sandboxPolicy: buildCodexSandboxPolicy(turnPolicy.sandbox),
           approvalPolicy: turnPolicy.approvalPolicy,
         });
+        threadState.model = sel.model;
         if (startRes?.turn?.id) {
           turnId = startRes.turn.id;
           sendInterruptIfReady();
@@ -1260,11 +1333,10 @@ export class CodexDriver {
         const completedTurn = await turnDone;
         closeOpenBlocks();
 
-        if (latestUsage) {
-          queue.push({ type: 'usage', usage: latestUsage });
-        }
-
         const status = completedTurn?.status || 'completed';
+        const usage = latestUsage ?? (status === 'completed' && !options.signal?.aborted ? fallbackUsage : null);
+        if (usage) queue.push({ type: 'usage', usage });
+
         if (status === 'interrupted' || options.signal?.aborted) {
           queue.push({
             type: 'finish',
@@ -1355,7 +1427,7 @@ export class CodexDriver {
     const permState = readSessionPermissions(this.ctx, agent);
     const policy = mapToCodexPolicy(permState);
     const curModel = agent?.model?.current?.();
-    const { client, threadId } = await this._ensureCodexThread(
+    const { client, threadId, threadState } = await this._ensureCodexThread(
       route,
       dshSessionId,
       curModel?.model || existing.model,
@@ -1382,7 +1454,11 @@ export class CodexDriver {
 
     client.setThreadListener(threadId, (method, params) => {
       if (method === 'thread/tokenUsage/updated') {
-        lastUsage = normalizeCodexTokenUsage(params?.tokenUsage);
+        const tokenUsage = params?.tokenUsage;
+        const contextWindow = extractCodexContextWindow(tokenUsage);
+        if (contextWindow !== null) this._recordLearnedContextWindow(threadState.model, contextWindow);
+        const usage = normalizeCodexTokenUsage(tokenUsage, { preferLastOnly: true });
+        if (usage) lastUsage = usage;
       } else if (
         method === 'turn/completed' ||
         (method === 'item/completed' && params?.item?.type === 'contextCompaction')
@@ -1396,6 +1472,7 @@ export class CodexDriver {
     try {
       if (signal?.aborted) throw new Error('Cancelled');
       signal?.addEventListener('abort', onCompactAbort, { once: true });
+      threadState.hasHistory = true;
       await client.compactThread(threadId);
       const outcome = await donePromise;
       if (outcome === 'aborted' || signal?.aborted) throw new Error('Cancelled');

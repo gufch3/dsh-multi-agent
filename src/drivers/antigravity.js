@@ -206,30 +206,56 @@ export function parseEffortFromModel(m) {
   return { baseId, effort, baseName };
 }
 
+export function toNonNegInt(value) {
+  const n = typeof value === 'number' || typeof value === 'string' ? Number(value) : 0;
+  return Number.isFinite(n) && n > 0 ? Math.round(n) : 0;
+}
+
+export function uncachedPromptTokens(rawInput, cacheRead, cacheWrite, output, total) {
+  const cached = cacheRead + cacheWrite;
+  // Some providers report input separately from cache reads and writes.
+  if (total > 0 && total === rawInput + cached + output) return rawInput;
+  return Math.max(0, rawInput - cached);
+}
+
+export function inferAntigravityContextWindow(modelId, explicitWindow = null) {
+  const window = toNonNegInt(explicitWindow);
+  if (window > 0) return window;
+  const id = String(modelId || '').toLowerCase();
+  if (/claude/.test(id)) return /(?:^|[-_])(?:1m|1000k)(?:$|[-_])/.test(id) ? 1000000 : 200000;
+  if (/gpt-oss/.test(id)) return 128000;
+  if (/^gpt-/.test(id)) return 400000;
+  return 1048576; // Gemini and unknown Antigravity models
+}
+
 export function buildGroupedCatalog(rawModels) {
   const groups = new Map();
   for (const m of rawModels || []) {
     if (!m?.modelId) continue;
     const { baseId, effort, baseName } = parseEffortFromModel(m);
-    if (!effort) {
-      groups.set(baseId, {
-        id: baseId,
-        name: m.name || baseId,
-        compositeByEffort: null,
-      });
-      continue;
-    }
+    const contextWindow = [m.contextWindow, m.contextLength, m.maxInputTokens,
+      m.maxContextTokens, m.inputTokenLimit, m.context_window]
+      .map(toNonNegInt).find((size) => size > 0);
     let g = groups.get(baseId);
     if (!g) {
       g = { id: baseId, name: baseName, compositeByEffort: new Map() };
       groups.set(baseId, g);
     }
-    g.compositeByEffort.set(effort, m.modelId);
+    if (effort) {
+      g.compositeByEffort.set(effort, m.modelId);
+    } else {
+      g.hasBaseModel = true;
+      g.name = baseName;
+    }
+    if (contextWindow !== undefined && (!effort || g.contextWindow === undefined)) {
+      g.contextWindow = contextWindow;
+    }
   }
 
   const result = [];
   for (const g of groups.values()) {
-    if (g.compositeByEffort && g.compositeByEffort.size > 1) {
+    const context = g.contextWindow ? { contextWindow: g.contextWindow } : {};
+    if (g.compositeByEffort.size > 1 || (g.hasBaseModel && g.compositeByEffort.size === 1)) {
       const sortedEfforts = [...g.compositeByEffort.keys()].sort(
         (a, b) => EFFORT_ORDER.indexOf(a) - EFFORT_ORDER.indexOf(b)
       );
@@ -241,9 +267,10 @@ export function buildGroupedCatalog(rawModels) {
         name: g.name,
         efforts: sortedEfforts.map((eid) => ({ id: eid, name: EFFORT_LABELS[eid] || eid })),
         defaultEffort,
-        compositeByEffort: g.compositeByEffort,
+        compositeByEffort: new Map(sortedEfforts.map((eid) => [eid, g.compositeByEffort.get(eid)])),
+        ...context,
       });
-    } else if (g.compositeByEffort && g.compositeByEffort.size === 1) {
+    } else if (g.compositeByEffort.size === 1) {
       const [[onlyEffort, onlyComposite]] = [...g.compositeByEffort.entries()];
       result.push({
         id: onlyComposite,
@@ -251,6 +278,7 @@ export function buildGroupedCatalog(rawModels) {
         efforts: null,
         defaultEffort: undefined,
         compositeByEffort: null,
+        ...context,
       });
     } else {
       result.push({
@@ -259,10 +287,42 @@ export function buildGroupedCatalog(rawModels) {
         efforts: null,
         defaultEffort: undefined,
         compositeByEffort: null,
+        ...context,
       });
     }
   }
   return result;
+}
+
+export function normalizeAntigravityTurnUsage({ aggUsage = null, latestUsageUpdate = null } = {}) {
+  let inputTokens = toNonNegInt(aggUsage?.inputTokens);
+  const outputTokens = toNonNegInt(aggUsage?.outputTokens);
+  let cacheReadTokens = toNonNegInt(aggUsage?.cacheReadTokens);
+  let cacheWriteTokens = toNonNegInt(aggUsage?.cacheWriteTokens);
+  const reasoningTokens = toNonNegInt(aggUsage?.reasoningTokens);
+  let totalTokens = toNonNegInt(aggUsage?.totalTokens);
+  const used = toNonNegInt(latestUsageUpdate?.used);
+  if (used > 0) {
+    const billedPrompt = inputTokens + cacheReadTokens + cacheWriteTokens;
+    // Project billed cache proportions onto the current context occupancy.
+    if (billedPrompt > 0) {
+      cacheReadTokens = Math.min(used, Math.round(used * (cacheReadTokens / billedPrompt)));
+      cacheWriteTokens = Math.min(used - cacheReadTokens, Math.round(used * (cacheWriteTokens / billedPrompt)));
+    }
+    inputTokens = Math.max(0, used - cacheReadTokens - cacheWriteTokens);
+    totalTokens = toNonNegInt(used + outputTokens);
+  } else if (!(inputTokens || outputTokens || cacheReadTokens || cacheWriteTokens || reasoningTokens || totalTokens)) {
+    return null;
+  }
+
+  return {
+    inputTokens,
+    outputTokens,
+    ...(cacheReadTokens > 0 ? { cacheReadTokens } : {}),
+    ...(cacheWriteTokens > 0 ? { cacheWriteTokens } : {}),
+    ...(reasoningTokens > 0 ? { reasoningTokens } : {}),
+    ...(totalTokens > 0 ? { totalTokens } : {}),
+  };
 }
 
 export function extractLatestUserPrompt(messages = []) {
@@ -793,6 +853,7 @@ export class AntigravityDriver {
     this._idleTimer = null;
     this._sweeping = false;
     this.rawCatalog = DEFAULT_ANTIGRAVITY_MODELS;
+    this.learnedContextWindows = new Map();
     this.availableCommands = [];
     this.onAvailableCommands = null; // optional callback(commands)
   }
@@ -1141,38 +1202,45 @@ export class AntigravityDriver {
     }));
   }
 
+  _recordLearnedContextWindow(modelId, size) {
+    const { baseId } = parseEffortFromModel({ modelId });
+    const window = toNonNegInt(size);
+    if (!baseId || window === 0 || this.learnedContextWindows.get(baseId) === window) return;
+    this.learnedContextWindows.set(baseId, window);
+    try {
+      this.ctx?.emit?.('llm/models-updated', this.providerId);
+    } catch {}
+  }
+
+  resolveContextWindow(model) {
+    const { baseId } = parseEffortFromModel({ modelId: model });
+    const learned = this.learnedContextWindows.get(baseId);
+    if (learned !== undefined) return learned;
+    const group = this.getGroupedCatalog().find((g) => parseEffortFromModel({ modelId: g.id }).baseId === baseId);
+    return inferAntigravityContextWindow(baseId, group?.contextWindow);
+  }
+
   async resolveModel(model) {
     const hit = this.getGroupedCatalog().find((g) => g.id === model);
-    if (hit) {
-      return {
-        provider: this.providerId,
-        id: hit.id,
-        name: hit.name,
-        inputModalities: ['text', 'image'],
-        context: { contextWindow: 1048576 },
-        ...(hit.efforts
-          ? {
-              reasoning: {
-                efforts: hit.efforts,
-                defaultEffort: hit.defaultEffort,
-              },
-            }
-          : {}),
-      };
-    }
     return {
       provider: this.providerId,
-      id: model,
-      name: model,
+      id: hit ? hit.id : model,
+      name: hit ? hit.name : model,
       inputModalities: ['text', 'image'],
-      context: { contextWindow: 1048576 },
+      context: { contextWindow: this.resolveContextWindow(hit ? hit.id : model) },
+      ...(hit?.efforts ? { reasoning: { efforts: hit.efforts, defaultEffort: hit.defaultEffort } } : {}),
     };
   }
 
   _refreshCatalog(availableModels) {
-    if (Array.isArray(availableModels) && availableModels.length > 0) {
-      this.rawCatalog = availableModels;
-      this.ctx?.emit?.('llm/models-updated', this.providerId);
+    if (!Array.isArray(availableModels) || availableModels.length === 0) return;
+    const catalogKey = (groups) => JSON.stringify(groups, (_key, value) => value instanceof Map ? [...value] : value);
+    const prevKey = catalogKey(this.getGroupedCatalog());
+    this.rawCatalog = availableModels;
+    if (prevKey !== catalogKey(this.getGroupedCatalog())) {
+      try {
+        this.ctx?.emit?.('llm/models-updated', this.providerId);
+      } catch {}
     }
   }
 
@@ -1568,6 +1636,7 @@ export class AntigravityDriver {
         return {
           client,
           acpSessionId: rec.acpSessionId,
+          sel: desiredModelKey ? sel : this.resolveAcpModelSelection(rec.model, rec.thoughtLevel),
           isBtwNode,
           isFreshPromoted: false,
           needsTranscriptSeed: false,
@@ -1614,14 +1683,16 @@ export class AntigravityDriver {
 
     const preserveRouteOverride = Boolean(route.isOverride || existing?.routeOverride);
     const preservedMountId = route.mount?.id || existing?.mountId || null;
+    const model = desiredModelKey || created?.models?.currentModelId || this.getDefaultSelection().model;
+    const resolvedSel = desiredModelKey ? sel : this.resolveAcpModelSelection(model, requestedEffort);
     this.store.setLink(dshSessionId, {
       engine: 'antigravity',
       hostId: route.hostId,
       acpSessionId,
       cwd: route.cwd,
       ...(preserveRouteOverride ? { routeOverride: true, mountId: preservedMountId } : {}),
-      model: desiredModelKey || created?.models?.currentModelId || this.getDefaultSelection().model,
-      thoughtLevel: sel.thoughtLevel,
+      model,
+      thoughtLevel: resolvedSel.thoughtLevel,
       mode: effectiveMode || appliedMode || 'accept-edits',
       appliedMode,
       ...(isBtwNode
@@ -1641,6 +1712,7 @@ export class AntigravityDriver {
     return {
       client,
       acpSessionId,
+      sel: resolvedSel,
       isBtwNode,
       isFreshPromoted,
       needsTranscriptSeed: Boolean(recreatedFromLostSession && !isBtwNode),
@@ -1827,6 +1899,7 @@ export class AntigravityDriver {
         );
         client = ensured.client;
         acpSessionId = ensured.acpSessionId;
+        const sel = ensured.sel;
         this._touchActivity(route.hostId, acpSessionId);
 
         this.activeTurns.set(acpSessionId, {
@@ -1839,10 +1912,15 @@ export class AntigravityDriver {
 
         const pendingAskQuestions = new Map(); // callId -> { callId, questions }
         const answeredAskCallIds = new Set();
+        const latestUsageUpdate = {};
 
         client.setUpdateListener(acpSessionId, (update) => {
           const kind = update?.sessionUpdate;
-          if (kind === 'agent_thought_chunk') {
+          if (kind === 'usage_update') {
+            const used = toNonNegInt(update.used);
+            if (used > 0) latestUsageUpdate.used = used;
+            this._recordLearnedContextWindow(sel.baseModel, update.size);
+          } else if (kind === 'agent_thought_chunk') {
             const delta = update?.content?.text || '';
             if (delta) {
               ensureReasoning();
@@ -1992,7 +2070,14 @@ export class AntigravityDriver {
         const MAX_ASK_ROUNDS = 6;
         let currentPromptText = wirePromptText;
         let stopReason = null;
-        let aggUsage = null;
+        const aggUsage = {
+          inputTokens: 0,
+          outputTokens: 0,
+          cacheReadTokens: 0,
+          cacheWriteTokens: 0,
+          reasoningTokens: 0,
+          totalTokens: 0,
+        };
 
         for (let askRound = 0; askRound <= MAX_ASK_ROUNDS; askRound++) {
           const promptBlocks = [{ type: 'text', text: currentPromptText }];
@@ -2015,30 +2100,17 @@ export class AntigravityDriver {
           stopReason = res?.stopReason;
 
           if (res?.usage) {
-            const cachedRead = Number(res.usage.cachedReadTokens || 0);
-            const cachedWrite = Number(res.usage.cachedWriteTokens || 0);
-            const thoughtTok = Number(res.usage.thoughtTokens || 0);
-            const rawIn = Number(res.usage.inputTokens || 0);
-            const uncachedIn = Math.max(0, rawIn - cachedRead);
-            const out = Number(res.usage.outputTokens || 0);
-            const totalTok = Number(res.usage.totalTokens || 0);
-            if (!aggUsage) {
-              aggUsage = {
-                inputTokens: uncachedIn,
-                outputTokens: out,
-                cacheReadTokens: cachedRead,
-                cacheWriteTokens: cachedWrite,
-                reasoningTokens: thoughtTok,
-                totalTokens: totalTok,
-              };
-            } else {
-              aggUsage.inputTokens += uncachedIn;
-              aggUsage.outputTokens += out;
-              aggUsage.cacheReadTokens += cachedRead;
-              aggUsage.cacheWriteTokens += cachedWrite;
-              aggUsage.reasoningTokens += thoughtTok;
-              aggUsage.totalTokens += totalTok;
-            }
+            const cachedRead = toNonNegInt(res.usage.cachedReadTokens);
+            const cachedWrite = toNonNegInt(res.usage.cachedWriteTokens);
+            const rawIn = toNonNegInt(res.usage.inputTokens);
+            const out = toNonNegInt(res.usage.outputTokens);
+            const total = toNonNegInt(res.usage.totalTokens);
+            aggUsage.inputTokens += uncachedPromptTokens(rawIn, cachedRead, cachedWrite, out, total);
+            aggUsage.outputTokens += out;
+            aggUsage.cacheReadTokens += cachedRead;
+            aggUsage.cacheWriteTokens += cachedWrite;
+            aggUsage.reasoningTokens += toNonNegInt(res.usage.thoughtTokens);
+            aggUsage.totalTokens += total;
           }
 
           if (stopReason === 'cancelled' || options.signal?.aborted) break;
@@ -2102,19 +2174,8 @@ export class AntigravityDriver {
 
         closeOpenBlocks();
 
-        if (aggUsage) {
-          queue.push({
-            type: 'usage',
-            usage: {
-              inputTokens: aggUsage.inputTokens,
-              outputTokens: aggUsage.outputTokens,
-              ...(aggUsage.cacheReadTokens > 0 ? { cacheReadTokens: aggUsage.cacheReadTokens } : {}),
-              ...(aggUsage.cacheWriteTokens > 0 ? { cacheWriteTokens: aggUsage.cacheWriteTokens } : {}),
-              ...(aggUsage.reasoningTokens > 0 ? { reasoningTokens: aggUsage.reasoningTokens } : {}),
-              ...(aggUsage.totalTokens > 0 ? { totalTokens: aggUsage.totalTokens } : {}),
-            },
-          });
-        }
+        const finalUsage = normalizeAntigravityTurnUsage({ aggUsage, latestUsageUpdate });
+        if (finalUsage) queue.push({ type: 'usage', usage: finalUsage });
 
         if (stopReason === 'cancelled' || options.signal?.aborted) {
           queue.push({
@@ -2260,7 +2321,7 @@ export class AntigravityDriver {
 
     const curModel = agent?.model?.current?.();
     const perm = resolveAcpModeForAgent(this.ctx, agent);
-    const { client, acpSessionId } = await this._ensureAcpSession(
+    const { client, acpSessionId, sel } = await this._ensureAcpSession(
       route,
       dshSessionId,
       curModel?.model || existing.model,
@@ -2277,17 +2338,19 @@ export class AntigravityDriver {
       signal,
     });
 
-    let beforeUsed = null;
     let afterUsed = null;
     let contextSize = null;
     let replyText = '';
 
     client.setUpdateListener(acpSessionId, (update) => {
       if (update?.sessionUpdate === 'usage_update') {
-        const used = Number(update.used || 0);
-        if (beforeUsed === null && used > 0) beforeUsed = used;
+        const used = toNonNegInt(update.used);
         if (used > 0) afterUsed = used;
-        if (update.size) contextSize = Number(update.size);
+        const size = toNonNegInt(update.size);
+        if (size > 0) {
+          contextSize = size;
+          this._recordLearnedContextWindow(sel.baseModel, contextSize);
+        }
       } else if (update?.sessionUpdate === 'agent_message_chunk' && update?.content?.text) {
         replyText += update.content.text;
       } else if (update?.sessionUpdate === 'available_commands_update' && Array.isArray(update.availableCommands)) {
@@ -2299,7 +2362,7 @@ export class AntigravityDriver {
     const compactLine = instructions ? `/compact ${instructions}` : '/compact';
     try {
       const res = await client.prompt(acpSessionId, [{ type: 'text', text: compactLine }], signal);
-      const usageTotal = Number(res?.usage?.totalTokens || 0);
+      const usageTotal = toNonNegInt(res?.usage?.totalTokens);
       const formatTok = (n) => (n >= 1000 ? `${(n / 1000).toFixed(1)}K` : String(n));
       const detailParts = [];
       if (afterUsed && contextSize) {

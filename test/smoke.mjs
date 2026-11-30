@@ -100,6 +100,8 @@ import { CodexAppServerClient, DEFAULT_CODEX_MODELS } from '../src/drivers/codex
 import {
   AntigravityDriver,
   buildGroupedCatalog,
+  inferAntigravityContextWindow,
+  normalizeAntigravityTurnUsage,
   formatToolTrajectoryEntry,
   extractLatestUserPrompt,
   extractPurposeTitle,
@@ -115,6 +117,9 @@ import {
 import {
   CodexDriver,
   normalizeCodexCatalog,
+  inferCodexContextWindow,
+  extractCodexContextWindow,
+  normalizeCodexTokenUsage,
   buildCodexSandboxPolicy,
   formatCodexItemTrajectory,
 } from '../src/drivers/codex.js';
@@ -1193,6 +1198,337 @@ try {
       messages: [{ role: 'user', content: 'after restart' }],
     })) {}
     assert.equal(calls.some((c) => c.op === 'resumeThread' && c.opts.threadId === 'cx-thread-1'), true);
+  });
+
+  // v0.1.1 Batch 1 regression coverage for the DSH token meter.
+  await test('v0.1.1 Batch 1: Antigravity context windows and projected turn usage', async () => {
+    const model = 'claude-opus-5-5';
+    assert.equal(inferAntigravityContextWindow(model), 200000);
+    assert.equal(inferAntigravityContextWindow('Claude-opus-1000K'), 1000000);
+    assert.equal(inferAntigravityContextWindow('claude-opus_1m_preview'), 1000000);
+    assert.equal(inferAntigravityContextWindow('claude-opus-1max'), 200000);
+    assert.equal(inferAntigravityContextWindow('gpt-5'), 400000);
+    assert.equal(inferAntigravityContextWindow('gemini-4-neon', '900000.4'), 900000);
+    const invalidCounts = [NaN, Infinity, -Infinity, -1, 0, 0.4, 'bad'];
+    for (const count of invalidCounts) {
+      assert.equal(inferAntigravityContextWindow(model, count), 200000);
+      assert.equal(normalizeAntigravityTurnUsage({ latestUsageUpdate: { used: count } }), null);
+    }
+    const catalog = buildGroupedCatalog([
+      { modelId: 'gemini-test-low' },
+      { modelId: 'gemini-test-high', contextWindow: 0.4, inputTokenLimit: '900000.4' },
+      { modelId: 'gpt-oss-test-medium', context_window: 120000 },
+      { modelId: 'claude-test', maxInputTokens: 180000 },
+    ]);
+    assert.deepEqual(catalog.map(({ id, contextWindow }) => [id, contextWindow]), [
+      ['gemini-test', 900000], ['gpt-oss-test-medium', 120000], ['claude-test', 180000],
+    ]);
+    const mixedModels = [
+      { modelId: 'gemini-4-neon', name: 'Gemini Neon', contextWindow: '960000' },
+      { modelId: 'gemini-4-neon-low', contextWindow: 900000 },
+      { modelId: 'gemini-4-neon-high' },
+    ];
+    const [grouped] = buildGroupedCatalog(mixedModels);
+    assert.deepEqual(buildGroupedCatalog([...mixedModels].reverse()), [grouped]);
+    assert.equal(grouped.name, 'Gemini Neon');
+    assert.equal(grouped.contextWindow, 960000);
+    assert.equal(grouped.defaultEffort, 'high');
+    assert.deepEqual(grouped.efforts.map(({ id }) => id), ['low', 'high']);
+    assert.equal(grouped.compositeByEffort.get('low'), 'gemini-4-neon-low');
+    assert.equal(buildGroupedCatalog(mixedModels.slice(0, 2))[0].id, 'gemini-4-neon');
+
+    const billed = { inputTokens: 37844581, cachedReadTokens: 37087690, outputTokens: 133484 };
+    const usageUpdate = { sessionUpdate: 'usage_update', used: 185000, size: 1048576 };
+    const aggUsage = {
+      inputTokens: billed.inputTokens - billed.cachedReadTokens,
+      cacheReadTokens: billed.cachedReadTokens,
+      outputTokens: billed.outputTokens,
+    };
+    const projected = normalizeAntigravityTurnUsage({ aggUsage, latestUsageUpdate: usageUpdate });
+    const pressure = projected.inputTokens + (projected.cacheReadTokens ?? 0) + (projected.cacheWriteTokens ?? 0);
+    assert.equal(pressure, 185000);
+    assert.equal(Math.round(projected.cacheReadTokens / pressure * 100), 98);
+    assert.equal(projected.outputTokens, 133484);
+    assert.equal(projected.totalTokens, 318484);
+    assert.deepEqual(normalizeAntigravityTurnUsage({ latestUsageUpdate: usageUpdate }), {
+      inputTokens: 185000, outputTokens: 0, totalTokens: 185000,
+    });
+    assert.deepEqual(normalizeAntigravityTurnUsage({
+      aggUsage: { inputTokens: 2, outputTokens: 2, cacheReadTokens: 3, cacheWriteTokens: 5, reasoningTokens: 1 },
+      latestUsageUpdate: { used: 100 },
+    }), { inputTokens: 20, outputTokens: 2, cacheReadTokens: 30, cacheWriteTokens: 50, reasoningTokens: 1, totalTokens: 102 });
+    const malformedUsage = {
+      inputTokens: Infinity, outputTokens: '20.6', cacheReadTokens: 'bad',
+      cacheWriteTokens: 7.6, reasoningTokens: -Infinity, totalTokens: NaN,
+    };
+    assert.deepEqual(normalizeAntigravityTurnUsage({ aggUsage: malformedUsage }), {
+      inputTokens: 0, outputTokens: 21, cacheWriteTokens: 8,
+    });
+    assert.deepEqual(normalizeAntigravityTurnUsage({
+      aggUsage: malformedUsage, latestUsageUpdate: { used: '35.6' },
+    }), { inputTokens: 0, outputTokens: 21, cacheWriteTokens: 36, totalTokens: 57 });
+
+    const store = new BridgeStore({ dataDir: path.join(tmpRoot, 'batch-1-antigravity') });
+    const events = [];
+    const route = { ok: true, hostId: 'local', host: store.getLocalHost(), cwd: tmpRoot, label: 'Local' };
+    const driver = new AntigravityDriver({
+      ctx: { emit(...args) { events.push(args); throw new Error('Broken models-updated subscriber'); } },
+      store,
+      authManager: { isAuthorizedForRun: () => true },
+      mountManager: { resolveRouteForCwd: () => route },
+    });
+    let listener;
+    let sessionCount = 0;
+    let createdModels;
+    const appliedModels = [];
+    let usageUpdates = [{ ...usageUpdate, size: 900000 }];
+    let responseUsage = billed;
+    driver.clients.set('local', {
+      isAlive: () => true,
+      async ensureStarted() {},
+      async newSession() { return { sessionId: `acp-batch-1-${++sessionCount}`, models: createdModels }; },
+      async setModel(_sessionId, compositeModel) { appliedModels.push(compositeModel); },
+      async setMode(_sessionId, mode) { return { ok: true, appliedMode: mode }; },
+      setUpdateListener(_sessionId, fn) { listener = fn; },
+      async prompt() {
+        for (const update of usageUpdates) listener(update);
+        return { stopReason: 'end_turn', usage: responseUsage };
+      },
+    });
+    const windowFor = async (id) => (await driver.resolveModel(id)).context.contextWindow;
+    const sessionId = 'batch-1-antigravity';
+    const streamUsage = async (selectedModel) => {
+      const chunks = [];
+      for await (const chunk of driver.stream({
+        sessionId, model: selectedModel, messages: [{ role: 'user', content: 'Test token usage' }],
+      })) chunks.push(chunk);
+      assert.equal(chunks.at(-1)?.reason?.kind, 'stop', chunks.at(-1)?.reason?.failure?.message);
+      return chunks.filter((chunk) => chunk.type === 'usage');
+    };
+
+    assert.equal(await windowFor(model), 200000);
+    assert.equal(await windowFor('gemini-4-neon'), 1048576);
+    assert.equal(await windowFor('gpt-oss-120b'), 128000);
+    assert.deepEqual(await streamUsage('gemini-4-neon-high'), [{ type: 'usage', usage: projected }]);
+    assert.equal(await windowFor(model), 200000);
+    assert.deepEqual(events.splice(0), [['llm/models-updated', 'antigravity']]);
+
+    usageUpdates = [usageUpdate, { ...usageUpdate, used: 0, size: 1000000 },
+      ...invalidCounts.map((value) => ({ ...usageUpdate, used: value, size: value }))];
+    assert.deepEqual(await streamUsage(`${model}-high`), [{ type: 'usage', usage: projected }]);
+    assert.deepEqual(appliedModels, ['gemini-4-neon-high', `${model}-high`]);
+    assert.equal(sessionCount, 1);
+    assert.equal(await windowFor('gemini-4-neon'), 900000);
+    assert.equal(await windowFor(model), 1000000);
+    assert.equal(await windowFor(`${model}-low`), 1000000);
+    assert.deepEqual(events, [['llm/models-updated', 'antigravity'], ['llm/models-updated', 'antigravity']]);
+
+    usageUpdates = [];
+    responseUsage = { ...billed, totalTokens: billed.inputTokens + billed.outputTokens };
+    assert.deepEqual(await streamUsage(`${model}-high`), [
+      { type: 'usage', usage: { ...aggUsage, totalTokens: responseUsage.totalTokens } },
+    ]);
+
+    for (const inputTokens of [1000, 300]) {
+      responseUsage = { inputTokens, cachedReadTokens: 600, cachedWriteTokens: 100, outputTokens: 120, totalTokens: 1120 };
+      const [chunk] = await streamUsage(`${model}-high`);
+      assert.deepEqual(chunk.usage, {
+        inputTokens: 300, cacheReadTokens: 600, cacheWriteTokens: 100, outputTokens: 120, totalTokens: 1120,
+      });
+      assert.equal(chunk.usage.inputTokens + chunk.usage.cacheReadTokens + chunk.usage.cacheWriteTokens, 1000);
+    }
+    responseUsage = { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
+    assert.deepEqual(await streamUsage(`${model}-high`), []);
+    responseUsage = {
+      inputTokens: '20.6', cachedReadTokens: -20, cachedWriteTokens: 'bad',
+      outputTokens: Infinity, thoughtTokens: 1.6, totalTokens: NaN,
+    };
+    assert.deepEqual(await streamUsage(`${model}-high`), [{
+      type: 'usage', usage: { inputTokens: 21, outputTokens: 0, reasoningTokens: 2 },
+    }]);
+
+    usageUpdates = [{ ...usageUpdate, used: 185000, size: 1000000 }];
+    responseUsage = { inputTokens: 0, cachedReadTokens: billed.cachedReadTokens, outputTokens: 20 };
+    assert.deepEqual(await streamUsage(`${model}-high`), [{
+      type: 'usage', usage: { inputTokens: 0, cacheReadTokens: 185000, outputTokens: 20, totalTokens: 185020 },
+    }]);
+    responseUsage = { inputTokens: 185000, cachedWriteTokens: 185000, thoughtTokens: 0.4, totalTokens: 185000 };
+    assert.deepEqual(await streamUsage(`${model}-high`), [{
+      type: 'usage', usage: { inputTokens: 0, cacheWriteTokens: 185000, outputTokens: 0, totalTokens: 185000 },
+    }]);
+    assert.equal(events.length, 2);
+
+    usageUpdates = [{ ...usageUpdate, used: 5000, size: 950000 },
+      ...invalidCounts.map((value) => ({ ...usageUpdate, used: value, size: value }))];
+    const compact = await driver.runCompact({ agent: { id: sessionId } });
+    assert.match(compact.text, /5\.0K \/ 950\.0K tokens/);
+    assert.equal(await windowFor(model), 950000);
+    assert.equal(await windowFor('gemini-4-neon'), 900000);
+    assert.deepEqual(events.slice(2), [['llm/models-updated', 'antigravity']]);
+
+    events.length = 0;
+    for (const [index, availableModels] of [mixedModels, [...mixedModels].reverse()].entries()) {
+      const id = `default-model-${index}`;
+      createdModels = { currentModelId: 'gemini-4-neon', availableModels };
+      const { sel } = await driver._ensureAcpSession(route, id, undefined, 'low', 'default');
+      assert.equal(sel.thoughtLevel, 'low');
+      assert.equal(store.getLink(id).thoughtLevel, sel.thoughtLevel);
+    }
+    assert.deepEqual(events, [['llm/models-updated', 'antigravity']]);
+  });
+
+  await test('v0.1.1 Batch 1: Codex context windows and per-step usage precedence', async () => {
+    const model = 'gpt-6.2-sol';
+    assert.equal(inferCodexContextWindow('O4-mini'), 200000);
+    assert.equal(inferCodexContextWindow(model), 400000);
+    assert.equal(inferCodexContextWindow(model, '320000.6'), 320001);
+    assert.equal(extractCodexContextWindow({ model_context_window: 272000.4 }), 272000);
+    for (const count of [NaN, Infinity, -Infinity, -1, 0, 0.4, 'bad']) {
+      assert.equal(inferCodexContextWindow(model, count), 400000);
+      assert.equal(extractCodexContextWindow({ context_window: count }), null);
+      assert.equal(extractCodexContextWindow({ modelContextWindow: count, context_window: '272000' }), 272000);
+    }
+    assert.deepEqual(normalizeCodexCatalog([
+      { id: model, contextWindow: 320000.4 },
+      { model: 'o3', contextWindow: 0.4, modelContextWindow: -1, maxContextTokens: '160000' },
+    ]).map(({ id, contextWindow }) => [id, contextWindow]), [[model, 320000], ['o3', 160000]]);
+
+    const last = { inputTokens: 1000, cachedInputTokens: 600, cacheWriteInputTokens: 100, outputTokens: 120, totalTokens: 1120 };
+    const total = { inputTokens: 20000, cachedInputTokens: 5000, outputTokens: 600, totalTokens: 20600 };
+    const zeroLast = { inputTokens: 0, outputTokens: 0, cachedInputTokens: 0, cacheWriteInputTokens: 0, totalTokens: 0 };
+    const perStep = { inputTokens: 300, cacheReadTokens: 600, cacheWriteTokens: 100, outputTokens: 120, totalTokens: 1120 };
+    const cumulative = { inputTokens: 15000, cacheReadTokens: 5000, outputTokens: 600, totalTokens: 20600 };
+    for (const inputTokens of [last.inputTokens, perStep.inputTokens]) {
+      const usage = normalizeCodexTokenUsage({ last: { ...last, inputTokens }, total });
+      assert.deepEqual(usage, perStep);
+      assert.equal(usage.inputTokens + usage.cacheReadTokens + usage.cacheWriteTokens, 1000);
+    }
+    assert.deepEqual(normalizeCodexTokenUsage({
+      last: { inputTokens: 1000, cacheWriteInputTokens: 1000, totalTokens: 1000 },
+    }), { inputTokens: 0, outputTokens: 0, cacheWriteTokens: 1000, totalTokens: 1000 });
+    assert.deepEqual(normalizeCodexTokenUsage({ last: zeroLast, total }), cumulative);
+    assert.equal(normalizeCodexTokenUsage({ total }, { preferLastOnly: true }), null);
+    const malformedUsage = {
+      inputTokens: NaN, cachedInputTokens: 'bad', cacheWriteInputTokens: -Infinity,
+      outputTokens: Infinity, reasoningOutputTokens: 0.4, totalTokens: -1,
+    };
+    assert.equal(normalizeCodexTokenUsage({ last: zeroLast, total: zeroLast }), null);
+    assert.equal(normalizeCodexTokenUsage({ last: malformedUsage, total: malformedUsage }), null);
+    assert.deepEqual(normalizeCodexTokenUsage({ last: malformedUsage, total }), cumulative);
+    assert.deepEqual(normalizeCodexTokenUsage({
+      last: { inputTokens: '100.6', cachedInputTokens: -20, cacheWriteInputTokens: 10.4, outputTokens: 5.6 },
+    }), { inputTokens: 91, cacheWriteTokens: 10, outputTokens: 6, totalTokens: 107 });
+    assert.deepEqual(normalizeCodexTokenUsage({ last: { reasoningOutputTokens: 12.6 }, total }), {
+      inputTokens: 0, outputTokens: 0, reasoningTokens: 13,
+    });
+
+    const store = new BridgeStore({ dataDir: path.join(tmpRoot, 'batch-1-codex') });
+    const events = [];
+    const driver = new CodexDriver({
+      ctx: { emit: (...args) => events.push(args) },
+      store,
+      authManager: { isAuthorizedForRun: () => true },
+      mountManager: {
+        resolveRouteForCwd: () => ({ ok: true, hostId: 'local', host: store.getLocalHost(), cwd: tmpRoot, label: 'Local' }),
+      },
+    });
+    const windowFor = async (id = model) => (await driver.resolveModel(id)).context.contextWindow;
+    const catalog = DEFAULT_CODEX_MODELS.map((entry) => entry.id === model ? { ...entry, contextWindow: 320000 } : entry);
+    assert.equal(await windowFor(), 400000);
+    driver._refreshCatalog(catalog);
+    assert.equal(await windowFor(), 320000);
+    assert.deepEqual(events.splice(0), [['llm/models-updated', 'codex']]);
+
+    let listener;
+    let usageUpdates;
+    let compactUpdates;
+    let turnStatus = 'completed';
+    let abortController;
+    let threadCount = 0;
+    const startedModels = [];
+    const interruptedTurns = [];
+    driver.clients.set('local', {
+      isAlive: () => true,
+      async ensureStarted() {},
+      async startThread({ model }) { return { thread: { id: `codex-batch-1-${++threadCount}` }, model }; },
+      setThreadListener(_threadId, fn) { listener = fn; },
+      async startTurn({ model }) {
+        startedModels.push(model);
+        for (const tokenUsage of usageUpdates) listener('thread/tokenUsage/updated', { tokenUsage });
+        abortController?.abort();
+        listener('turn/completed', { turn: { status: turnStatus } });
+        return { turn: { id: 'batch-1-turn' } };
+      },
+      async interruptTurn(...ids) { interruptedTurns.push(ids); },
+      async compactThread() {
+        for (const tokenUsage of compactUpdates) listener('thread/tokenUsage/updated', { tokenUsage });
+        listener('item/completed', { item: { type: 'contextCompaction' } });
+      },
+    });
+    const sessionId = 'batch-1-codex';
+    const streamUsage = async ({ selectedModel = model, id = sessionId, finish = 'stop' } = {}) => {
+      const chunks = [];
+      for await (const chunk of driver.stream({
+        sessionId: id, model: selectedModel, signal: abortController?.signal,
+        messages: [{ role: 'user', content: 'Test token usage' }],
+      })) chunks.push(chunk);
+      assert.equal(chunks.at(-1)?.reason?.kind, finish, chunks.at(-1)?.reason?.failure?.message);
+      return chunks.filter((chunk) => chunk.type === 'usage');
+    };
+    usageUpdates = [{ total }, { modelContextWindow: 272000, last, total }, { total }];
+    assert.deepEqual(await streamUsage(), [{ type: 'usage', usage: perStep }]);
+    assert.equal(await windowFor(), 272000);
+    assert.deepEqual(events.splice(0), [['llm/models-updated', 'codex']]);
+
+    usageUpdates = [{ last: zeroLast, total }];
+    abortController = new AbortController();
+    turnStatus = 'interrupted';
+    assert.deepEqual(await streamUsage({ finish: 'aborted' }), []);
+    assert.deepEqual(interruptedTurns, [['codex-batch-1-1', 'batch-1-turn']]);
+    abortController = undefined;
+    turnStatus = 'failed';
+    assert.deepEqual(await streamUsage({ finish: 'error' }), []);
+    assert.deepEqual(await streamUsage({ id: 'batch-1-failed-first-turn', finish: 'error' }), []);
+    turnStatus = 'completed';
+    assert.deepEqual(await streamUsage(), []);
+    for (const emptyUsage of [zeroLast, malformedUsage]) {
+      usageUpdates = [{ last: emptyUsage, total: emptyUsage }];
+      assert.deepEqual(await streamUsage(), []);
+    }
+    for (const trailing of [{ last: zeroLast, total }, { last: zeroLast }]) {
+      usageUpdates = [{ total }, { modelContextWindow: 272000, last, total }, trailing];
+      assert.deepEqual(await streamUsage(), [{ type: 'usage', usage: perStep }]);
+    }
+    assert.deepEqual(events, []);
+
+    const o3Agent = { id: sessionId, model: { current: () => ({ model: 'o3' }) } };
+    const compactLast = { inputTokens: 4200, outputTokens: 100, totalTokens: 4300 };
+    compactUpdates = [{ last: compactLast, total }, { last: zeroLast, total }, { modelContextWindow: 260000 }];
+    const compact = await driver.runCompact({ agent: o3Agent });
+    assert.match(compact.text, /~4\.3K tokens remaining/);
+    assert.equal(await windowFor(), 260000);
+    assert.equal(await windowFor('o3'), 200000);
+    assert.deepEqual(events.splice(0), [['llm/models-updated', 'codex']]);
+
+    usageUpdates = [
+      { last: zeroLast, total, modelContextWindow: 260000 },
+      { last, total, modelContextWindow: 190000 },
+      { last: zeroLast, total, modelContextWindow: 260000 },
+    ];
+    assert.deepEqual(await streamUsage({ selectedModel: 'o3' }), [{ type: 'usage', usage: perStep }]);
+    assert.equal(startedModels.at(-1), 'o3');
+    assert.equal(store.getLink(sessionId).threadId, 'codex-batch-1-1');
+    assert.equal(await windowFor(), 260000);
+    assert.equal(await windowFor('o3'), 190000);
+    assert.deepEqual(events.splice(0), [['llm/models-updated', 'codex']]);
+    compactUpdates = [{ last: compactLast, modelContextWindow: 180000 }];
+    await driver.runCompact({ agent: { id: sessionId, model: { current: () => ({ model }) } } });
+    assert.equal(await windowFor(), 260000);
+    assert.equal(await windowFor('o3'), 180000);
+
+    usageUpdates = [{ total }];
+    assert.deepEqual(await streamUsage({ id: 'batch-1-total-only' }), [{ type: 'usage', usage: cumulative }]);
+    assert.deepEqual(await streamUsage({ id: 'batch-1-total-only' }), []);
   });
 
   await test('Store v1.0 -> v1.1 config migration fills empty Codex defaults safely', () => {
@@ -4020,6 +4356,7 @@ try {
         promptHistory.push(txt);
         if (promptHistory.length === 1) {
           // Round 1: agy acp emits uncompleted ask_question tool_call and ends prompt turn
+          listener?.({ sessionUpdate: 'usage_update', used: 100, size: 1048576 });
           listener?.({
             sessionUpdate: 'tool_call',
             toolCallId: 'call-ask-live',
@@ -4027,9 +4364,13 @@ try {
             status: 'in_progress',
             rawInput: { questions: rawFromJson },
           });
-          return { stopReason: 'end_turn', usage: { inputTokens: 100, outputTokens: 20, totalTokens: 120 } };
+          return {
+            stopReason: 'end_turn',
+            usage: { inputTokens: 100, cachedReadTokens: 70, cachedWriteTokens: 30, outputTokens: 20, thoughtTokens: 5, totalTokens: 120 },
+          };
         }
         // Round 2: agy acp receives the user's native popup answers, marks ask_question completed, and replies
+        listener?.({ sessionUpdate: 'usage_update', used: 210, size: 1048576 });
         listener?.({
           sessionUpdate: 'tool_call_update',
           toolCallId: 'call-ask-live',
@@ -4040,7 +4381,10 @@ try {
           sessionUpdate: 'agent_message_chunk',
           content: { text: '已按你的选择执行方案 A。' },
         });
-        return { stopReason: 'end_turn', usage: { inputTokens: 150, outputTokens: 30, totalTokens: 180 } };
+        return {
+          stopReason: 'end_turn',
+          usage: { inputTokens: 150, cachedReadTokens: 100, cachedWriteTokens: 25, outputTokens: 30, thoughtTokens: 7, totalTokens: 180 },
+        };
       },
     };
     driver.clients.set('local', fakeClient);
@@ -4061,8 +4405,12 @@ try {
     assert.match(promptHistory[1], /\(Recommended\) 方案 A/);
     assert.match(promptHistory[1], /优先速度/);
     assert.equal(chunks.some((c) => c.type === 'text-delta' && c.text.includes('已按你的选择执行方案 A')), true);
-    const usageChunk = chunks.find((c) => c.type === 'usage');
-    assert.equal(usageChunk?.usage?.totalTokens, 300);
+    const usages = chunks.filter((c) => c.type === 'usage').map((c) => c.usage);
+    assert.deepEqual(usages, [{
+      inputTokens: 21, cacheReadTokens: 143, cacheWriteTokens: 46, outputTokens: 50, reasoningTokens: 12, totalTokens: 260,
+    }]);
+    const { inputTokens, cacheReadTokens, cacheWriteTokens } = usages[0];
+    assert.equal(inputTokens + cacheReadTokens + cacheWriteTokens, 210);
 
     // 3. Subagent fallback: never calls userQuestions.ask on origin==='subagent'; renders readable Markdown instead
     promptHistory.length = 0;
