@@ -5,6 +5,40 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) an
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-01
+
+### 中文
+
+#### 权限边界与子对话稳定性
+- **修复委派子代理权限反转与后台静默挂死**：区分 `danger-full-access + never`（自动放行）与 `workspace-write + never`（禁止弹窗且越界立即拒绝）；无人值守子代理（`origin === 'subagent'`）在 Antigravity、Codex 及自动化写操作触发越界审批时立即 fail-closed 拒绝，不再向未打开的右侧栏发送审批卡导致父会话干等超时。
+- **修复 Codex `/plan <task>` 伪只读**：在 Codex 会话执行 `/plan` 时同步启用原生 Plan 模式（在未挂载 `planMode` 服务的预设下自动切入只读沙箱兜底），并与 `/plan off` 对称退出。
+
+#### 跨引擎连续性与连接兼容
+- **打通主会话跨引擎双向续接**：同一会话从 Codex / DeepSeek 切换至 Antigravity（或切换主机）时自动播种前序对话历史；`links.json` 兼容按引擎分槽保留各自线程/会话句柄，来回切换不丢原线程。
+- **SSH 远端文件预览容忍登录 Banner**：`readRemoteFile` 不再因远端 `/etc/profile` 或 PAM 输出前导欢迎词而报预览失败。
+- **Codex 隔离凭证与环境变量加固**：本机、SSH 及登录流程的 Codex 启动参数统一前置 `-c cli_auth_credentials_store="file"`，防止与宿主系统钥匙串/凭据管理器互踩；本机启动默认剥离宿主继承的 `OPENAI_API_KEY`（在主机 `env` 显式配置时保留），避免劫持 OAuth 登录态。
+
+#### 诊断与安全守卫
+- **修复客户端模块注册 ID 与包名不一致**：`scripts/build-client.mjs` 改为从 `package.json` 自动读取包名（`@gufch3/dsh-multi-agent`）写入 `__ModuleLoader__.load`，修复 v0.1.1 切换 scoped 包名后客户端设置页与 SSH 远端文件预览无法加载的问题，并在单测中锁定契约。
+- **Antigravity 429/403 错误分类提示**：针对 RPC 报错与 `agy` 本轮 stderr 识别 `429 RESOURCE_EXHAUSTED`（`RATE_LIMIT`）与 `403 TOS_VIOLATION`（`AUTH`）并输出清晰中英文诊断提示，不扫描回复正文、不自动中断瞬时重试。
+- **HTTP 接口体积上限与契约测试门禁**：管理接口 `readJsonBody` 新增 256 KiB 上限并返回 HTTP `413`，同时为管理类 POST 补齐同源与 `application/json` 纵深校验；测试套件升级为针对真实 `@deepseek-ai/dsh-client-ui-primitives` 导出表的严格符号契约校验与 MCP Schema `< 32 KiB` 断言。
+
+### English
+
+#### Permission Boundaries & Subagent Reliability
+- **Fix delegated subagent permission inversion and background hangs**: Distinguish `danger-full-access + never` (auto-approve) from `workspace-write + never` (fail-closed without prompting). Unattended subagents (`origin === 'subagent'`) now fail closed immediately on out-of-scope Antigravity, Codex, and automation write approvals instead of hanging for 90s waiting on an unseen approval card.
+- **Enforce real read-only mode on Codex `/plan`**: Running `/plan` in Codex sessions now enables native Plan Mode (with a read-only sandbox fallback when the preset omits `planMode`) instead of relying solely on prompt wording, symmetrically cleared by `/plan off`.
+
+#### Cross-Engine Continuity & Connectivity
+- **Bidirectional cross-engine handoff & per-engine link retention**: Switching a session from Codex/DeepSeek to Antigravity (or across hosts) now seeds prior visible history automatically, and `links.json` preserves per-engine handles (`byEngine`) so switching back reuses the original thread/session while keeping legacy files compatible.
+- **Tolerate SSH login banners in remote file preview**: `readRemoteFile` now skips leading `/etc/profile` or PAM greeting lines before the preview header while preserving strict payload validation.
+- **Codex isolated credential store & env hygiene**: Local, SSH, and login Codex spawns all pass `-c cli_auth_credentials_store="file"` to prevent OS keychain collisions, and local Codex spawns strip host-inherited `OPENAI_API_KEY` unless explicitly configured in `host.env`.
+
+#### Diagnostics & Safety Guards
+- **Fix client bundle module ID mismatch after package scoping**: `scripts/build-client.mjs` now derives the `__ModuleLoader__.load` module `id` directly from `package.json` (`@gufch3/dsh-multi-agent`), fixing client settings UI and SSH file-preview loading under the scoped package name and locking the invariant in `test/smoke.mjs`.
+- **Antigravity 429/403 classification**: Classify RPC errors and turn-scoped `agy` stderr for `429 RESOURCE_EXHAUSTED` (`RATE_LIMIT`) and `403 TOS_VIOLATION` (`AUTH`) with bilingual troubleshooting hints without scanning assistant text or auto-cancelling transient retries.
+- **256 KiB / HTTP `413` body guard & strict test contracts**: Cap JSON request bodies at 256 KiB with HTTP `413`, enforce same-origin and `application/json` checks on management POST routes, verify every imported `@deepseek-ai/dsh-client-ui-primitives` symbol against the real export table, and assert `MCP_TOOLS` stays under 32 KiB.
+
 ## [0.1.1] - 2026-12-01
 
 ### 中文

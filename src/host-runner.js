@@ -402,16 +402,24 @@ export function buildCodexSpawnSpec({
   if (!host) throw new Error('Host is required');
   if (!authDir) throw new Error('Isolated CODEX_HOME authDir is required');
 
-  const cliArgs = Array.isArray(subcommand) ? subcommand.map(String) : ['app-server'];
+  const rawArgs = Array.isArray(subcommand) ? subcommand.map(String) : ['app-server'];
+  const cliArgs = ['-c', 'cli_auth_credentials_store="file"', ...rawArgs];
 
   if (host.type === 'local') {
     const resolved = resolveLocalCli(host, engineConfig, 'codex');
     const normalized = resolveLocalCommandForSpawn(resolved, cliArgs);
+    const hostEnv = sanitizeEnvMap(host.env);
     const env = {
       ...process.env,
-      ...sanitizeEnvMap(host.env),
+      ...hostEnv,
       CODEX_HOME: authDir,
     };
+    const hasExplicitOpenAiKey = Object.keys(hostEnv).some((k) => k.toUpperCase() === 'OPENAI_API_KEY');
+    if (!hasExplicitOpenAiKey) {
+      for (const k of Object.keys(env)) {
+        if (k.toUpperCase() === 'OPENAI_API_KEY') delete env[k];
+      }
+    }
     return {
       command: normalized.command,
       args: normalized.args,
@@ -762,14 +770,14 @@ head -c ${limit} <&3 | base64
     const encodedLimit = 4 * Math.ceil(limit / 3);
     const result = await runCommandCapture('ssh', [...buildSshBaseArgs(host), 'sh -c ' + shellQuote(script)], {
       timeoutMs,
-      maxStdoutBytes: encodedLimit + 2 * Math.ceil(encodedLimit / 76) + 64,
+      maxStdoutBytes: encodedLimit + 2 * Math.ceil(encodedLimit / 76) + Math.min(4096, Math.max(64, limit)),
     });
     const errors = { 40: 'ROOT_NOT_FOUND', 41: 'OUTSIDE_WORKSPACE', 42: 'NOT_FOUND' };
     const code = errors[result.code];
     if (code) throw Object.assign(new Error(code), { code });
     if (result.code !== 0 || result.stdoutOverflow) throw new Error('Remote file read failed');
 
-    const match = result.stdout.match(/^DSH_FILE_V1 (0|[1-9]\d*)\r?\n([A-Za-z0-9+/=\r\n]*)$/);
+    const match = result.stdout.match(/(?:^|\r?\n)DSH_FILE_V1 (0|[1-9]\d*)\r?\n([A-Za-z0-9+/=\r\n]*)$/);
     if (!match) throw new Error('Invalid remote preview response');
     const size = Number(match[1]);
     const encoded = match[2].replace(/[\r\n]/g, '');

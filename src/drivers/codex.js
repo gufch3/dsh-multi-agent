@@ -1,5 +1,11 @@
 import { createFileLinkStreamFilter } from '../file-links.js';
-import { isAutoApprovePermission, mapToCodexPolicy, readSessionPermissions } from '../permission-bridge.js';
+import {
+  isAutoApprovePermission,
+  isFailClosedNoPrompt,
+  isFullAccessPermission,
+  mapToCodexPolicy,
+  readSessionPermissions,
+} from '../permission-bridge.js';
 import { CodexAppServerClient, DEFAULT_CODEX_MODELS } from './codex-client.js';
 import {
   extractLatestUserPrompt,
@@ -199,6 +205,7 @@ export class CodexDriver {
     this.activeTurns = new Map(); // threadId -> { dshSessionId, hostId, hostLabel, signal, closeOpenBlocks }
     this.pendingDisposeHosts = new Set(); // hostIds waiting to recycle once active turns drain
     this.btwSideThreads = new Set(); // active /btw Codex threadIds (strictly deny approvals)
+    this.localPlanSessions = new Set(); // fallback plan mode for presets without host planMode service
     this.threadLastActiveAt = new Map(); // `${hostId}:${threadId}` -> ms
     this.hostLastActiveAt = new Map(); // hostId -> ms
     this._idleTimer = null;
@@ -444,6 +451,23 @@ export class CodexDriver {
     });
   }
 
+  setLocalPlanMode(agent, active) {
+    const sid = String(agent?.id || agent?.session?.id || '');
+    if (!sid) return false;
+    if (active) this.localPlanSessions.add(sid);
+    else this.localPlanSessions.delete(sid);
+    return true;
+  }
+
+  _readEffectivePermissions(agent) {
+    const perm = readSessionPermissions(this.ctx, agent);
+    const sid = String(agent?.id || agent?.session?.id || '');
+    if (!perm.planActive && sid && this.localPlanSessions.has(sid)) {
+      return { ...perm, planActive: true };
+    }
+    return perm;
+  }
+
   async _handleServerRequest(hostLabel, method, params) {
     const threadId = params?.threadId || null;
 
@@ -460,14 +484,17 @@ export class CodexDriver {
     // 2. Command execution approval
     if (method === 'item/commandExecution/requestApproval' || method === 'execCommandApproval') {
       if (!agent) return { decision: 'decline' };
-      const livePerm = readSessionPermissions(this.ctx, agent);
+      const livePerm = this._readEffectivePermissions(agent);
       const isReadOnlyMode = livePerm.preset === 'read-only' || livePerm.sandbox === 'read-only';
       const isPlanMode = livePerm.planActive === true;
-      if (!isReadOnlyMode && !isPlanMode && isAutoApprovePermission(livePerm)) {
+      if (!isReadOnlyMode && !isPlanMode && isFullAccessPermission(livePerm) && isAutoApprovePermission(livePerm)) {
         // Use per-action `accept` (not `acceptForSession`) so later DSH permission downgrades take effect immediately
         return { decision: 'accept' };
       }
-      if (!userQuestions) return { decision: 'decline' };
+      if (!userQuestions || agent.session?.header?.origin === 'subagent' || isFailClosedNoPrompt(livePerm)) {
+        this.logger?.info?.(`[dsh-agent-bridge] Fail-closed Codex command approval (${active?.dshSessionId || threadId})`);
+        return { decision: 'decline' };
+      }
       const cmd = Array.isArray(params?.command) ? params.command.join(' ') : String(params?.command || 'command');
       const detailLinesEn = [cmd];
       const detailLinesZh = [cmd];
@@ -516,14 +543,17 @@ export class CodexDriver {
     // 3. File change / patch approval
     if (method === 'item/fileChange/requestApproval' || method === 'applyPatchApproval') {
       if (!agent) return { decision: 'decline' };
-      const livePerm = readSessionPermissions(this.ctx, agent);
+      const livePerm = this._readEffectivePermissions(agent);
       if (livePerm.planActive || livePerm.preset === 'read-only' || livePerm.sandbox === 'read-only') {
         return { decision: 'decline' };
       }
-      if (isAutoApprovePermission(livePerm)) {
+      if (isFullAccessPermission(livePerm) && isAutoApprovePermission(livePerm)) {
         return { decision: 'accept' };
       }
-      if (!userQuestions) return { decision: 'decline' };
+      if (!userQuestions || agent.session?.header?.origin === 'subagent' || isFailClosedNoPrompt(livePerm)) {
+        this.logger?.info?.(`[dsh-agent-bridge] Fail-closed Codex fileChange approval (${active?.dshSessionId || threadId})`);
+        return { decision: 'decline' };
+      }
       const detailLinesEn = [];
       const detailLinesZh = [];
       if (params?.grantRoot) {
@@ -647,9 +677,11 @@ export class CodexDriver {
     }
 
     const authDir = this.store.getAuthDirForHost(route.host, 'codex');
-    const existing = this.store.getLink(dshSessionId);
+    const activeLink = this.store.getLink(dshSessionId);
+    const existing = this.store.getLink(dshSessionId, 'codex');
+    const switchedFromOtherEngine = Boolean(activeLink?.engine && activeLink.engine !== 'codex');
     const btwMeta = this.subagentBridge?.getBtwChildMeta?.(dshSessionId) || null;
-    const isBtwNode = Boolean(btwMeta || existing?.role === 'btw');
+    const isBtwNode = Boolean(btwMeta || existing?.role === 'btw' || activeLink?.role === 'btw');
     const mcpConfig = (!isBtwNode && this.subagentBridge && client.remoteMcpAvailable !== false
       ? await this.subagentBridge.getCodexMcpConfig({
           host: route.host,
@@ -714,6 +746,7 @@ export class CodexDriver {
           this.btwSideThreads.add(existing.threadId);
         }
         if (
+          switchedFromOtherEngine ||
           existing.model !== sel.model ||
           existing.effort !== sel.effort ||
           existing.sandbox !== effectivePolicy.sandbox ||
@@ -734,15 +767,15 @@ export class CodexDriver {
           sel,
           isBtwNode,
           promotedViaFork: false,
-          needsTranscriptSeed: false,
-          seedReason: '',
+          needsTranscriptSeed: Boolean(switchedFromOtherEngine && !isBtwNode),
+          seedReason: switchedFromOtherEngine ? 'seeded' : '',
           promoInfo: null,
         };
       }
     }
 
-    const preserveRouteOverride = Boolean(route.isOverride || existing?.routeOverride);
-    const preservedMountId = route.mount?.id || existing?.mountId || null;
+    const preserveRouteOverride = Boolean(route.isOverride || existing?.routeOverride || activeLink?.routeOverride);
+    const preservedMountId = route.mount?.id || existing?.mountId || activeLink?.mountId || null;
 
     // 1. Native `[BTW]` child node: try native `thread/fork` from same-host Codex parent, else fresh read-only thread
     if (isBtwNode) {
@@ -1060,7 +1093,7 @@ export class CodexDriver {
       return;
     }
 
-    const permState = readSessionPermissions(this.ctx, agent);
+    const permState = this._readEffectivePermissions(agent);
     const policy = mapToCodexPolicy(permState);
     const queue = new AsyncQueue();
     let client;
@@ -1278,7 +1311,7 @@ export class CodexDriver {
 
         if (ensured.isBtwNode) {
           const btwMeta = this.subagentBridge?.getBtwChildMeta?.(dshSessionId) || null;
-          const link = this.store.getLink(dshSessionId);
+          const link = this.store.getLink(dshSessionId, 'codex');
           const parentId = btwMeta?.parentSessionId || link?.parentSessionId || agent?.session?.header?.parentSession || '';
           const parentAgent = parentId ? this.ctx?.agents?.get?.(parentId) : null;
 
@@ -1466,7 +1499,7 @@ export class CodexDriver {
     const dshSessionId = agent?.id || agent?.session?.id;
     if (!dshSessionId) throw new Error('Unable to locate the current session.');
 
-    const existing = this.store.getLink(dshSessionId);
+    const existing = this.store.getLink(dshSessionId, 'codex');
     if (!existing || existing.engine !== 'codex' || !existing.threadId) {
       return { text: 'No Codex conversation history to compact yet.' };
     }
@@ -1481,7 +1514,7 @@ export class CodexDriver {
       throw new Error(`Host "${route.label}" is not signed in to Codex.`);
     }
 
-    const permState = readSessionPermissions(this.ctx, agent);
+    const permState = this._readEffectivePermissions(agent);
     const policy = mapToCodexPolicy(permState);
     const curModel = agent?.model?.current?.();
     const { client, threadId, threadState } = await this._ensureCodexThread(

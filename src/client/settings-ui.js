@@ -3,7 +3,7 @@
 // Rebuild with:   node scripts/build-client.mjs
 
 window.__ModuleLoader__.load({
-  id: 'dsh-multi-agent',
+  id: "@gufch3/dsh-multi-agent",
   factory: (hostRequire) => {
     const __modules = Object.create(null);
     const __cache = Object.create(null);

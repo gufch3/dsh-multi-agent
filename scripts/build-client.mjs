@@ -20,6 +20,7 @@ const __dirname = path.dirname(__filename);
 export const REPO_ROOT = path.resolve(__dirname, '..');
 export const CLIENT_MODULES_DIR = path.join(REPO_ROOT, 'src', 'client', 'modules');
 export const CLIENT_BUNDLE_PATH = path.join(REPO_ROOT, 'src', 'client', 'settings-ui.js');
+const PACKAGE_NAME = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8')).name;
 
 export const CLIENT_MODULE_FILES = [
   'file-paths.cjs',
@@ -58,7 +59,7 @@ export function buildClientBundleSource({
   parts.push('// Rebuild with:   node scripts/build-client.mjs');
   parts.push('');
   parts.push('window.__ModuleLoader__.load({');
-  parts.push("  id: 'dsh-multi-agent',");
+  parts.push(`  id: ${JSON.stringify(PACKAGE_NAME)},`);
   parts.push('  factory: (hostRequire) => {');
   parts.push('    const __modules = Object.create(null);');
   parts.push('    const __cache = Object.create(null);');

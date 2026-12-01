@@ -81,6 +81,7 @@ import {
 import {
   isFullAccessPermission,
   isAutoApprovePermission,
+  isFailClosedNoPrompt,
   mapToAcpMode,
   mapToCodexPolicy,
   readSessionPermissions,
@@ -100,6 +101,7 @@ import { CodexAppServerClient, DEFAULT_CODEX_MODELS } from '../src/drivers/codex
 import {
   AntigravityDriver,
   buildGroupedCatalog,
+  classifyAntigravityError,
   inferAntigravityContextWindow,
   normalizeAntigravityTurnUsage,
   createContextWindowReporter,
@@ -1091,7 +1093,9 @@ try {
       await assert.rejects(read(filename, { host: { type: 'local' } }), /SSH host required/);
       await assert.rejects(read('//example.test/share'), /Invalid remote path/);
       assert.equal(replacement.mock.callCount(), sshCalls);
-      for (wire of ['banner\nDSH_FILE_V1 1\nYQ==\n', 'DSH_FILE_V1 1\nYR==\n', 'DSH_FILE_V1 2\nYQ==\n',
+      wire = 'Welcome to Ubuntu 24.04\nLast login: Mon Dec 1\nDSH_FILE_V1 1\nYQ==\n';
+      assert.deepEqual(await read(filename), { content: 'a', totalLines: 1, truncated: false, binary: false, size: 1 });
+      for (wire of ['bannerDSH_FILE_V1 1\nYQ==\n', 'DSH_FILE_V1 1\nYR==\n', 'DSH_FILE_V1 2\nYQ==\n',
         'DSH_FILE_V1 1\nYQ===\n', 'DSH_FILE_V1 1\nY Q==\n', 'DSH_FILE_V1 1\nYQ==\nextra', 'DSH_FILE_V1 9007199254740992\nYQ==']) {
         await assert.rejects(read(filename), /Invalid remote preview response/);
       }
@@ -1950,7 +1954,7 @@ try {
       authDir: '/tmp/isolated-codex',
     });
     assert.equal(localSpec.command, process.execPath);
-    assert.deepEqual(localSpec.args, ['/opt/codex/bin/codex.js', 'app-server']);
+    assert.deepEqual(localSpec.args, ['/opt/codex/bin/codex.js', '-c', 'cli_auth_credentials_store="file"', 'app-server']);
     assert.equal(localSpec.env.CODEX_HOME, '/tmp/isolated-codex');
     assert.equal(localSpec.env.HTTPS_PROXY, 'http://127.0.0.1:7890');
 
@@ -1962,7 +1966,7 @@ try {
     assert.equal(sshSpec.command, 'ssh');
     const remoteScript = sshSpec.args[sshSpec.args.length - 1];
     assert.match(remoteScript, /export CODEX_HOME="\$AUTH_DIR"/);
-    assert.match(remoteScript, /exec "\$CLI" 'app-server'/);
+    assert.match(remoteScript, /exec "\$CLI" '-c' 'cli_auth_credentials_store="file"' 'app-server'/);
 
     // Catalog normalization
     const cat = normalizeCodexCatalog(DEFAULT_CODEX_MODELS);
@@ -3752,9 +3756,10 @@ try {
     assert.equal(movedRoute.ok, false);
     assert.equal(movedRoute.code, 'REMOTE_MOUNT_ORPHANED');
 
-    // 4. P0-3: workspace-write + never must NOT escalate to danger-full-access
+    // 4. P0-3 & v0.1.2: workspace-write + never is fail-closed (never escalates or auto-approves)
     assert.equal(isFullAccessPermission({ sandbox: 'workspace-write', approval: 'never' }), false);
-    assert.equal(isAutoApprovePermission({ sandbox: 'workspace-write', approval: 'never' }), true);
+    assert.equal(isAutoApprovePermission({ sandbox: 'workspace-write', approval: 'never' }), false);
+    assert.equal(isFailClosedNoPrompt({ sandbox: 'workspace-write', approval: 'never' }), true);
     assert.equal(mapToAcpMode({ sandbox: 'workspace-write', approval: 'never' }), 'accept-edits');
     assert.deepEqual(mapToCodexPolicy({ sandbox: 'workspace-write', approval: 'never' }), {
       sandbox: 'workspace-write',
@@ -3940,14 +3945,14 @@ try {
     });
     assert.deepEqual(listInPlan, { outcome: 'selected', optionId: 'opt-allow' });
 
-    // workspace-write + never on ACP still asks for run_command
+    // workspace-write + never on ACP fails closed without prompting (DSH approval='never' contract)
     permMode = 'ws-never';
     const wsNeverCmd = await ag._handlePermission('Local', {
       sessionId: 'acp-a',
       toolCall: { name: 'run_command', rawInput: { command: 'whoami' } },
       options: permOpts,
     });
-    assert.equal(askCalls, 1);
+    assert.equal(askCalls, 0);
     assert.deepEqual(wsNeverCmd, { outcome: 'selected', optionId: 'opt-deny' });
 
     // 3. C1 real protocol flow: concurrent sessions with real `mcp_dsh-subagents_dsh_spawn_subagent`
@@ -4194,8 +4199,10 @@ try {
       assert.ok(postSettings && getState && registeredAdapter);
 
       // 4a. Relocate localCacheRoot with safe copy migration
+      const jsonHdr = { 'content-type': 'application/json' };
       const migResp = await postSettings(new Request('http://local/api/agent-bridge/settings', {
         method: 'POST',
+        headers: jsonHdr,
         body: JSON.stringify({ storage: { localCacheRoot: customCacheRoot }, migrateStorage: true }),
       }));
       assert.equal(migResp.status, 200);
@@ -4215,6 +4222,7 @@ try {
       for (const [localCacheRoot, pathChanged] of [[customCacheRoot + '/nested/..', false], ['', true]]) {
         const preview = await postSettings(new Request('http://local/api/agent-bridge/settings', {
           method: 'POST',
+          headers: jsonHdr,
           body: JSON.stringify({ storage: { localCacheRoot }, previewStorage: true }),
         }));
         assert.equal(preview.status, 200);
@@ -4236,6 +4244,7 @@ try {
       // Attempting to hide ALL Antigravity models returns 400
       const allHiddenResp = await postSettings(new Request('http://local/api/agent-bridge/settings', {
         method: 'POST',
+        headers: jsonHdr,
         body: JSON.stringify({ engines: { antigravity: { hiddenModels: initialAg.map((m) => m.id) } } }),
       }));
       assert.equal(allHiddenResp.status, 400);
@@ -4244,6 +4253,7 @@ try {
       emittedEvents.length = 0;
       const hideResp = await postSettings(new Request('http://local/api/agent-bridge/settings', {
         method: 'POST',
+        headers: jsonHdr,
         body: JSON.stringify({
           engines: {
             antigravity: { hiddenModels: ['gemini-4-neon', 'gemini-pro-orchestrator-argon'] },
@@ -4700,7 +4710,8 @@ try {
     };
     const runner = new Function('window', 'document', bundleCode);
     runner(mockWindow, mockDocument);
-    assert.equal(loadedMod?.id, 'dsh-multi-agent');
+    const pkgName = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8')).name;
+    assert.equal(loadedMod?.id, pkgName, 'Client bundle __ModuleLoader__ id must match package.json name');
     assert.equal(typeof loadedMod?.factory, 'function');
 
     const mockReact = {
@@ -8509,9 +8520,69 @@ try {
       useSyncExternalStore: (sub, getSnap) => getSnap(),
     };
     const js = (type, props) => ({ type, props });
-    const primStub = new Proxy({ languageForPath: () => 'js', useCodeHighlighter: () => () => undefined, useClipboardCopy: () => ({ copied: false, onCopy() {} }), writeClipboard: async () => true }, {
-      get: (t, p) => (p in t ? t[p] : Symbol.for('p:' + String(p))),
-    });
+    const VERIFIED_UI_PRIMITIVES_EXPORTS = new Set([
+      'Button', 'Checkbox', 'DiffBlock', 'DisclosureRow', 'FileTypeIcon', 'HoverCard',
+      'IconApiOutlineRegular', 'IconBranchOutlineRegular', 'IconBrowseOutlineRegular',
+      'IconCheckCircleOutlineRegular', 'IconCheckOutlineRegular', 'IconChecklistOutlineRegular',
+      'IconChevronDownOutlineRegular', 'IconChevronUpOutlineRegular', 'IconClockOutlineRegular',
+      'IconCloseCircleFillRegular', 'IconCloseOutlineRegular', 'IconCodeOutlineRegular',
+      'IconCompareSplitOutlineRegular', 'IconCopyOutlineRegular', 'IconCordisPluginOutlineRegular',
+      'IconEditOutlineRegular', 'IconFolderCloseRegular', 'IconFolderOpenOutlineRegular',
+      'IconGlobeOutlineRegular', 'IconInspectOutlineRegular', 'IconNowrapFillRegular',
+      'IconPlusOutlineRegular', 'IconQuestionOutlineRegular', 'IconRefreshOutlineRegular',
+      'IconSearchOutlineRegular', 'IconSparkleRegular', 'IconWrapFillRegular',
+      'Input', 'Menu', 'Modal', 'PathLabel', 'Pill', 'ReadBlock', 'Switch', 'Tag',
+      'TerminalBlock', 'TextShimmer', 'Tooltip', 'languageForPath', 'useClipboardCopy',
+      'useCodeHighlighter', 'writeClipboard',
+    ]);
+    const liveUiPrimitivesDir = path.join(REPO_ROOT, '.local', 'deepseek-harness', 'packages', 'client', 'ui-primitives', 'src');
+    let allowedUiExports = VERIFIED_UI_PRIMITIVES_EXPORTS;
+    if (fs.existsSync(path.join(liveUiPrimitivesDir, 'index.ts'))) {
+      const liveExports = new Set();
+      for (const rel of ['index.ts', path.join('icons', 'index.tsx')]) {
+        const src = fs.readFileSync(path.join(liveUiPrimitivesDir, rel), 'utf8');
+        for (const m of src.matchAll(/export\s*\{([^}]+)\}/g)) {
+          for (const part of m[1].split(',')) {
+            if (/^\s*type\s/.test(part)) continue;
+            const sym = part.trim().split(/\s+as\s+/).pop().trim();
+            if (sym) liveExports.add(sym);
+          }
+        }
+        for (const m of src.matchAll(/export\s+(?:const|function)\s+([A-Za-z_$][\w$]*)/g)) {
+          liveExports.add(m[1]);
+        }
+      }
+      for (const sym of VERIFIED_UI_PRIMITIVES_EXPORTS) {
+        assert.ok(liveExports.has(sym), `Offline ui-primitives snapshot symbol missing in DSH source: ${sym}`);
+      }
+      allowedUiExports = liveExports;
+    }
+    const clientModulesDir = path.join(REPO_ROOT, 'src', 'client', 'modules');
+    for (const file of fs.readdirSync(clientModulesDir).filter((f) => f.endsWith('.cjs'))) {
+      const src = fs.readFileSync(path.join(clientModulesDir, file), 'utf8');
+      for (const m of src.matchAll(/(?:const|let|var)\s*\{([^}]+)\}\s*=\s*require\(['"]@deepseek-ai\/dsh-client-ui-primitives['"]\)/g)) {
+        for (const part of m[1].split(',')) {
+          const sym = part.trim().split(/\s*:\s*/)[0].trim();
+          if (sym) {
+            assert.ok(allowedUiExports.has(sym), `${file} imports unknown ui-primitives symbol: ${sym}`);
+            assert.ok(VERIFIED_UI_PRIMITIVES_EXPORTS.has(sym), `${file} uses ui-primitives symbol absent from CI snapshot: ${sym}`);
+          }
+        }
+      }
+    }
+    const primStub = new Proxy(
+      { languageForPath: () => 'js', useCodeHighlighter: () => () => undefined, useClipboardCopy: () => ({ copied: false, onCopy() {} }), writeClipboard: async () => true },
+      {
+        get: (t, p) => {
+          if (typeof p === 'symbol' || p === '__esModule' || p === 'then' || p === 'default') return t[p];
+          if (p in t) return t[p];
+          if (allowedUiExports.has(String(p))) return Symbol.for('p:' + String(p));
+          throw new Error(`Unknown @deepseek-ai/dsh-client-ui-primitives export: ${String(p)}`);
+        },
+      }
+    );
+    assert.throws(() => primStub.NonExistentIcon999, /Unknown @deepseek-ai\/dsh-client-ui-primitives export/);
+    assert.ok(Buffer.byteLength(JSON.stringify(MCP_TOOLS), 'utf8') < 32768, 'MCP_TOOLS schema payload must stay under 32 KiB');
     const storeStub = { createSnapshotStore: (v) => ({ getSnapshot: () => v, subscribe: () => () => {}, set() {}, update() {} }), defineStore: (s) => s };
     const clientMod = spec.factory((id) => {
       if (id === 'react') return reactStub;
@@ -8561,6 +8632,502 @@ try {
     } finally {
       for (const fn of cleanups) fn();
     }
+  });
+
+  await test('v0.1.2 Cut 1: Subagent (origin=subagent) & workspace-write+never fail closed without auto-approving or hanging', async () => {
+    assert.equal(isAutoApprovePermission({ sandbox: 'danger-full-access', approval: 'never' }), true);
+    assert.equal(isAutoApprovePermission({ sandbox: 'workspace-write', approval: 'never' }), false);
+    assert.equal(isAutoApprovePermission({ preset: 'workspace-write', approval: 'never' }), false);
+    assert.equal(isFailClosedNoPrompt({ sandbox: 'workspace-write', approval: 'never' }), true);
+    assert.equal(isFailClosedNoPrompt({ sandbox: 'read-only', approval: 'never' }), true);
+    assert.equal(isFailClosedNoPrompt({ sandbox: 'danger-full-access', approval: 'never' }), false);
+    assert.deepEqual(mapToCodexPolicy({ sandbox: 'read-only', approval: 'never' }), { sandbox: 'read-only', approvalPolicy: 'never' });
+
+    const dataDir = path.join(tmpRoot, 'v012-cut1-subagent');
+    const store = new BridgeStore({ dataDir });
+    const hostRunner = new HostRunner();
+    const mountManager = new MountManager({ store, hostRunner });
+    let askCalls = 0;
+    let currentPerm = { preset: 'custom', sandbox: 'workspace-write', approval: 'never' };
+    const subAgent = {
+      id: 'child-sub-1',
+      session: { id: 'child-sub-1', header: { cwd: tmpRoot, origin: 'subagent' } },
+    };
+    const ctx = {
+      agents: new Map([[subAgent.id, subAgent]]),
+      get(name) {
+        if (name === 'userQuestions') return { ask: async () => { askCalls += 1; return { answers: [] }; } };
+        if (name === 'permissionPresets') return { permissionState: () => currentPerm };
+        if (name === 'planMode') return { selectedActive: () => false };
+        return undefined;
+      },
+    };
+
+    // 1. Codex subagent with workspace-write + never must decline out-of-scope command & fileChange without asking
+    const cx = new CodexDriver({ ctx, store, hostRunner, authManager: { isAuthorizedForRun: () => true }, mountManager, logger: { info() {}, warn() {}, error() {} } });
+    cx.activeTurns.set('thr-sub-1', { dshSessionId: subAgent.id, hostId: 'local', hostLabel: 'Local' });
+    assert.deepEqual(
+      await cx._handleServerRequest('Local', 'item/commandExecution/requestApproval', { threadId: 'thr-sub-1', command: 'rm -rf /outside' }),
+      { decision: 'decline' }
+    );
+    assert.deepEqual(
+      await cx._handleServerRequest('Local', 'item/fileChange/requestApproval', { threadId: 'thr-sub-1', grantRoot: '/outside' }),
+      { decision: 'decline' }
+    );
+    assert.equal(askCalls, 0, 'Subagent workspace-write+never must never invoke ctx.userQuestions.ask');
+
+    // Full-access delegated subagent still inherits auto-approve
+    currentPerm = { preset: 'danger-full-access', sandbox: 'danger-full-access', approval: 'never' };
+    assert.deepEqual(
+      await cx._handleServerRequest('Local', 'item/commandExecution/requestApproval', { threadId: 'thr-sub-1', command: 'echo ok' }),
+      { decision: 'accept' }
+    );
+
+    // 2. Antigravity subagent fails closed on out-of-scope commands without hanging, while allowing read-only tools
+    currentPerm = { preset: 'custom', sandbox: 'workspace-write', approval: 'never' };
+    const ag = new AntigravityDriver({ ctx, store, hostRunner, authManager: { isAuthorizedForRun: () => true }, mountManager, logger: { info() {}, warn() {}, error() {} } });
+    ag.activeTurns.set('acp-sub-1', { dshSessionId: subAgent.id, hostId: 'local', hostLabel: 'Local' });
+    const opts = [
+      { optionId: 'allow_once', kind: 'allow_once', name: 'Allow once' },
+      { optionId: 'reject_once', kind: 'reject_once', name: 'Reject' },
+    ];
+    assert.deepEqual(
+      await ag._handlePermission('Local', { sessionId: 'acp-sub-1', toolCall: { name: 'run_command', rawInput: { command: 'curl example.test' } }, options: opts }),
+      { outcome: 'selected', optionId: 'reject_once' }
+    );
+    assert.deepEqual(
+      await ag._handlePermission('Local', { sessionId: 'acp-sub-1', toolCall: { name: 'read_file', rawInput: { path: 'README.md' } }, options: opts }),
+      { outcome: 'selected', optionId: 'allow_once' }
+    );
+    assert.equal(askCalls, 0, 'Antigravity subagent must never hang on ctx.userQuestions.ask');
+
+    // 3. Automation bridge also fails closed for subagent writes in Standard mode
+    store.updateSettings({ automation: { enabled: true } });
+    const autoBridge = new NativeAutomationBridge({ ctx, store, subagentBridge: { isBtwChild: () => false }, logger: { info() {}, warn() {}, error() {} } });
+    await assert.rejects(
+      autoBridge._approveWrite(subAgent.id, 'start background job', 'echo hi'),
+      /禁止交互审批/
+    );
+    assert.equal(askCalls, 0);
+  });
+
+  await test('v0.1.2 Cut 2: Cross-engine Codex -> Antigravity -> Codex switching seeds history and retains per-engine links', async () => {
+    const dataDir = path.join(tmpRoot, 'v012-cut2-cross-engine');
+    const store = new BridgeStore({ dataDir });
+    const hostRunner = new HostRunner();
+    const mountManager = new MountManager({ store, hostRunner });
+    const sessionId = 'sess-cross-1';
+    const agent = {
+      id: sessionId,
+      session: { id: sessionId, header: { cwd: tmpRoot } },
+    };
+    const ctx = {
+      agents: new Map([[sessionId, agent]]),
+      agentPresets: { presetForSession: () => store.getPresetId() },
+      get() { return undefined; },
+    };
+
+    // Historical flat link (without byEngine) stays readable
+    store.links['legacy-sid'] = { engine: 'codex', hostId: 'local', threadId: 'legacy-thr', cwd: tmpRoot };
+    assert.equal(store.getLink('legacy-sid', 'codex')?.threadId, 'legacy-thr');
+    assert.equal(store.getLink('legacy-sid', 'antigravity'), null);
+
+    // Fake Codex & Antigravity clients tracking start/resume/prompt calls
+    let codexStarts = 0;
+    let codexResumes = 0;
+    const codexPrompts = [];
+    const fakeCodexClient = {
+      isAlive: () => true,
+      remoteMcpAvailable: false,
+      _catalogRefreshed: true,
+      _listeners: new Map(),
+      setThreadListener(tid, fn) { if (fn) this._listeners.set(tid, fn); else this._listeners.delete(tid); },
+      async startThread() { codexStarts += 1; return { thread: { id: `thr-${codexStarts}` }, model: 'gpt-6.2-sol' }; },
+      async resumeThread({ threadId }) { codexResumes += 1; return { thread: { id: threadId }, model: 'gpt-6.2-sol' }; },
+      async startTurn({ threadId, input }) {
+        codexPrompts.push(input[0].text);
+        const listener = this._listeners.get(threadId);
+        setTimeout(() => {
+          listener?.('item/agentMessage/delta', { delta: `codex-reply-${codexPrompts.length}` });
+          listener?.('turn/completed', { turn: { status: 'completed' } });
+        }, 5);
+        return { turn: { id: `turn-${codexPrompts.length}` } };
+      },
+      async interruptTurn() {},
+    };
+
+    let acpNews = 0;
+    let acpLoads = 0;
+    const acpPrompts = [];
+    const fakeAcpClient = {
+      isAlive: () => true,
+      remoteMcpAvailable: false,
+      _listeners: new Map(),
+      getStderrCursor: () => 0,
+      getStderrSince: () => '',
+      setUpdateListener(sid, fn) { if (fn) this._listeners.set(sid, fn); else this._listeners.delete(sid); },
+      async newSession() { acpNews += 1; return { sessionId: `acp-${acpNews}`, modes: { currentModeId: 'accept-edits' } }; },
+      async loadSession(sid) { acpLoads += 1; return { sessionId: sid }; },
+      async setModel() {},
+      async setMode(_sid, mode) { return { ok: true, appliedMode: mode }; },
+      async prompt(sid, blocks) {
+        acpPrompts.push(blocks[0].text);
+        const listener = this._listeners.get(sid);
+        listener?.({ sessionUpdate: 'agent_message_chunk', content: { text: `ag-reply-${acpPrompts.length}` } });
+        return { stopReason: 'end_turn' };
+      },
+    };
+
+    const cx = new CodexDriver({ ctx, store, hostRunner, authManager: { isAuthorizedForRun: () => true }, mountManager, logger: { info() {}, warn() {}, error() {} } });
+    const ag = new AntigravityDriver({ ctx, store, hostRunner, authManager: { isAuthorizedForRun: () => true }, mountManager, logger: { info() {}, warn() {}, error() {} } });
+    cx._getClient = async () => fakeCodexClient;
+    ag._getClient = async () => fakeAcpClient;
+
+    const drain = async (gen) => { const evs = []; for await (const e of gen) evs.push(e); return evs; };
+
+    // Turn 1: Codex creates thr-1 (no prior history -> raw prompt)
+    await drain(cx.stream({ sessionId, model: 'gpt-6.2-sol', messages: [{ role: 'user', content: 'Turn 1 question' }] }));
+    assert.equal(codexStarts, 1);
+    assert.equal(store.getLink(sessionId)?.engine, 'codex');
+    assert.equal(store.getLink(sessionId, 'codex')?.threadId, 'thr-1');
+
+    // Turn 2: Switch to Antigravity -> creates acp-1, seeds Turn 1 history, preserves byEngine.codex
+    await drain(ag.stream({
+      sessionId,
+      model: 'gemini-4-neon',
+      messages: [
+        { role: 'user', content: 'Turn 1 question' },
+        { role: 'assistant', content: 'codex-reply-1' },
+        { role: 'user', content: 'Turn 2 on Antigravity' },
+      ],
+    }));
+    assert.equal(acpNews, 1);
+    assert.match(acpPrompts[0], /<inherited_conversation_history>[\s\S]*Turn 1 question[\s\S]*codex-reply-1/);
+    assert.doesNotMatch(acpPrompts[0], /旁路\/分支对话转为独立主对话/);
+    assert.equal(store.getLink(sessionId)?.engine, 'antigravity');
+    assert.equal(store.getLink(sessionId, 'antigravity')?.acpSessionId, 'acp-1');
+    assert.equal(store.getLink(sessionId, 'codex')?.threadId, 'thr-1', 'Switching to Antigravity must preserve Codex threadId');
+
+    // Turn 3: Switch back to Codex -> reuses thr-1 (no new thread!) and seeds Turn 2 context
+    await drain(cx.stream({
+      sessionId,
+      model: 'gpt-6.2-sol',
+      messages: [
+        { role: 'user', content: 'Turn 1 question' },
+        { role: 'assistant', content: 'codex-reply-1' },
+        { role: 'user', content: 'Turn 2 on Antigravity' },
+        { role: 'assistant', content: 'ag-reply-1' },
+        { role: 'user', content: 'Turn 3 back on Codex' },
+      ],
+    }));
+    assert.equal(codexStarts, 1, 'Switching back to Codex must reuse original thr-1 instead of creating a new thread');
+    assert.equal(codexResumes, 0);
+    assert.match(codexPrompts[1], /<inherited_conversation_history>[\s\S]*ag-reply-1/);
+    assert.equal(store.getLink(sessionId, 'antigravity')?.acpSessionId, 'acp-1', 'Switching back to Codex must preserve Antigravity acpSessionId');
+
+    // deleteLinksForHost with specific engine removes only that engine slot while preserving the other
+    assert.equal(store.deleteLinksForHost('local', 'codex'), true);
+    assert.equal(store.getLink(sessionId, 'codex'), null);
+    assert.equal(store.getLink(sessionId, 'antigravity')?.acpSessionId, 'acp-1');
+    assert.equal(store.getLink(sessionId)?.engine, 'antigravity');
+  });
+
+  await test('v0.1.2 Cut 3: Codex /plan enforces real read-only plan state with and without host planMode service', async () => {
+    const dataDir = path.join(tmpRoot, 'v012-cut3-codex-plan');
+    const store = new BridgeStore({ dataDir });
+    const hostRunner = new HostRunner();
+    const mountManager = new MountManager({ store, hostRunner });
+
+    // Case A: Host provides DSH 0.2.2-rc.5 planMode.set(agent, boolean)
+    let planActive = false;
+    const planSetCalls = [];
+    const steered = [];
+    const registered = new Map();
+    const ctxWithPlan = {
+      get(name) {
+        if (name === 'planMode') return { selectedActive: () => planActive, set: (_a, v) => { planActive = v; planSetCalls.push(v); return 'committed'; } };
+        return undefined;
+      },
+    };
+    const cxA = new CodexDriver({ ctx: ctxWithPlan, store, hostRunner, authManager: { isAuthorizedForRun: () => true }, mountManager });
+    const agentA = {
+      id: 'sess-cx-plan-a',
+      session: { id: 'sess-cx-plan-a', log: [] },
+      model: { current: () => ({ provider: 'codex' }) },
+      steer: (msg) => steered.push({ msg, planActiveAtSteer: planActive }),
+      ctx: {
+        commands: {
+          find: () => null,
+          register(spec) { registered.set(spec.name, spec); return () => registered.delete(spec.name); },
+        },
+      },
+    };
+    const cbA = new CommandsBridge({ ctx: ctxWithPlan, store, drivers: [cxA] });
+    cbA.syncAgent(agentA, store.getPresetId());
+    const resOn = await registered.get('plan').handler({ agent: agentA, rawInput: 'audit module', attachments: [] });
+    assert.equal(resOn.kind, 'success');
+    assert.deepEqual(planSetCalls, [true]);
+    assert.equal(steered.length, 1);
+    assert.equal(steered[0].planActiveAtSteer, true, 'planMode must be enabled BEFORE steering Codex');
+    assert.deepEqual(mapToCodexPolicy(cxA._readEffectivePermissions(agentA)), { sandbox: 'read-only', approvalPolicy: 'on-request' });
+    const resOff = await registered.get('plan').handler({ agent: agentA, rawInput: 'off', attachments: [] });
+    assert.equal(resOff.kind, 'success');
+    assert.deepEqual(planSetCalls, [true, false]);
+    assert.equal(steered.length, 1, '/plan off must not steer');
+    cbA.dispose();
+
+    // Case B: Preset without planMode service (external-agent preset) uses session.append + driver fallback
+    const steeredB = [];
+    const registeredB = new Map();
+    const logB = [];
+    const ctxNoPlan = { get: () => undefined };
+    const cxB = new CodexDriver({ ctx: ctxNoPlan, store, hostRunner, authManager: { isAuthorizedForRun: () => true }, mountManager });
+    const agentB = {
+      id: 'sess-cx-plan-b',
+      session: { id: 'sess-cx-plan-b', log: logB, append: (type, data) => logB.push({ type, data }) },
+      model: { current: () => ({ provider: 'codex' }) },
+      steer: (msg) => steeredB.push(msg),
+      ctx: {
+        commands: {
+          find: () => null,
+          register(spec) { registeredB.set(spec.name, spec); return () => registeredB.delete(spec.name); },
+        },
+      },
+    };
+    const cbB = new CommandsBridge({ ctx: ctxNoPlan, store, drivers: [cxB] });
+    cbB.syncAgent(agentB, store.getPresetId());
+    const bareRes = await registeredB.get('plan').handler({ agent: agentB, rawInput: '', attachments: [] });
+    assert.equal(bareRes.kind, 'success');
+    assert.equal(steeredB.length, 0, 'Bare /plan enables plan mode without waking the LLM');
+    assert.equal(cxB._readEffectivePermissions(agentB).planActive, true);
+    assert.deepEqual(mapToCodexPolicy(cxB._readEffectivePermissions(agentB)), { sandbox: 'read-only', approvalPolicy: 'on-request' });
+    await registeredB.get('plan').handler({ agent: agentB, rawInput: 'off', attachments: [] });
+    assert.equal(cxB._readEffectivePermissions(agentB).planActive, false);
+    cbB.dispose();
+  });
+
+  await test('v0.1.2 Cut 4: Codex spawn & login enforce file credentials store and strip inherited OPENAI_API_KEY', async () => {
+    const prevKey = process.env.OPENAI_API_KEY;
+    process.env.OPENAI_API_KEY = 'sk-inherited-host-key';
+    try {
+      const localHost = { id: 'local', type: 'local', name: 'Local', cliPaths: { codex: '/opt/codex/bin/codex.js' }, env: {} };
+      const specNoOverride = buildCodexSpawnSpec({ host: localHost, authDir: '/tmp/cx-auth' });
+      assert.deepEqual(specNoOverride.args.slice(1, 4), ['-c', 'cli_auth_credentials_store="file"', 'app-server']);
+      assert.equal(specNoOverride.env.OPENAI_API_KEY, undefined, 'Inherited OPENAI_API_KEY must be stripped by default');
+
+      const hostWithExplicit = { ...localHost, env: { OPENAI_API_KEY: 'sk-explicit-host-env' } };
+      const specWithOverride = buildCodexSpawnSpec({ host: hostWithExplicit, authDir: '/tmp/cx-auth' });
+      assert.equal(specWithOverride.env.OPENAI_API_KEY, 'sk-explicit-host-env', 'Explicit host.env OPENAI_API_KEY must be preserved');
+
+      // CodexAppServerClient must NOT resurrect stripped OPENAI_API_KEY from process.env
+      const probeScript = path.join(tmpRoot, 'codex-env-probe.mjs');
+      fs.writeFileSync(
+        probeScript,
+        [
+          'import readline from "node:readline";',
+          'const rl = readline.createInterface({ input: process.stdin });',
+          'rl.on("line", (line) => {',
+          '  const m = JSON.parse(line);',
+          '  if (m.id !== undefined) {',
+          '    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: m.id, result: { hasKey: Object.prototype.hasOwnProperty.call(process.env, "OPENAI_API_KEY"), key: process.env.OPENAI_API_KEY ?? null } }) + "\\n");',
+          '  }',
+          '});',
+        ].join('\n'),
+        'utf8'
+      );
+      const client = new CodexAppServerClient({ command: process.execPath, args: [probeScript], env: specNoOverride.env, label: 'env-probe' });
+      try {
+        const initRes = await client.ensureStarted();
+        assert.equal(initRes.hasKey, false, 'Spawned Codex child process must not inherit host OPENAI_API_KEY');
+      } finally {
+        await client.dispose();
+      }
+
+      // AuthManager._startCodexLogin passes through buildCodexSpawnSpec with file credential store flag
+      const capturedSpecs = [];
+      const store = new BridgeStore({ dataDir: path.join(tmpRoot, 'v012-cut4-login') });
+      const realRunner = new HostRunner();
+      const spies = [
+        mock.method(CodexAppServerClient.prototype, 'ensureStarted', async function () { capturedSpecs.push({ args: this.args, env: this.env }); }),
+        mock.method(CodexAppServerClient.prototype, 'startLogin', async () => ({})),
+        mock.method(CodexAppServerClient.prototype, 'readAccount', async () => ({ account: { type: 'apiKey' } })),
+        mock.method(CodexAppServerClient.prototype, 'dispose', async () => {}),
+      ];
+      const auth = new AuthManager({ store, hostRunner: realRunner });
+      try {
+        await auth.startLogin('local', 'codex', { method: 'apiKey', apiKey: 'sk-test-123' });
+        assert.equal(capturedSpecs.length, 1);
+        assert.ok(capturedSpecs[0].args.includes('-c') && capturedSpecs[0].args.includes('cli_auth_credentials_store="file"'));
+        assert.equal(capturedSpecs[0].env.OPENAI_API_KEY, undefined);
+      } finally {
+        await auth.dispose();
+        for (const s of spies) s.mock.restore();
+      }
+    } finally {
+      if (prevKey === undefined) delete process.env.OPENAI_API_KEY;
+      else process.env.OPENAI_API_KEY = prevKey;
+    }
+  });
+
+  await test('v0.1.2 Cut 5: readJsonBody enforces 256 KiB -> HTTP 413 and management POST enforces same-origin & JSON Content-Type', async () => {
+    const dataDir = path.join(tmpRoot, 'v012-cut5-body-limit');
+    const routes = new Map();
+    const plugin = mountTestPlugin(dataDir, {
+      overrides: {
+        connection: {
+          fetch: {
+            register(route) {
+              routes.set(route.path, route.fetch);
+              return () => routes.delete(route.path);
+            },
+          },
+        },
+      },
+    });
+    try {
+      const postSettings = routes.get('/api/agent-bridge/settings');
+      const postFilesRead = routes.get('/api/agent-bridge/files/read');
+      const oversizedPayload = JSON.stringify({ pad: 'x'.repeat(260 * 1024) });
+
+      // Over 256 KiB returns HTTP 413 on both general management POST and /files/read
+      const res413 = await postSettings(new Request('http://127.0.0.1:3080/api/agent-bridge/settings', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', origin: 'http://127.0.0.1:3080' },
+        body: oversizedPayload,
+      }));
+      assert.equal(res413.status, 413);
+
+      const resHeader413 = await postSettings(new Request('http://127.0.0.1:3080/api/agent-bridge/settings', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'content-length': String(300 * 1024), origin: 'http://127.0.0.1:3080' },
+        body: '{}',
+      }));
+      assert.equal(resHeader413.status, 413);
+
+      const resPreview413 = await postFilesRead(new Request('http://127.0.0.1:3080/api/agent-bridge/files/read', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', origin: 'http://127.0.0.1:3080' },
+        body: oversizedPayload,
+      }));
+      assert.equal(resPreview413.status, 413);
+
+      // Cross-origin & non-JSON Content-Type rejected on management POST
+      const res403 = await postSettings(new Request('http://127.0.0.1:3080/api/agent-bridge/settings', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', origin: 'https://evil.example.test', 'sec-fetch-site': 'cross-site' },
+        body: '{}',
+      }));
+      assert.equal(res403.status, 403);
+
+      const res415 = await postSettings(new Request('http://127.0.0.1:3080/api/agent-bridge/settings', {
+        method: 'POST',
+        headers: { 'content-type': 'text/plain', origin: 'http://127.0.0.1:3080' },
+        body: '{}',
+      }));
+      assert.equal(res415.status, 415);
+    } finally {
+      await plugin.dispose();
+    }
+  });
+
+  await test('v0.1.2 Cut 6: Antigravity classifies 429/403 from RPC/stderr without matching assistant body or auto-cancelling', async () => {
+    assert.equal(classifyAntigravityError(new Error('ordinary network reset'), ''), null);
+    const c429 = classifyAntigravityError(new Error('Prompt failed'), 'grpc status 429 RESOURCE_EXHAUSTED: quota exceeded');
+    assert.equal(c429?.code, 'RATE_LIMIT');
+    assert.match(c429?.message || '', /RESOURCE_EXHAUSTED/);
+    const c403 = classifyAntigravityError(Object.assign(new Error('Request rejected'), { rpcError: { code: 403, message: 'TOS_VIOLATION' } }), '');
+    assert.equal(c403?.code, 'AUTH');
+    assert.match(c403?.message || '', /TOS_VIOLATION/);
+
+    const dataDir = path.join(tmpRoot, 'v012-cut6-ag-errors');
+    const store = new BridgeStore({ dataDir });
+    const hostRunner = new HostRunner();
+    const mountManager = new MountManager({ store, hostRunner });
+    const sessionId = 'sess-ag-err';
+    const agent = { id: sessionId, session: { id: sessionId, header: { cwd: tmpRoot } } };
+    const ctx = {
+      agents: new Map([[sessionId, agent]]),
+      agentPresets: { presetForSession: () => store.getPresetId() },
+      get() { return undefined; },
+    };
+
+    let cancelCalls = 0;
+    let mode = 'body-mentions-codes';
+    const fakeClient = {
+      isAlive: () => true,
+      remoteMcpAvailable: false,
+      stderrTail: [],
+      _stderrTotal: 0,
+      _listeners: new Map(),
+      pushStderr(text) { this.stderrTail.push(text); this._stderrTotal += 1; },
+      getStderrCursor() { return this._stderrTotal; },
+      getStderrSince(cursor = 0) {
+        const added = this._stderrTotal - cursor;
+        return added > 0 ? this.stderrTail.slice(-added).join('') : '';
+      },
+      notify(method) { if (method === 'session/cancel') cancelCalls += 1; },
+      setUpdateListener(sid, fn) { if (fn) this._listeners.set(sid, fn); else this._listeners.delete(sid); },
+      async newSession() { return { sessionId: 'acp-err-1', modes: { currentModeId: 'accept-edits' } }; },
+      async loadSession(sid) { return { sessionId: sid }; },
+      async setModel() {},
+      async setMode(_sid, m) { return { ok: true, appliedMode: m }; },
+      async prompt(sid) {
+        if (mode === 'body-mentions-codes') {
+          this._listeners.get(sid)?.({
+            sessionUpdate: 'agent_message_chunk',
+            content: { text: 'Troubleshooting guide: 429 RESOURCE_EXHAUSTED and 403 TOS_VIOLATION explained.' },
+          });
+          return { stopReason: 'end_turn' };
+        }
+        if (mode === 'fail-429') {
+          this.pushStderr('ERROR status=429 RESOURCE_EXHAUSTED model capacity exhausted\n');
+          throw new Error('Upstream RPC failure');
+        }
+        if (mode === 'fail-403') {
+          this.pushStderr('ERROR status=403 TOS_VIOLATION account restricted\n');
+          throw new Error('Access denied');
+        }
+        throw new Error('Generic socket hang up');
+      },
+    };
+
+    const ag = new AntigravityDriver({ ctx, store, hostRunner, authManager: { isAuthorizedForRun: () => true }, mountManager, logger: { info() {}, warn() {}, error() {} } });
+    ag._getClient = async () => fakeClient;
+    const drainFinish = async () => {
+      let finish = null;
+      for await (const ev of ag.stream({ sessionId, model: 'gemini-4-neon', messages: [{ role: 'user', content: 'hi' }] })) {
+        if (ev.type === 'finish') finish = ev;
+      }
+      return finish;
+    };
+
+    // 1. Assistant prose discussing 429/403 must complete normally with zero session/cancel
+    mode = 'body-mentions-codes';
+    const okFinish = await drainFinish();
+    assert.equal(okFinish?.reason?.kind, 'stop');
+    assert.equal(cancelCalls, 0);
+
+    // 2. 429 stderr on failed prompt -> RATE_LIMIT with clear hint, zero auto session/cancel
+    mode = 'fail-429';
+    const f429 = await drainFinish();
+    assert.equal(f429?.reason?.kind, 'error');
+    assert.equal(f429?.reason?.failure?.code, 'RATE_LIMIT');
+    assert.match(f429?.reason?.failure?.message || '', /429/);
+    assert.equal(cancelCalls, 0);
+
+    // 3. 403 TOS_VIOLATION stderr -> AUTH with clear hint, zero auto session/cancel
+    mode = 'fail-403';
+    const f403 = await drainFinish();
+    assert.equal(f403?.reason?.kind, 'error');
+    assert.equal(f403?.reason?.failure?.code, 'AUTH');
+    assert.match(f403?.reason?.failure?.message || '', /403/);
+    assert.equal(cancelCalls, 0);
+
+    // 4. Subsequent unrelated error does NOT inherit stale 403 stderr from prior turn
+    mode = 'fail-generic';
+    const fGeneric = await drainFinish();
+    assert.equal(fGeneric?.reason?.kind, 'error');
+    assert.equal(fGeneric?.reason?.failure?.code, 'TRANSPORT');
   });
 
   console.log(`\nAll ${passed} smoke tests passed!`);

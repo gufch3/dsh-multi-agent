@@ -290,17 +290,22 @@ export class CommandsBridge {
 
           // Handle `/plan` cleanly across Antigravity & Codex without deadlocking or waking the LLM on `/plan off`
           if (cmd.name === 'plan') {
+            const cxDriver = this.driversByProvider.get('codex');
+            const applyPlanState = async (active) => {
+              const planSvc = (typeof agent?.ctx?.get === 'function' ? agent.ctx.get('planMode') : agent?.ctx?.planMode)
+                || (typeof this.ctx?.get === 'function' ? this.ctx.get('planMode') : this.ctx?.planMode);
+              try {
+                if (typeof planSvc?.set === 'function') { await planSvc.set(agent, active); return true; }
+                const fn = active ? planSvc?.enable : (planSvc?.disable || planSvc?.exit);
+                if (typeof fn === 'function') { await fn.call(planSvc, agent); return true; }
+              } catch {}
+              try { agent?.session?.append?.('plan/mode', { active }); } catch {}
+              return false;
+            };
             if (/^(off|exit|cancel|stop|disable)$/i.test(arg)) {
               return (async () => {
-                try {
-                  const planSvc = (typeof agent?.ctx?.get === 'function' ? agent.ctx.get('planMode') : agent?.ctx?.planMode)
-                    || (typeof this.ctx?.get === 'function' ? this.ctx.get('planMode') : this.ctx?.planMode);
-                  if (planSvc && typeof planSvc.disable === 'function') {
-                    await planSvc.disable(agent);
-                  } else if (planSvc && typeof planSvc.exit === 'function') {
-                    await planSvc.exit(agent);
-                  }
-                } catch {}
+                await applyPlanState(false);
+                cxDriver?.setLocalPlanMode?.(agent, false);
                 const agDriver = this.driversByProvider.get('antigravity') || this.driver;
                 if (curProvider === 'antigravity' && typeof agDriver?.exitPlanMode === 'function') {
                   try { await agDriver.exitPlanMode(agent); } catch {}
@@ -309,14 +314,19 @@ export class CommandsBridge {
               })();
             }
             if (curProvider === 'codex') {
-              if (typeof agent?.steer !== 'function') {
+              const hasPayload = Boolean(arg) || (Array.isArray(attachments) && attachments.length > 0);
+              if (hasPayload && typeof agent?.steer !== 'function') {
                 return { kind: 'error', text: 'This session does not support sending /plan.' };
               }
-              const planPrompt = arg
-                ? `[Plan mode] Draft a clear, concrete step-by-step plan before making edits:\n\n${arg}`
-                : '[Plan mode] Draft a clear, concrete step-by-step plan before making any edits.';
-              agent.steer(createUserMessageObject(planPrompt, attachments));
-              return { kind: 'success', text: arg ? `Sent planning request: ${arg}` : 'Sent planning request.' };
+              return (async () => {
+                if (!(await applyPlanState(true))) cxDriver?.setLocalPlanMode?.(agent, true);
+                if (!hasPayload) return { kind: 'success', text: 'Plan mode on. Use /plan off to leave.' };
+                const planPrompt = arg
+                  ? `[Plan mode] Draft a clear, concrete step-by-step plan before making edits:\n\n${arg}`
+                  : '[Plan mode] Draft a clear, concrete step-by-step plan before making any edits.';
+                agent.steer(createUserMessageObject(planPrompt, attachments));
+                return { kind: 'success', text: arg ? `Plan mode on. Sent planning request: ${arg}` : 'Plan mode on. Sent planning request.' };
+              })();
             }
           }
 

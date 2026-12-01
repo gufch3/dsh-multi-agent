@@ -42,14 +42,23 @@ function jsonResponse(payload, status = 200, extraHeaders = null) {
   });
 }
 
-async function readJsonBody(request) {
+const MAX_JSON_BODY_BYTES = 256 * 1024;
+
+async function readJsonBody(request, maxBytes = MAX_JSON_BODY_BYTES) {
+  const contentLength = Number(request?.headers?.get?.('content-length'));
+  if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+    throw Object.assign(new Error('Request body exceeds 256 KiB limit'), { status: 413, code: 'PAYLOAD_TOO_LARGE' });
+  }
   const text = await request.text();
+  if (Buffer.byteLength(text, 'utf8') > maxBytes) {
+    throw Object.assign(new Error('Request body exceeds 256 KiB limit'), { status: 413, code: 'PAYLOAD_TOO_LARGE' });
+  }
   if (!text || !text.trim()) return {};
   try {
     const parsed = JSON.parse(text);
     return parsed && typeof parsed === 'object' ? parsed : {};
   } catch {
-    throw new Error('请求体不是合法的 JSON');
+    throw Object.assign(new Error('请求体不是合法的 JSON'), { status: 400, code: 'INVALID_JSON' });
   }
 }
 
@@ -782,7 +791,9 @@ function mountPlugin(ctx, config = {}, { detectRestartCapability, scheduleRestar
           return filePreviewError('request', 415);
         }
         let body;
-        try { body = await readJsonBody(request); } catch { return filePreviewError('request', 400); }
+        try { body = await readJsonBody(request); } catch (err) {
+          return filePreviewError('request', err?.status === 413 ? 413 : 400);
+        }
         const { sessionId, path: remotePath, lineStart, lineEnd } = body;
         const validLine = (line) => line === undefined || (Number.isSafeInteger(line) && line > 0);
         if (typeof sessionId !== 'string' || !/^[A-Za-z0-9_-]{1,160}$/.test(sessionId)
@@ -1701,11 +1712,21 @@ function mountPlugin(ctx, config = {}, { detectRestartCapability, scheduleRestar
             methods: r.methods,
             requestBody: 'buffered',
             fetch: async (request) => {
+              if (request.method === 'POST' && !r.path.endsWith('/files/read') && !r.path.endsWith('/runtime/restart')) {
+                if (!isSameOriginOrTrustedProxy(request)) {
+                  return jsonResponse({ ok: false, error: 'Cross-origin request rejected' }, 403);
+                }
+                const ct = request.headers?.get?.('content-type') || '';
+                if (ct && !/^application\/json(?:\s*;|$)/i.test(ct)) {
+                  return jsonResponse({ ok: false, error: 'Unsupported Content-Type; expected application/json' }, 415);
+                }
+              }
               try {
                 return await r.handler(request);
               } catch (err) {
+                const status = Number.isInteger(err?.status) && err.status >= 400 && err.status < 600 ? err.status : 400;
                 logger?.warn?.(`[dsh-agent-bridge] API ${r.path} error:`, err);
-                return jsonResponse({ ok: false, error: err?.message || String(err) }, 400);
+                return jsonResponse({ ok: false, error: err?.message || String(err) }, status);
               }
             },
           }),

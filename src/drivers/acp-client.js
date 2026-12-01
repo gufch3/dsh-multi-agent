@@ -41,6 +41,7 @@ export class AcpProcessClient {
     this.nextId = 1;
     this.pending = new Map();
     this.stderrTail = [];
+    this._stderrTotal = 0;
     this.initialized = false;
     this.initResult = null;
     this.closed = false;
@@ -57,6 +58,16 @@ export class AcpProcessClient {
     return Boolean(this.proc && !this.closed && this.proc.exitCode === null && !this.proc.killed);
   }
 
+  getStderrCursor() {
+    return this._stderrTotal;
+  }
+
+  getStderrSince(cursor = 0, maxChars = 1500) {
+    const added = this._stderrTotal - Number(cursor || 0);
+    if (added <= 0 || this.stderrTail.length === 0) return '';
+    return this.stderrTail.slice(-Math.min(added, this.stderrTail.length)).join('').slice(-maxChars).trim();
+  }
+
   async ensureStarted() {
     if (this.isAlive() && this.initialized) return this.initResult;
     if (this.startPromise) return this.startPromise;
@@ -71,6 +82,7 @@ export class AcpProcessClient {
     const gen = ++this._procGen;
     this.closed = false;
     this.stderrTail = [];
+    this._stderrTotal = 0;
 
     const proc = spawn(this.command, this.args, {
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -84,6 +96,7 @@ export class AcpProcessClient {
       if (gen !== this._procGen) return;
       const text = chunk.toString('utf8');
       this.stderrTail.push(text);
+      this._stderrTotal += 1;
       if (this.stderrTail.length > 40) this.stderrTail.shift();
     });
 
@@ -149,6 +162,7 @@ export class AcpProcessClient {
       msg = JSON.parse(trimmed);
     } catch {
       this.stderrTail.push(`[NON-JSON STDOUT] ${trimmed}\n`);
+      this._stderrTotal += 1;
       if (this.stderrTail.length > 40) this.stderrTail.shift();
       return;
     }

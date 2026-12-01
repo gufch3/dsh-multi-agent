@@ -1,7 +1,12 @@
 import os from 'node:os';
 import { createFileLinkStreamFilter } from '../file-links.js';
 import { AcpProcessClient, DEFAULT_ANTIGRAVITY_MODELS } from './acp-client.js';
-import { isAutoApprovePermission, isFullAccessPermission, resolveAcpModeForAgent } from '../permission-bridge.js';
+import {
+  isAutoApprovePermission,
+  isFailClosedNoPrompt,
+  isFullAccessPermission,
+  resolveAcpModeForAgent,
+} from '../permission-bridge.js';
 import { startHostClient } from '../subagent-bridge.js';
 import { MCP_TOOLS } from '../mcp-tools.js';
 import { prepareMainChatAttachments } from '../attachments-bridge.js';
@@ -211,6 +216,46 @@ export function parseEffortFromModel(m) {
 export function toNonNegInt(value) {
   const n = typeof value === 'number' || typeof value === 'string' ? Number(value) : 0;
   return Number.isFinite(n) && n > 0 ? Math.round(n) : 0;
+}
+
+const AGY_TOS_403_RE =
+  /\b(?:TOS_VIOLATION|ACCOUNT_SUSPENDED|VALIDATION_REQUIRED)\b|(?:(?:status|code|http|error)\s*[:=]?\s*403\b|\b403\b[^\n]{0,120}(?:forbidden|tos|violation|denied|suspended|policy|region|country|permission_denied))|\bPERMISSION_DENIED\b[^\n]{0,120}(?:403|tos|violation|account|region|policy|forbidden)/i;
+const AGY_QUOTA_429_RE =
+  /\b(?:RESOURCE_EXHAUSTED|RATE_LIMIT_EXCEEDED|MODEL_CAPACITY_EXHAUSTED|QUOTA_EXCEEDED)\b|(?:(?:status|code|http|error)\s*[:=]?\s*429\b|\b429\b[^\n]{0,120}(?:too many requests|rate limit|quota|exhausted|capacity))/i;
+
+/**
+ * Conservatively classify Antigravity RPC / `agy` stderr errors (403 TOS/account
+ * restriction vs 429 quota/rate exhaustion) without touching assistant message text
+ * or auto-cancelling active turns.
+ */
+export function classifyAntigravityError(err, stderrText = '') {
+  const parts = [];
+  const rawMsg = typeof err?.message === 'string' ? err.message.trim() : String(err || '').trim();
+  if (rawMsg) parts.push(rawMsg);
+  if (err?.rpcError && typeof err.rpcError === 'object') {
+    try { parts.push(JSON.stringify(err.rpcError).slice(0, 2000)); } catch {}
+  }
+  const cleanStderr = typeof stderrText === 'string' ? stderrText.trim() : '';
+  if (cleanStderr) parts.push(cleanStderr.slice(-1500));
+  const combined = parts.join('\n');
+  if (!combined) return null;
+
+  const detail = rawMsg.replace(/\s+/g, ' ').slice(0, 240);
+  if (AGY_TOS_403_RE.test(combined)) {
+    return {
+      kind: 'tos_violation',
+      code: 'AUTH',
+      message: `403 / Account or TOS restriction (TOS_VIOLATION). Verify your Google account status, exit region, or re-sign in under Settings -> External Agents. / 403 账号风控或服务条款受限，请检查账号状态、网络出口地区或在「设置 → 外部 Agent」重新登录。${detail ? ` (${detail})` : ''}`,
+    };
+  }
+  if (AGY_QUOTA_429_RE.test(combined)) {
+    return {
+      kind: 'rate_limit',
+      code: 'RATE_LIMIT',
+      message: `429 / Quota or rate limit exhausted (RESOURCE_EXHAUSTED). Wait briefly, switch models/accounts, or check your quota. / 429 配额或速率受限（RESOURCE_EXHAUSTED），请稍后重试或切换模型/账号。${detail ? ` (${detail})` : ''}`,
+    };
+  }
+  return null;
 }
 
 export function createContextWindowReporter(session, resolvedModel, fallbackReasoningEffort) {
@@ -1485,7 +1530,13 @@ export class AntigravityDriver {
       }
     }
 
-    if (!userQuestions) {
+    const isSubagent = agent.session?.header?.origin === 'subagent';
+    if (!userQuestions || isSubagent || isFailClosedNoPrompt(livePerm)) {
+      if (isSubagent || isFailClosedNoPrompt(livePerm)) {
+        this.logger?.info?.(
+          `[dsh-agent-bridge] Fail-closed Antigravity permission (${toolName}) in unattended/no-prompt session ${active?.dshSessionId || acpSessionId}`
+        );
+      }
       return denyOpt ? { outcome: 'selected', optionId: denyOpt.optionId } : { outcome: 'cancelled' };
     }
 
@@ -1588,7 +1639,7 @@ export class AntigravityDriver {
   async exitPlanMode(agent) {
     const dshSessionId = String(agent?.id || agent?.session?.id || '');
     if (!dshSessionId) return { ok: false };
-    const existing = this.store.getLink(dshSessionId);
+    const existing = this.store.getLink(dshSessionId, 'antigravity');
     if (!existing || existing.engine !== 'antigravity' || !existing.acpSessionId) {
       return { ok: true, changed: false };
     }
@@ -1637,9 +1688,11 @@ export class AntigravityDriver {
     const sel = this.resolveAcpModelSelection(requestedModel, requestedEffort);
     const desiredModelKey = sel.compositeModelId;
 
-    const existing = this.store.getLink(dshSessionId);
+    const activeLink = this.store.getLink(dshSessionId);
+    const existing = this.store.getLink(dshSessionId, 'antigravity');
+    const switchedFromOtherEngine = Boolean(activeLink?.engine && activeLink.engine !== 'antigravity');
     const btwMeta = this.subagentBridge?.getBtwChildMeta?.(dshSessionId) || null;
-    const isBtwNode = Boolean(btwMeta || existing?.role === 'btw');
+    const isBtwNode = Boolean(btwMeta || existing?.role === 'btw' || activeLink?.role === 'btw');
     const effectiveMode = isBtwNode ? 'default' : desiredMode;
     let recreatedFromLostSession = false;
 
@@ -1702,15 +1755,15 @@ export class AntigravityDriver {
           }
           dirty = true;
         }
-        if (dirty) this.store.setLink(dshSessionId, rec);
+        if (dirty || switchedFromOtherEngine) this.store.setLink(dshSessionId, rec);
         return {
           client,
           acpSessionId: rec.acpSessionId,
           sel: desiredModelKey ? sel : this.resolveAcpModelSelection(rec.model, rec.thoughtLevel),
           isBtwNode,
           isFreshPromoted: false,
-          needsTranscriptSeed: false,
-          seedReason: '',
+          needsTranscriptSeed: Boolean(switchedFromOtherEngine && !isBtwNode),
+          seedReason: switchedFromOtherEngine ? 'seeded' : '',
           promoInfo: null,
         };
       }
@@ -1751,8 +1804,8 @@ export class AntigravityDriver {
       }
     }
 
-    const preserveRouteOverride = Boolean(route.isOverride || existing?.routeOverride);
-    const preservedMountId = route.mount?.id || existing?.mountId || null;
+    const preserveRouteOverride = Boolean(route.isOverride || existing?.routeOverride || activeLink?.routeOverride);
+    const preservedMountId = route.mount?.id || existing?.mountId || activeLink?.mountId || null;
     const model = desiredModelKey || created?.models?.currentModelId || this.getDefaultSelection().model;
     const resolvedSel = desiredModelKey ? sel : this.resolveAcpModelSelection(model, requestedEffort);
     this.store.setLink(dshSessionId, {
@@ -1768,15 +1821,17 @@ export class AntigravityDriver {
       ...(isBtwNode
         ? {
             role: 'btw',
-            parentSessionId: btwMeta?.parentSessionId || existing?.parentSessionId || '',
-            btwLabel: btwMeta?.label || existing?.btwLabel || '[BTW]',
-            btwQuestion: btwMeta?.question || existing?.btwQuestion || '',
+            parentSessionId: btwMeta?.parentSessionId || existing?.parentSessionId || activeLink?.parentSessionId || '',
+            btwLabel: btwMeta?.label || existing?.btwLabel || activeLink?.btwLabel || '[BTW]',
+            btwQuestion: btwMeta?.question || existing?.btwQuestion || activeLink?.btwQuestion || '',
             seededParentContext: false,
             syncedParentMsgCount: 0,
           }
         : (isFreshPromoted
             ? { promotedFrom: promoInfo?.sourceSessionId || headerParent }
-            : (existing?.promotedFrom ? { promotedFrom: existing.promotedFrom } : {}))),
+            : ((existing?.promotedFrom || activeLink?.promotedFrom)
+                ? { promotedFrom: existing?.promotedFrom || activeLink?.promotedFrom }
+                : {}))),
     });
     this.loadedInProc.add(`${route.hostId}:${acpSessionId}`);
     return {
@@ -1785,8 +1840,8 @@ export class AntigravityDriver {
       sel: resolvedSel,
       isBtwNode,
       isFreshPromoted,
-      needsTranscriptSeed: Boolean(recreatedFromLostSession && !isBtwNode),
-      seedReason: recreatedFromLostSession ? 'recovered' : (isFreshPromoted ? 'promoted' : ''),
+      needsTranscriptSeed: !isBtwNode,
+      seedReason: recreatedFromLostSession ? 'recovered' : (isFreshPromoted ? 'promoted' : 'seeded'),
       promoInfo,
     };
   }
@@ -1965,6 +2020,7 @@ export class AntigravityDriver {
     };
 
     const runPromise = (async () => {
+      let stderrCursor = 0;
       try {
         const ensured = await this._ensureAcpSession(
           route,
@@ -1976,6 +2032,7 @@ export class AntigravityDriver {
         );
         client = ensured.client;
         acpSessionId = ensured.acpSessionId;
+        stderrCursor = typeof client.getStderrCursor === 'function' ? client.getStderrCursor() : 0;
         const sel = ensured.sel;
         const reportContextWindow = createContextWindowReporter(
           agent?.session, await this.resolveModel(options.model || sel.baseModel), options.reasoningEffort,
@@ -2086,7 +2143,7 @@ export class AntigravityDriver {
         let wirePromptText = promptText;
         if (ensured.isBtwNode) {
           const btwMeta = this.subagentBridge?.getBtwChildMeta?.(dshSessionId) || null;
-          const link = this.store.getLink(dshSessionId);
+          const link = this.store.getLink(dshSessionId, 'antigravity');
           const parentId = btwMeta?.parentSessionId || link?.parentSessionId || agent?.session?.header?.parentSession || '';
           const parentAgent = parentId ? this.ctx?.agents?.get?.(parentId) : null;
 
@@ -2138,6 +2195,8 @@ export class AntigravityDriver {
           if (parts.length > 0) {
             if (ensured.seedReason === 'recovered') {
               parts.push('[说明：底层 Antigravity 会话已重建，请基于以上历史上下文继续回应用户最新消息。]');
+            } else if (ensured.seedReason === 'seeded') {
+              parts.push('[说明：请基于以上历史上下文继续回应用户最新消息。]');
             } else if (perm.mode === 'plan') {
               parts.push('[说明：请基于以上历史上下文，在当前只读/规划模式下继续回应用户最新消息。]');
             } else {
@@ -2275,13 +2334,15 @@ export class AntigravityDriver {
             reason: { kind: 'aborted', failure: { code: 'ABORTED', message: err?.message || 'Aborted' } },
           });
         } else {
+          const turnStderr = typeof client?.getStderrSince === 'function' ? client.getStderrSince(stderrCursor) : '';
+          const classified = classifyAntigravityError(err, turnStderr);
           queue.push({
             type: 'finish',
             reason: {
               kind: 'error',
               failure: {
-                code: 'TRANSPORT',
-                message: `[Antigravity (${route.label})] ${err?.message || String(err)}`,
+                code: classified?.code || 'TRANSPORT',
+                message: `[Antigravity (${route.label})] ${classified?.message || err?.message || String(err)}`,
               },
             },
           });
@@ -2386,7 +2447,7 @@ export class AntigravityDriver {
     if (!dshSessionId) {
       throw new Error('Unable to locate the current session.');
     }
-    const existing = this.store.getLink(dshSessionId);
+    const existing = this.store.getLink(dshSessionId, 'antigravity');
     if (!existing || existing.engine !== 'antigravity' || !existing.acpSessionId) {
       return { text: 'No Antigravity conversation history to compact yet.' };
     }

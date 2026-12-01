@@ -36,19 +36,19 @@ export function isFullAccessPermission({ planActive = false, preset = null, sand
 
 export function isAutoApprovePermission({ planActive = false, preset = null, sandbox = null, approval = null } = {}) {
   if (planActive === true) return false;
-  const normalizedPreset = typeof preset === 'string' ? preset.trim().toLowerCase() : '';
-  const normalizedSandbox = typeof sandbox === 'string' ? sandbox.trim().toLowerCase() : '';
   const normalizedApproval = typeof approval === 'string' ? approval.trim().toLowerCase() : '';
-  if (normalizedSandbox === 'read-only') return false;
-  if (!normalizedSandbox && normalizedPreset === 'read-only') return false;
-  if (normalizedApproval === 'never') {
-    if (normalizedSandbox) {
-      return normalizedSandbox === 'danger-full-access' || normalizedSandbox === 'workspace-write';
-    }
-    return ['auto', 'danger-full-access', 'workspace-write'].includes(normalizedPreset);
-  }
-  if (normalizedApproval) return false;
+  if (normalizedApproval && normalizedApproval !== 'never') return false;
   return isFullAccessPermission({ planActive, preset, sandbox });
+}
+
+/**
+ * Returns true when DSH explicitly disabled approval prompts (`approval: 'never'`)
+ * without full-access sandbox privileges (e.g., delegated subagents in workspace-write
+ * or read-only mode), meaning out-of-scope approval asks must fail closed immediately.
+ */
+export function isFailClosedNoPrompt({ planActive = false, preset = null, sandbox = null, approval = null } = {}) {
+  const normalizedApproval = typeof approval === 'string' ? approval.trim().toLowerCase() : '';
+  return normalizedApproval === 'never' && !isAutoApprovePermission({ planActive, preset, sandbox, approval });
 }
 
 /**
@@ -59,18 +59,24 @@ export function isAutoApprovePermission({ planActive = false, preset = null, san
 export function mapToCodexPolicy({ planActive = false, preset = null, sandbox = null, approval = null } = {}) {
   const normalizedPreset = typeof preset === 'string' ? preset.trim().toLowerCase() : '';
   const normalizedSandbox = typeof sandbox === 'string' ? sandbox.trim().toLowerCase() : '';
+  const normalizedApproval = typeof approval === 'string' ? approval.trim().toLowerCase() : '';
 
   if (planActive === true || normalizedPreset === 'read-only' || normalizedSandbox === 'read-only') {
-    return { sandbox: 'read-only', approvalPolicy: 'on-request' };
+    return {
+      sandbox: 'read-only',
+      approvalPolicy: normalizedApproval === 'never' ? 'never' : 'on-request',
+    };
   }
   if (isFullAccessPermission({ planActive, preset: normalizedPreset, sandbox: normalizedSandbox })) {
     const approvalPolicy =
       isAutoApprovePermission({ planActive, preset, sandbox, approval }) ? 'never' : 'on-request';
     return { sandbox: 'danger-full-access', approvalPolicy };
   }
+  const isExplicitWorkspaceWrite =
+    normalizedSandbox === 'workspace-write' || (!normalizedSandbox && normalizedPreset === 'workspace-write');
   return {
     sandbox: 'workspace-write',
-    approvalPolicy: isAutoApprovePermission({ planActive, preset, sandbox, approval }) ? 'never' : 'on-request',
+    approvalPolicy: normalizedApproval === 'never' && isExplicitWorkspaceWrite ? 'never' : 'on-request',
   };
 }
 

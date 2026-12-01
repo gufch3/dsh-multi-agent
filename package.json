@@ -1,6 +1,6 @@
 {
   "name": "@gufch3/dsh-multi-agent",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Run Antigravity and Codex inside DeepSeek Harness with SSH remote workspaces, cross-engine subagents, and read-only /btw threads.",
   "author": {
     "name": "gufch3",

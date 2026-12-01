@@ -141,9 +141,13 @@ export class CodexAppServerClient {
     this.closed = false;
     this.stderrTail = [];
 
+    const spawnEnv = this.env ? { ...this.env } : { ...process.env };
+    for (const [k, v] of Object.entries(spawnEnv)) {
+      if (v === undefined) delete spawnEnv[k];
+    }
     const proc = spawn(this.command, this.args, {
       stdio: ['pipe', 'pipe', 'pipe'],
-      env: { ...process.env, ...(this.env || {}) },
+      env: spawnEnv,
       windowsHide: true,
     });
     this.proc = proc;

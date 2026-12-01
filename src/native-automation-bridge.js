@@ -7,7 +7,7 @@ import {
   posixPathExpr,
   shellQuote,
 } from './host-runner.js';
-import { resolveAcpModeForAgent } from './permission-bridge.js';
+import { isFailClosedNoPrompt, resolveAcpModeForAgent } from './permission-bridge.js';
 import { sanitizeEnvMap } from './store.js';
 import { askBridgeApproval, buildApprovalQuestionItem } from './user-questions-bridge.js';
 
@@ -295,15 +295,15 @@ export class NativeAutomationBridge {
     }
     const agent = this.ctx?.agents?.get?.(parentSessionId);
     if (!agent) throw new Error('当前会话不存在活跃 Agent，已拒绝自动化写操作。');
-    const { mode } = resolveAcpModeForAgent(this.ctx, agent);
-    if (mode === 'plan') {
+    const perm = resolveAcpModeForAgent(this.ctx, agent);
+    if (perm.mode === 'plan') {
       throw new Error(`当前会话处于 Plan / 只读模式，已拦截 ${actionLabel}。`);
     }
-    return { agent, mode };
+    return { agent, mode: perm.mode, perm };
   }
 
   async _approveWrite(parentSessionId, actionLabel, detail, { signal: rpcSignal } = {}) {
-    const { agent, mode } = this._assertWritableSession(parentSessionId, actionLabel);
+    const { agent, mode, perm } = this._assertWritableSession(parentSessionId, actionLabel);
     const signals = new Set([this.approvalAbort.signal]);
     if (rpcSignal) signals.add(rpcSignal);
     for (const driver of [this.subagentBridge?.antigravity, this.subagentBridge?.codex]) {
@@ -319,6 +319,9 @@ export class NativeAutomationBridge {
     };
     checkCancellation();
     if (mode === 'auto') return checkCancellation;
+    if (agent.session?.header?.origin === 'subagent' || isFailClosedNoPrompt(perm)) {
+      throw new Error(`当前子代理/免弹窗会话禁止交互审批，已自动拒绝${actionLabel}，请向父会话汇报权限受限。`);
+    }
     const userQuestions = typeof this.ctx?.get === 'function' ? this.ctx.get('userQuestions') : this.ctx?.userQuestions;
     if (typeof userQuestions?.ask !== 'function') throw new Error('审批服务不可用，已拒绝自动化写操作。');
 
