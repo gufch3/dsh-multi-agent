@@ -8,6 +8,14 @@ const { ExternalAgentIcon } = require('./icons.cjs');
 const { ExternalAgentsSection } = require('./settings-section.cjs');
 const { UnifiedDirectoryFlow } = require('./directory-modal.cjs');
 const {
+  REMOTE_FILE_TAB_ID,
+  remoteFileAddress,
+  remoteFileTabDefinition,
+  RemoteFileTabTitle,
+  RemoteFileTab,
+  createFileLinkInterceptor,
+} = require('./file-preview.cjs');
+const {
   SUBAGENT_CHAT_KIND,
   buildSubagentChatAddress,
   createBtwNodeClient,
@@ -15,10 +23,17 @@ const {
 } = require('./btw-dock.cjs');
 const {
   EXT_TOOL_EVENT_TYPE,
-  LEGACY_EXT_TOOL_EVENT_TYPE,
   EXT_TOOL_NODE_KIND,
+  CHANGES_REVIEW_TAB_ID,
+  changesReviewAddress,
+  changesReviewTabDefinition,
+  createReviewStore,
+  createTurnChangesRegistry,
   mergeExternalToolState,
   ExternalToolNodeView,
+  ExternalTurnTailView,
+  ExternalChangesReviewTab,
+  ExternalChangesReviewTabTitle,
 } = require('./tool-rows.cjs');
 
 const PANEL_ID = 'external-agents';
@@ -91,6 +106,41 @@ const inject = ['slots'];
 
 function apply(ctx) {
   ctx.effect(() => acquireStyle(), 'dsh-agent-bridge: styles');
+  let officialSidebarCtrl = null;
+  const turnChanges = createTurnChangesRegistry();
+  ctx.effect(() => () => turnChanges.reset(), 'dsh-agent-bridge: turn changes');
+  if (typeof ctx.on === 'function') {
+    ctx.on('connection/reset', () => turnChanges.reset());
+  }
+
+  const openRemoteFile = (file) => {
+    if (!file?.sessionId || !file?.path || typeof officialSidebarCtrl?.openResource !== 'function') return;
+    officialSidebarCtrl.openResource(
+      remoteFileAddress(file.sessionId, file.path),
+      file.lineStart ? { params: { line: file.lineStart } } : undefined
+    );
+  };
+  const openChangesReview = (coordinates, index = 0) => {
+    if (!coordinates?.sessionId || !coordinates?.turn || typeof officialSidebarCtrl?.openResource !== 'function') return;
+    officialSidebarCtrl.openResource(changesReviewAddress(coordinates), { params: { index } });
+  };
+
+  const fileLinks = createFileLinkInterceptor({ onOpenRemoteFile: openRemoteFile });
+  ctx.effect(() => {
+    if (typeof document === 'undefined') return;
+    document.addEventListener?.('click', fileLinks.onClick, true);
+    return () => document.removeEventListener?.('click', fileLinks.onClick, true);
+  }, 'dsh-agent-bridge: chat file links');
+
+  ctx.slots.inject('conversation.chat.turnTail', () => ctx.slots.register(
+    {
+      name: 'conversation.chat.turnTail',
+      id: 'dsh-multi-agent-turn-tail',
+      order: 20,
+      inject: () => ({ fileLinks, turnChanges, openChangesReview }),
+    },
+    ExternalTurnTailView
+  ));
 
   // Bind to DSH native `ctx.locale` when mounted so language toggles in
   // General Settings immediately switch our plugin's UI between zh & en.
@@ -183,8 +233,7 @@ function apply(ctx) {
     )
   );
 
-  // Register native monochrome chat rows for external Agent tool calls
-  // (`plugin:agent-bridge/tool` + legacy `agent-bridge/tool`)
+  // Register native monochrome chat rows for external Agent tool calls.
   ctx.inject(['uiConversation'], (convCtx) => {
     const matchExtTool = (event) => {
       const cid = event?.data?.callId;
@@ -201,7 +250,6 @@ function apply(ctx) {
           target: 'chat',
           match: {
             [EXT_TOOL_EVENT_TYPE]: matchExtTool,
-            [LEGACY_EXT_TOOL_EVENT_TYPE]: matchExtTool,
           },
           start: (_context, match) => mergeExternalToolState(null, match.event),
           update: (context, match) => mergeExternalToolState(context.state, match.event),
@@ -225,7 +273,7 @@ function apply(ctx) {
             ) {
               return current;
             }
-            return {
+            const viewNode = {
               key: context.key,
               kind: EXT_TOOL_NODE_KIND,
               id: context.id,
@@ -235,6 +283,8 @@ function apply(ctx) {
               visibility: 'visible',
               data: state,
             };
+            queueMicrotask(() => turnChanges.recordNode(viewNode));
+            return viewNode;
           },
         }),
       'dsh-agent-bridge: ext-tool conversation node'
@@ -246,6 +296,7 @@ function apply(ctx) {
       {
         name: 'conversation.chat.node',
         key: EXT_TOOL_NODE_KIND,
+        inject: () => ({ fileLinks }),
       },
       ExternalToolNodeView
     )
@@ -301,8 +352,7 @@ function apply(ctx) {
     registerFlow('workspace.picker.directoryFlow');
   });
 
-  // Native `[BTW]` subagent tab auto-opener (legacy self-built `/btw` sidebar retired in v1.5)
-  let officialSidebarCtrl = null;
+  // Native `[BTW]` subagent tab auto-opener
   let sessionsSvc = null;
 
   const pendingSidebarOpens = new Set();
@@ -410,12 +460,66 @@ function apply(ctx) {
     }, 'dsh-agent-bridge: sessions binding');
   });
 
-  // Observe right sidebar controller solely to open native `subagentchat` tabs for `/btw`
+  // Observe right sidebar controller to open subagent, changes-review, and remote-file tabs
   ctx.inject(['sidebarRight'], (srCtx) => {
     officialSidebarCtrl = srCtx.sidebarRight;
     srCtx.effect(() => () => {
       if (officialSidebarCtrl === srCtx.sidebarRight) officialSidebarCtrl = null;
     }, 'dsh-agent-bridge: sidebarRight controller');
+  });
+
+  // Register native right-sidebar tab types (changes review + SSH remote file preview)
+  ctx.inject(['sidebarRightTabs'], (tabsCtx) => {
+    tabsCtx.effect(
+      () => tabsCtx.sidebarRightTabs.register(changesReviewTabDefinition(t)),
+      'dsh-agent-bridge: changes-review tab type'
+    );
+    tabsCtx.effect(
+      () => tabsCtx.slots.inject('sidebar.right.pane.tab', () => tabsCtx.slots.register(
+        {
+          name: 'sidebar.right.pane.tab',
+          key: CHANGES_REVIEW_TAB_ID,
+          store: createReviewStore(),
+          inject: () => ({ hooks: { turnChanges: turnChanges.state } }),
+        },
+        ExternalChangesReviewTab
+      )),
+      'dsh-agent-bridge: changes-review tab body'
+    );
+    tabsCtx.effect(
+      () => tabsCtx.slots.inject('sidebar.right.pane.tab.title', () => tabsCtx.slots.register(
+        {
+          name: 'sidebar.right.pane.tab.title',
+          key: CHANGES_REVIEW_TAB_ID,
+        },
+        ExternalChangesReviewTabTitle
+      )),
+      'dsh-agent-bridge: changes-review tab title'
+    );
+    tabsCtx.effect(
+      () => tabsCtx.sidebarRightTabs.register(remoteFileTabDefinition()),
+      'dsh-agent-bridge: remote-file tab type'
+    );
+    tabsCtx.effect(
+      () => tabsCtx.slots.inject('sidebar.right.pane.tab', () => tabsCtx.slots.register(
+        {
+          name: 'sidebar.right.pane.tab',
+          key: REMOTE_FILE_TAB_ID,
+        },
+        RemoteFileTab
+      )),
+      'dsh-agent-bridge: remote-file tab body'
+    );
+    tabsCtx.effect(
+      () => tabsCtx.slots.inject('sidebar.right.pane.tab.title', () => tabsCtx.slots.register(
+        {
+          name: 'sidebar.right.pane.tab.title',
+          key: REMOTE_FILE_TAB_ID,
+        },
+        RemoteFileTabTitle
+      )),
+      'dsh-agent-bridge: remote-file tab title'
+    );
   });
 }
 

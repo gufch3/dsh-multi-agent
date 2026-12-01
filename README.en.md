@@ -22,7 +22,7 @@ Run Antigravity or Codex in native [DeepSeek Harness](https://github.com/deepsee
 - **Native permissions, approvals, and questions.** Maps DSH permission presets and Plan Mode to ACP and Codex policies, rendering native DSH approval cards and interactive question prompts with per-session FIFO serialization.
 - **Native child conversations and automation.** Use supported DSH services to delegate work across engines and hosts (`dsh_list_targets`, `dsh_spawn_subagent`, `dsh_send_subagent_message`). An independent, off-by-default automation switch enables persistent schedules and background monitoring (`dsh_schedule`, `dsh_job`) where the profile provides the corresponding services.
 - **Side questions.** `/btw <question>` opens a native read-only `[BTW]` child conversation in the right sidebar. Continue asking there without waking the parent. Use the dock to insert or send the result back, or promote the branch to a standalone conversation. You can target a supported engine or host with, for example, `/btw @codex <question>`.
-- **Main-chat attachments.** Images pass through to both engines. Local file attachments are passed by path, while SSH file attachments are streamed to the remote engine's sign-in directory.
+- **Main-chat attachments, native change review, and clickable file links.** Both engines pass images and file attachments through; local `file://` links stream into native DSH path links that open and jump to lines in the right sidebar, SSH remote files open directly in a workspace-fenced right-sidebar `ReadBlock` tab, and edited files appear below replies as a native collapsed changed-files card with hover previews and right-sidebar `DiffBlock` review tabs.
 
 ## Requirements
 
@@ -35,14 +35,18 @@ Run Antigravity or Codex in native [DeepSeek Harness](https://github.com/deepsee
 Use the profile that your DSH Web or Desktop instance actually runs. Choose one installation method.
 
 1. **DSH Plugin Market.** In the market provided by the `dsh-market` project (distributed as `dshmarket`), search for `dsh-multi-agent` and install it in the active profile once it is listed. [DSH Plugin Market](https://github.com/dsh-market/dsh-market)
-2. **CLI / GitHub Release tarball.** Install the prebuilt tarball directly from GitHub Releases (no local build step required). Replace `<profile>` with your active DSH profile, such as `web`. [DSH CLI reference](https://github.com/deepseek-ai/deepseek-harness/tree/master/apps/cli/reference)
+2. **CLI install (npm or GitHub Release tarball).** Replace `<profile>` with your active DSH profile, such as `web`. [DSH CLI reference](https://github.com/deepseek-ai/deepseek-harness/tree/master/apps/cli/reference)
 
    ```sh
-   dsh plugin --profile <profile> add https://github.com/gufch3/dsh-multi-agent/releases/download/v0.1.0/dsh-multi-agent-0.1.0.tgz
+   dsh plugin --profile <profile> add @gufch3/dsh-multi-agent
    ```
 
-   If published to npm, you can also install by package name: `dsh plugin --profile <profile> add dsh-multi-agent`.
-3. **Local development.** Run `npm run build:client` and `npm pack` in your checkout, then install the resulting local tarball with `dsh plugin --profile <profile> add /path/to/dsh-multi-agent-0.1.0.tgz`. This uses the package's [`cordis.patch.yml`](./cordis.patch.yml) and client manifest. For host-only development using an overlay, copy the two entries from that patch into the profile's patch and set the plugin row's `name` to your entry URL, for example `file:///path/to/dsh-multi-agent/src/index.js`. Use the packaged bundle to test the browser client as well. [DSH bundle documentation](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/user/develop/basic/publish.md)
+   Or install the prebuilt `.tgz` directly from GitHub Releases (no local build step required):
+
+   ```sh
+   dsh plugin --profile <profile> add https://github.com/gufch3/dsh-multi-agent/releases/download/v0.1.1/gufch3-dsh-multi-agent-0.1.1.tgz
+   ```
+3. **Local development.** Run `npm run build:client` and `npm pack` in your checkout, then install the resulting local tarball with `dsh plugin --profile <profile> add /path/to/gufch3-dsh-multi-agent-0.1.1.tgz`. This uses the package's [`cordis.patch.yml`](./cordis.patch.yml) and client manifest. For host-only development using an overlay, copy the two entries from that patch into the profile's patch and set the plugin row's `name` to your entry URL, for example `file:///path/to/dsh-multi-agent/src/index.js`. Use the packaged bundle to test the browser client as well. [DSH bundle documentation](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/user/develop/basic/publish.md)
 
 The bundle registers the **External Agent** preset and enhances the workspace directory picker with SSH browsing. It leaves the profile's default preset and default model in place. The left-sidebar shortcut is off by default and can be enabled under **Advanced settings**. Host self-restart (`enableHostRestart`) is off by default.
 
@@ -68,7 +72,7 @@ External CLIs run as the local DSH user or the remote SSH user. DSH permission c
 For a full uninstall:
 
 1. Save any data you want to keep. Cancel or remove DSH schedules and jobs created through the plugin, sign out on the relevant host cards, and remove the SSH mounts while the plugin is still available.
-2. Run `dsh plugin remove dsh-multi-agent` for the installation profile (or remove it through the market). For an overlay installation, remove the two entries you added from `cordis.patch.yml`.
+2. Run `dsh plugin remove @gufch3/dsh-multi-agent` (or `dsh-multi-agent` if installed from `v0.1.0`) for the installation profile, or remove it through the market. For an overlay installation, remove the two entries you added from `cordis.patch.yml`.
 3. To erase plugin data, remove the configured `dataDir`. The default is `$DSH_HOME/plugins-data/dsh-multi-agent/` or `~/.dsh/plugins-data/dsh-multi-agent/` when `DSH_HOME` is unset. Check any custom local cache and sign-in directories, including copies left by migration. On each SSH host, remove the plugin-owned engine directories under `~/.dsh-agent-bridge/auth/clients/<anonymousClientId>/<hostId>/` for this installation, or check any configured or migrated legacy location. Keep other clients' data, regular CLI profiles, and your workspace files.
 
 ## Development

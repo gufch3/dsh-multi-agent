@@ -3,8 +3,8 @@
 const React = require('react');
 const jsx = require('react/jsx-runtime');
 const { useState, useCallback, useRef, useEffect } = React;
+const { Button, IconFolderCloseRegular } = require('@deepseek-ai/dsh-client-ui-primitives');
 const { apiCall } = require('./api.cjs');
-const { FolderOutlineIcon } = require('./icons.cjs');
 const { useBridgeI18n } = require('./i18n.cjs');
 
 /**
@@ -167,16 +167,14 @@ function RemoteDirList({
             disabled: Boolean(disabled),
             onClick: () => onNavigate?.(dir),
             children: [
-              jsx.jsx(FolderOutlineIcon, { size: iconSize }),
+              jsx.jsx(IconFolderCloseRegular, { size: iconSize, className: 'dab-dir-icon' }),
               jsx.jsx('span', { className: 'dab-dir-name-text', children: dir.name }),
             ],
           }),
-          jsx.jsx('button', {
-            type: 'button',
-            className:
-              'dab-btn dab-btn-sm' +
-              (actionPrimary ? ' dab-btn-primary' : '') +
-              (actionExtraClass ? ' ' + actionExtraClass : ''),
+          jsx.jsx(Button, {
+            size: 'sm',
+            variant: actionPrimary ? 'primary' : 'outline',
+            className: actionExtraClass || undefined,
             disabled: Boolean(disabled),
             onClick: () => onAction?.(dir),
             children: actionLabel || t('common.select'),

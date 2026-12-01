@@ -74,13 +74,6 @@ export const DEFAULT_CODEX_MODELS = [
     isDefault: false,
     supportedReasoningEfforts: ['low', 'medium', 'high', 'xhigh', 'max'],
   },
-  {
-    id: 'gpt-5.5',
-    displayName: 'GPT-5.5',
-    defaultReasoningEffort: 'medium',
-    isDefault: false,
-    supportedReasoningEfforts: ['low', 'medium', 'high', 'xhigh'],
-  },
 ];
 
 /**

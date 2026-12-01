@@ -64,24 +64,10 @@ function mergeProxyAndExtraEnv(proxyUrl, noProxy, extraEnvText) {
 }
 
 async function copyToClipboard(text) {
-  if (navigator.clipboard?.writeText) {
-    await navigator.clipboard.writeText(text);
-    return true;
-  }
-  const ta = document.createElement('textarea');
-  ta.value = text;
-  ta.style.position = 'fixed';
-  ta.style.opacity = '0';
-  const focused = document.activeElement;
-  document.body.appendChild(ta);
-  ta.select();
-  try {
-    if (!document.execCommand('copy')) throw localizedError('common.copyFailed');
-    return true;
-  } finally {
-    ta.remove();
-    focused?.focus?.();
-  }
+  const { writeClipboard } = require('@deepseek-ai/dsh-client-ui-primitives');
+  const ok = await writeClipboard(text);
+  if (!ok) throw localizedError('common.copyFailed');
+  return true;
 }
 
 function buildPosixCrumbs(posixPath) {

@@ -40,12 +40,37 @@ jobs:
             TAG_NAME="v${PKG_VERSION}"
           fi
           TARBALL="$(npm pack --silent | tail -n 1)"
-          cp "${TARBALL}" "${PKG_NAME}.tgz"
-          sha256sum "${TARBALL}" "${PKG_NAME}.tgz" > SHA256SUMS.txt
+          ALIAS_NAME="${PKG_NAME##*/}"
+          ALIAS_TARBALL="${ALIAS_NAME}.tgz"
+          cp "${TARBALL}" "${ALIAS_TARBALL}"
+          sha256sum "${TARBALL}" "${ALIAS_TARBALL}" > SHA256SUMS.txt
           echo "tag=${TAG_NAME}" >> "$GITHUB_OUTPUT"
           echo "version=${PKG_VERSION}" >> "$GITHUB_OUTPUT"
           echo "tarball=${TARBALL}" >> "$GITHUB_OUTPUT"
-          echo "alias_tarball=${PKG_NAME}.tgz" >> "$GITHUB_OUTPUT"
+          echo "alias_tarball=${ALIAS_TARBALL}" >> "$GITHUB_OUTPUT"
+
+      - name: Extract release notes from CHANGELOG.md
+        id: notes
+        shell: bash
+        run: |
+          node - "${{ steps.pack.outputs.version }}" <<'EOF'
+          const fs = require('node:fs');
+          const ver = process.argv[2];
+          const text = fs.readFileSync('CHANGELOG.md', 'utf8').replace(/\r\n/g, '\n');
+          const sections = text.split(/^(?=## \[)/m);
+          const match = sections.find((s) => s.startsWith(`## [${ver}]`));
+          if (match) {
+            const body = match.replace(/^## [^\n]*\n+/, '').trim();
+            if (body) {
+              fs.writeFileSync('RELEASE_NOTES.md', `${body}\n`, 'utf8');
+            }
+          }
+          EOF
+          if [ -s RELEASE_NOTES.md ]; then
+            echo "has_notes=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_notes=false" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Publish GitHub Release with prebuilt tarball
         env:
@@ -56,7 +81,21 @@ jobs:
           TARBALL="${{ steps.pack.outputs.tarball }}"
           ALIAS_TARBALL="${{ steps.pack.outputs.alias_tarball }}"
           if gh release view "${TAG}" >/dev/null 2>&1; then
+            for old_asset in $(gh release view "${TAG}" --json assets --jq '.assets[].name'); do
+              if [[ "${old_asset}" != "${TARBALL}" && "${old_asset}" != "${ALIAS_TARBALL}" && "${old_asset}" != "SHA256SUMS.txt" ]]; then
+                gh release delete-asset "${TAG}" "${old_asset}" --yes || true
+              fi
+            done
             gh release upload "${TAG}" "${TARBALL}" "${ALIAS_TARBALL}" SHA256SUMS.txt --clobber
+            if [ "${{ steps.notes.outputs.has_notes }}" = "true" ]; then
+              gh release edit "${TAG}" --draft=false --tag "${TAG}" --notes-file RELEASE_NOTES.md
+            else
+              gh release edit "${TAG}" --draft=false --tag "${TAG}"
+            fi
+          elif [ "${{ steps.notes.outputs.has_notes }}" = "true" ]; then
+            gh release create "${TAG}" "${TARBALL}" "${ALIAS_TARBALL}" SHA256SUMS.txt \
+              --title "${TAG}" \
+              --notes-file RELEASE_NOTES.md
           else
             gh release create "${TAG}" "${TARBALL}" "${ALIAS_TARBALL}" SHA256SUMS.txt \
               --title "${TAG}" \

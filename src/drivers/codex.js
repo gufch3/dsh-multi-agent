@@ -1,3 +1,4 @@
+import { createFileLinkStreamFilter } from '../file-links.js';
 import { isAutoApprovePermission, mapToCodexPolicy, readSessionPermissions } from '../permission-bridge.js';
 import { CodexAppServerClient, DEFAULT_CODEX_MODELS } from './codex-client.js';
 import {
@@ -6,6 +7,7 @@ import {
   extractPurposeTitle,
   toNonNegInt,
   uncachedPromptTokens,
+  createContextWindowReporter,
 } from './antigravity.js';
 import { startHostClient } from '../subagent-bridge.js';
 import { prepareMainChatAttachments } from '../attachments-bridge.js';
@@ -157,7 +159,7 @@ export function normalizeCodexTokenUsage(tokenUsage, { preferLastOnly = false } 
   const out = toNonNegInt(b.outputTokens);
   const reasoningTok = toNonNegInt(b.reasoningOutputTokens);
   const reportedTotal = toNonNegInt(b.totalTokens);
-  const uncachedIn = uncachedPromptTokens(rawIn, cachedRead, cachedWrite, out, reportedTotal);
+  const uncachedIn = uncachedPromptTokens(rawIn, cachedRead, cachedWrite, out, reportedTotal, reasoningTok);
   const total = reportedTotal || toNonNegInt(uncachedIn + cachedRead + cachedWrite + out);
   return {
     inputTokens: uncachedIn,
@@ -201,7 +203,12 @@ export class CodexDriver {
     this.hostLastActiveAt = new Map(); // hostId -> ms
     this._idleTimer = null;
     this._sweeping = false;
-    this.rawCatalog = DEFAULT_CODEX_MODELS;
+    const cachedCatalog = this.store?.getCachedCatalog?.('codex');
+    this.rawCatalog = Array.isArray(cachedCatalog?.models) && cachedCatalog.models.length > 0
+      ? cachedCatalog.models
+      : DEFAULT_CODEX_MODELS;
+    this.catalogUpdatedAt = cachedCatalog?.updatedAt ? (Date.parse(cachedCatalog.updatedAt) || 0) : 0;
+    this._catalogRefreshPromise = null;
     this.learnedContextWindows = new Map();
   }
 
@@ -370,11 +377,47 @@ export class CodexDriver {
       .map((g) => `${g.id}:${g.contextWindow ?? ''}:${(g.efforts || []).map((e) => e.id).join(',')}`).join('|');
     const prevKey = catalogKey(this.getGroupedCatalog());
     this.rawCatalog = modelsData;
+    this.catalogUpdatedAt = Date.now();
+    try {
+      this.store?.setCachedCatalog?.('codex', modelsData);
+    } catch {}
     const nextKey = catalogKey(this.getGroupedCatalog());
     if (prevKey !== nextKey) {
       try {
         this.ctx?.emit?.('llm/models-updated', this.providerId);
       } catch {}
+    }
+  }
+
+  async refreshCatalog({ hostId = 'local', force = false, maxAgeMs = 5 * 60 * 1000 } = {}) {
+    if (!this.isEnabled()) return { refreshed: false, reason: 'disabled' };
+    if (!force && this.catalogUpdatedAt > 0 && (Date.now() - this.catalogUpdatedAt) < maxAgeMs) {
+      return { refreshed: false, reason: 'fresh' };
+    }
+    if (this._catalogRefreshPromise) return this._catalogRefreshPromise;
+    const task = (async () => {
+      const host = this.store?.getHost?.(hostId) || this.store?.getHost?.('local');
+      if (!host || !this.authManager?.isAuthorizedForRun?.(host, 'codex')) {
+        return { refreshed: false, reason: 'unauthorized' };
+      }
+      const client = await this._getClient(host);
+      if (typeof client?.listModels !== 'function') {
+        return { refreshed: false, reason: 'unsupported' };
+      }
+      const res = await client.listModels();
+      const models = res?.data;
+      if (Array.isArray(models) && models.length > 0) {
+        this._refreshCatalog(models);
+        this._touchActivity(host.id);
+        return { refreshed: true, count: this.getGroupedCatalog().length };
+      }
+      return { refreshed: false, reason: 'empty' };
+    })();
+    this._catalogRefreshPromise = task;
+    try {
+      return await task;
+    } finally {
+      if (this._catalogRefreshPromise === task) this._catalogRefreshPromise = null;
     }
   }
 
@@ -1027,6 +1070,7 @@ export class CodexDriver {
     let reasoningText = '';
     let textOpen = false;
     let textContent = '';
+    const fileLinks = createFileLinkStreamFilter({ rootCwd: route.cwd, isRemote: Boolean(route.isRemote) });
     let nextBlockIndex = 0;
     let reasoningIndex = -1;
     let textIndex = -1;
@@ -1040,13 +1084,22 @@ export class CodexDriver {
       logger: this.logger,
     });
 
+    const emitText = (delta) => {
+      if (!delta) return;
+      textContent += delta;
+      queue.push({ type: 'text-delta', index: textIndex, text: delta });
+    };
+
+    const closeText = () => {
+      if (!textOpen) return;
+      emitText(fileLinks.flush());
+      queue.push({ type: 'block-end', index: textIndex, block: { type: 'text', text: textContent } });
+      textOpen = false;
+    };
+
     const ensureReasoning = () => {
       if (!reasoningOpen) {
-        if (textOpen) {
-          queue.push({ type: 'block-end', index: textIndex, block: { type: 'text', text: textContent } });
-          textOpen = false;
-          textContent = '';
-        }
+        closeText();
         reasoningIndex = nextBlockIndex++;
         reasoningOpen = true;
         reasoningText = '';
@@ -1073,10 +1126,7 @@ export class CodexDriver {
         queue.push({ type: 'block-end', index: reasoningIndex, block: { type: 'reasoning', text: reasoningText } });
         reasoningOpen = false;
       }
-      if (textOpen) {
-        queue.push({ type: 'block-end', index: textIndex, block: { type: 'text', text: textContent } });
-        textOpen = false;
-      }
+      closeText();
     };
 
     const runPromise = (async () => {
@@ -1115,10 +1165,14 @@ export class CodexDriver {
         client = ensured.client;
         threadId = ensured.threadId;
         const { sel, threadState } = ensured;
+        const reportContextWindow = createContextWindowReporter(
+          agent?.session, await this.resolveModel(options.model || sel.model), options.reasoningEffort,
+        );
         // Cumulative usage is only attributable to this turn on a fresh thread.
         const allowTotalFallback = !threadState.hasHistory;
         const needsModelStep = threadState.model !== sel.model || threadState.usageModel !== sel.model;
         let turnRequested = false;
+        let receivedMessageDelta = false;
         let latestUsage = null;
         let fallbackUsage = null;
         this._touchActivity(route.hostId, threadId);
@@ -1154,23 +1208,25 @@ export class CodexDriver {
           } else if (method === 'item/agentMessage/delta') {
             const delta = params?.delta || '';
             if (delta) {
+              receivedMessageDelta = true;
               ensureText();
-              textContent += delta;
-              queue.push({ type: 'text-delta', index: textIndex, text: delta });
+              emitText(fileLinks.push(delta));
             }
           } else if (method === 'item/started' || method === 'item/completed') {
             const item = params?.item;
             if (!item) return;
             const phase = method === 'item/completed' ? 'completed' : 'started';
-            // If completed agentMessage has text and we somehow missed deltas, emit it
-            if (phase === 'completed' && item.type === 'agentMessage' && item.text && !textContent) {
-              ensureText();
-              textContent += item.text;
-              queue.push({ type: 'text-delta', index: textIndex, text: item.text });
+            if (item.type === 'agentMessage') {
+              if (phase === 'completed' && item.text && !receivedMessageDelta) {
+                ensureText();
+                emitText(fileLinks.push(item.text));
+              }
+              if (phase === 'completed') receivedMessageDelta = false;
               return;
             }
             const toolPayload = buildCodexToolEvent(item, phase, {
               hostLabel: route.label,
+              sessionId: dshSessionId,
               isRemote: Boolean(route.isRemote),
             });
             if (toolPayload) {
@@ -1189,7 +1245,8 @@ export class CodexDriver {
             const tokenUsage = params?.tokenUsage;
             const usage = turnRequested ? normalizeCodexTokenUsage(tokenUsage, { preferLastOnly: true }) : null;
             const contextWindow = extractCodexContextWindow(tokenUsage);
-            if (contextWindow !== null && (!needsModelStep || usage)) {
+            if (turnRequested && contextWindow !== null && (!needsModelStep || usage)) {
+              reportContextWindow(contextWindow);
               this._recordLearnedContextWindow(sel.model, contextWindow);
             }
             if (usage) {

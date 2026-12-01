@@ -3,6 +3,7 @@
 const React = require('react');
 const jsx = require('react/jsx-runtime');
 const { useState, useEffect, useCallback, useMemo, useRef } = React;
+const { Button, Tag } = require('@deepseek-ai/dsh-client-ui-primitives');
 const { apiCall, copyToClipboard } = require('./api.cjs');
 const { t, useBridgeI18n, localizedError, translateMessage } = require('./i18n.cjs');
 
@@ -323,7 +324,7 @@ function BtwNodeActionDock({ sessionId, ctx, sessions, btwClient }) {
         jsx.jsxs('div', {
           className: 'dab-btw-dock-left',
           children: [
-            jsx.jsx('span', { className: 'dab-btw-dock-pill', children: t('btw.branchBadge') }),
+            jsx.jsx(Tag, { tone: 'neutral', children: t('btw.branchBadge') }),
             feedback && jsx.jsx('span', {
               role: feedback.kind === 'err' ? 'alert' : 'status',
               'aria-live': 'polite',
@@ -336,27 +337,27 @@ function BtwNodeActionDock({ sessionId, ctx, sessions, btwClient }) {
         jsx.jsxs('div', {
           className: 'dab-btw-dock-actions',
           children: [
-            jsx.jsx('button', {
-              type: 'button',
-              className: 'dab-btw-dock-btn dab-btw-dock-btn-primary',
+            jsx.jsx(Button, {
+              size: 'sm',
+              variant: 'primary',
               'data-dab-btw-fill': '1',
               disabled: Boolean(busyAction) || isRunning,
               title: t('btw.insertToMainTitle'),
               onClick: () => void handleFillParent(),
               children: busyAction === 'fill' ? t('btw.working') : t('btw.insertToMain'),
             }),
-            jsx.jsx('button', {
-              type: 'button',
-              className: 'dab-btw-dock-btn',
+            jsx.jsx(Button, {
+              size: 'sm',
+              variant: 'outline',
               'data-dab-btw-sendback': '1',
               disabled: Boolean(busyAction) || isRunning,
               title: t('btw.sendToMainTitle'),
               onClick: () => void handleSendBack(),
               children: busyAction === 'send' ? t('btw.working') : t('btw.sendToMain'),
             }),
-            jsx.jsx('button', {
-              type: 'button',
-              className: 'dab-btw-dock-btn',
+            jsx.jsx(Button, {
+              size: 'sm',
+              variant: 'outline',
               'data-dab-btw-promote': '1',
               disabled: Boolean(busyAction) || isRunning,
               title: t('btw.promoteTitle'),

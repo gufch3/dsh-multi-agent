@@ -3,8 +3,18 @@
 const React = require('react');
 const { jsx, jsxs } = require('react/jsx-runtime');
 const { useState, useEffect, useCallback, useRef } = React;
+const {
+  Button,
+  Checkbox,
+  IconCheckCircleOutlineRegular,
+  IconCloseCircleFillRegular,
+  IconFolderCloseRegular,
+  Input,
+  Pill,
+  Switch,
+} = require('@deepseek-ai/dsh-client-ui-primitives');
 const { apiCall, copyToClipboard } = require('./api.cjs');
-const { FolderOutlineIcon, DriveOutlineIcon, CheckCircleIcon, XCircleIcon } = require('./icons.cjs');
+const { DriveOutlineIcon } = require('./icons.cjs');
 const { SshHostPicker, HostCard } = require('./hosts-ui.cjs');
 const { useBridgeI18n, translateMessage } = require('./i18n.cjs');
 
@@ -85,9 +95,13 @@ function enqueueAutosave(patch, sidebar) {
 }
 
 function button(children, onClick, { tone = '', ...props } = {}) {
-  return jsx('button', {
-    type: 'button', className: 'dab-btn dab-btn-sm' + (tone ? ' dab-btn-' + tone : ''),
-    onClick, children, ...props,
+  return jsx(Button, {
+    size: 'sm',
+    variant: tone === 'primary' ? 'primary' : 'outline',
+    className: tone === 'danger' ? 'dab-btn-danger' : undefined,
+    onClick,
+    children,
+    ...props,
   });
 }
 
@@ -95,12 +109,8 @@ function Toggle({ label, checked, onChange, disabled, title }) {
   return jsxs('label', {
     className: 'dab-toggle-label', title,
     children: [
-      jsx('input', {
-        className: 'dab-toggle', type: 'checkbox', role: 'switch',
-        checked, 'aria-disabled': disabled || undefined,
-        onChange: (e) => { if (!disabled) onChange(e.target.checked); },
-      }),
-      label,
+      jsx(Switch, { checked, onChange, label, disabled, title }),
+      jsx('span', { children: label }),
     ],
   });
 }
@@ -157,9 +167,10 @@ function EngineSettings({ id, engine, save, busy }) {
           ...models.map((model) => {
             const checked = !hidden.has(model.id);
             const lastVisible = checked && visible.length <= 1;
-            return jsxs('button', {
-              type: 'button', className: 'dab-model-chip' + (checked ? '' : ' dab-model-chip-off'),
-              disabled: disabled || lastVisible, 'aria-pressed': checked,
+            return jsxs(Pill, {
+              active: checked,
+              'aria-pressed': checked,
+              disabled: disabled || lastVisible,
               title: lastVisible ? t('settings.keepModel') : undefined,
               onClick: () => save((current) => {
                 const next = new Set(current.hiddenModels || []);
@@ -174,10 +185,10 @@ function EngineSettings({ id, engine, save, busy }) {
                 }
                 return patch;
               }),
-              children: [checked && jsx(CheckCircleIcon, { size: 12 }), model.name],
+              children: [checked && jsx(IconCheckCircleOutlineRegular, { size: 12 }), model.name],
             }, model.id);
           }),
-          hidden.size > 0 && button(t('settings.showAllModels'), () => save({ hiddenModels: [] }), { disabled }),
+          visible.length < models.length && button(t('settings.showAllModels'), () => save({ hiddenModels: [] }), { disabled }),
         ],
       }),
     ],
@@ -198,14 +209,14 @@ function CliPathField({ label, value, disabled, save }) {
         className: 'dab-field',
         children: [
           jsx('span', { className: 'dab-label', children: label }),
-          jsx('input', {
-            className: 'dab-input dab-mono', value: draft ?? value, disabled,
+          jsx(Input, {
+            className: 'dab-mono', value: draft ?? value, disabled,
             onChange: (e) => setDraft(e.target.value), placeholder: t('host.autoDetect'),
           }),
         ],
       }),
-      jsx('button', {
-        type: 'submit', className: 'dab-btn dab-btn-sm', disabled: disabled || draft === null || draft.trim() === value,
+      jsx(Button, {
+        type: 'submit', size: 'sm', variant: 'outline', disabled: disabled || draft === null || draft.trim() === value,
         children: t('common.save'),
       }),
     ],
@@ -281,8 +292,8 @@ function LocalStorageSettings({ storage, busy, save }) {
         className: 'dab-field',
         children: [
           jsx('span', { className: 'dab-label', children: t('settings.storage') }),
-          jsx('input', {
-            className: 'dab-input dab-mono', value: cacheRoot, disabled: busy,
+          jsx(Input, {
+            className: 'dab-mono', value: cacheRoot, disabled: busy,
             placeholder: storage.defaultLocalAuthRoot, title: storage.effectiveLocalCacheRoot,
             onChange: (e) => {
               setDraft(e.target.value);
@@ -314,16 +325,13 @@ function LocalStorageSettings({ storage, busy, save }) {
         role: 'alert',
         className: 'dab-probe-error',
         'data-storage-error': '1',
-        children: [jsx(XCircleIcon, { size: 14 }), translateMessage(currentPreview.error)],
+        children: [jsx(IconCloseCircleFillRegular, { size: 14 }), translateMessage(currentPreview.error)],
       }),
-      changed && currentPreview?.pathChanged && jsxs('label', {
-        className: 'dab-switch',
-        children: [
-          jsx('input', {
-            type: 'checkbox', checked: migrateStorage, disabled: busy, onChange: (e) => setMigrateStorage(e.target.checked),
-          }),
-          t('settings.copyStorage'),
-        ],
+      changed && currentPreview?.pathChanged && jsx(Checkbox, {
+        checked: migrateStorage,
+        disabled: busy,
+        label: t('settings.copyStorage'),
+        onChange: setMigrateStorage,
       }),
       browsing && jsxs('div', {
         className: 'dab-dir-browser',
@@ -351,7 +359,7 @@ function LocalStorageSettings({ storage, busy, save }) {
                   type: 'button', className: 'dab-dir-name-btn', title: ent.path, disabled: busy,
                   onClick: () => loadDirectory(ent.path),
                   children: [
-                    jsx(ent.isDrive ? DriveOutlineIcon : FolderOutlineIcon, { size: 14 }),
+                    jsx(ent.isDrive ? DriveOutlineIcon : IconFolderCloseRegular, { size: 14, className: 'dab-dir-icon' }),
                     jsx('span', { className: 'dab-dir-name-text', children: ent.name }),
                   ],
                 }),
@@ -517,14 +525,14 @@ function ExternalAgentsSection({ variant = 'modal', onSidebarPreference }) {
     if (typeof visible?.ui?.showSidebarEntry === 'boolean') onSidebarPreference?.(visible.ui.showSidebarEntry);
   }, [notify, onSidebarPreference]);
 
-  const loadState = useCallback(async (silent = false) => {
+  const loadState = useCallback(async (silent = false, { refreshModels = false } = {}) => {
     if (settingsBusyKey || (silent && reading.current)) return;
     const id = ++requestId.current;
     reading.current = true;
     const isCurrent = () => active.current && requestId.current === id;
     if (!silent) setLoading(true);
     try {
-      const data = await apiCall('state');
+      const data = await apiCall('state', undefined, refreshModels ? { headers: { 'X-DSH-Refresh-Models': '1' } } : undefined);
       if (!isCurrent()) return;
       applyState(data.state);
       const local = data.state.hosts?.find((host) => host.id === 'local');
@@ -671,7 +679,7 @@ function ExternalAgentsSection({ variant = 'modal', onSidebarPreference }) {
                       ? t(savedDeferred ? 'settings.savedDeferred' : 'settings.saved')
                       : '',
               }),
-              button(t('common.refresh'), () => loadState(false), { disabled: busy || loading }),
+              button(t('common.refresh'), () => loadState(false, { refreshModels: true }), { disabled: busy || loading }),
             ],
           }),
         ],

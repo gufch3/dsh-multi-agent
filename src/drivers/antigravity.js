@@ -1,3 +1,5 @@
+import os from 'node:os';
+import { createFileLinkStreamFilter } from '../file-links.js';
 import { AcpProcessClient, DEFAULT_ANTIGRAVITY_MODELS } from './acp-client.js';
 import { isAutoApprovePermission, isFullAccessPermission, resolveAcpModeForAgent } from '../permission-bridge.js';
 import { startHostClient } from '../subagent-bridge.js';
@@ -211,10 +213,31 @@ export function toNonNegInt(value) {
   return Number.isFinite(n) && n > 0 ? Math.round(n) : 0;
 }
 
-export function uncachedPromptTokens(rawInput, cacheRead, cacheWrite, output, total) {
+export function createContextWindowReporter(session, resolvedModel, fallbackReasoningEffort) {
+  const { provider, id: selectedModel } = resolvedModel;
+  let previousContext;
+  try {
+    const context = session?.requestContext?.();
+    if (context?.provider === provider && context?.model === selectedModel) previousContext = context;
+  } catch {}
+  let reportedContextWindow = toNonNegInt(previousContext?.contextWindow ?? resolvedModel.context?.contextWindow);
+  const reasoningEffort = typeof fallbackReasoningEffort === 'string' ? fallbackReasoningEffort.trim() : '';
+  const requestContext = previousContext ?? (reasoningEffort ? { reasoningEffort } : undefined);
+  return (value, model) => {
+    const contextWindow = toNonNegInt(value);
+    if (!contextWindow || contextWindow === reportedContextWindow) return;
+    reportedContextWindow = contextWindow;
+    try {
+      session?.append?.('request/context', { ...requestContext, provider, model: model || selectedModel, contextWindow })?.catch?.(() => {});
+    } catch {}
+  };
+}
+
+export function uncachedPromptTokens(rawInput, cacheRead, cacheWrite, output, total, reasoning = 0) {
   const cached = cacheRead + cacheWrite;
   // Some providers report input separately from cache reads and writes.
-  if (total > 0 && total === rawInput + cached + output) return rawInput;
+  const sum = rawInput + cached + output;
+  if (total > 0 && (total === sum || (reasoning > 0 && total === sum + reasoning))) return rawInput;
   return Math.max(0, rawInput - cached);
 }
 
@@ -852,7 +875,12 @@ export class AntigravityDriver {
     this._mcpRecordWaiters = new Set(); // fn() notified whenever an MCP tool_call is recorded/updated
     this._idleTimer = null;
     this._sweeping = false;
-    this.rawCatalog = DEFAULT_ANTIGRAVITY_MODELS;
+    const cachedCatalog = this.store?.getCachedCatalog?.('antigravity');
+    this.rawCatalog = Array.isArray(cachedCatalog?.models) && cachedCatalog.models.length > 0
+      ? cachedCatalog.models
+      : DEFAULT_ANTIGRAVITY_MODELS;
+    this.catalogUpdatedAt = cachedCatalog?.updatedAt ? (Date.parse(cachedCatalog.updatedAt) || 0) : 0;
+    this._catalogRefreshPromise = null;
     this.learnedContextWindows = new Map();
     this.availableCommands = [];
     this.onAvailableCommands = null; // optional callback(commands)
@@ -1237,10 +1265,52 @@ export class AntigravityDriver {
     const catalogKey = (groups) => JSON.stringify(groups, (_key, value) => value instanceof Map ? [...value] : value);
     const prevKey = catalogKey(this.getGroupedCatalog());
     this.rawCatalog = availableModels;
+    this.catalogUpdatedAt = Date.now();
+    try {
+      this.store?.setCachedCatalog?.('antigravity', availableModels);
+    } catch {}
     if (prevKey !== catalogKey(this.getGroupedCatalog())) {
       try {
         this.ctx?.emit?.('llm/models-updated', this.providerId);
       } catch {}
+    }
+  }
+
+  async refreshCatalog({ hostId = 'local', force = false, maxAgeMs = 5 * 60 * 1000 } = {}) {
+    if (!this.isEnabled()) return { refreshed: false, reason: 'disabled' };
+    if (!force && this.catalogUpdatedAt > 0 && (Date.now() - this.catalogUpdatedAt) < maxAgeMs) {
+      return { refreshed: false, reason: 'fresh' };
+    }
+    if (this._catalogRefreshPromise) return this._catalogRefreshPromise;
+    const task = (async () => {
+      const host = this.store?.getHost?.(hostId) || this.store?.getHost?.('local');
+      if (!host || !this.authManager?.isAuthorizedForRun?.(host, 'antigravity')) {
+        return { refreshed: false, reason: 'unauthorized' };
+      }
+      const cwd = host.type === 'local'
+        ? (this.store?.dataDir || os.tmpdir())
+        : (this.store?.getMounts?.().find((m) => m.hostId === host.id && m.remotePath)?.remotePath || '/tmp');
+      const client = await this._getClient(host, cwd);
+      const created = await client.newSession(cwd, []);
+      try {
+        const models = created?.models?.availableModels;
+        if (Array.isArray(models) && models.length > 0) {
+          this._refreshCatalog(models);
+          this._touchActivity(host.id);
+          return { refreshed: true, count: this.getGroupedCatalog().length };
+        }
+        return { refreshed: false, reason: 'empty' };
+      } finally {
+        if (created?.sessionId) {
+          await client.closeSession(created.sessionId).catch(() => {});
+        }
+      }
+    })();
+    this._catalogRefreshPromise = task;
+    try {
+      return await task;
+    } finally {
+      if (this._catalogRefreshPromise === task) this._catalogRefreshPromise = null;
     }
   }
 
@@ -1835,6 +1905,7 @@ export class AntigravityDriver {
     let reasoningText = '';
     let textOpen = false;
     let textContent = '';
+    const fileLinks = createFileLinkStreamFilter({ rootCwd: route.cwd, isRemote: Boolean(route.isRemote) });
     let nextBlockIndex = 0;
     let reasoningIndex = -1;
     let textIndex = -1;
@@ -1848,13 +1919,22 @@ export class AntigravityDriver {
       logger: this.logger,
     });
 
+    const emitText = (delta) => {
+      if (!delta) return;
+      textContent += delta;
+      queue.push({ type: 'text-delta', index: textIndex, text: delta });
+    };
+
+    const closeText = () => {
+      if (!textOpen) return;
+      emitText(fileLinks.flush());
+      queue.push({ type: 'block-end', index: textIndex, block: { type: 'text', text: textContent } });
+      textOpen = false;
+    };
+
     const ensureReasoning = () => {
       if (!reasoningOpen) {
-        if (textOpen) {
-          queue.push({ type: 'block-end', index: textIndex, block: { type: 'text', text: textContent } });
-          textOpen = false;
-          textContent = '';
-        }
+        closeText();
         reasoningIndex = nextBlockIndex++;
         reasoningOpen = true;
         reasoningText = '';
@@ -1881,10 +1961,7 @@ export class AntigravityDriver {
         queue.push({ type: 'block-end', index: reasoningIndex, block: { type: 'reasoning', text: reasoningText } });
         reasoningOpen = false;
       }
-      if (textOpen) {
-        queue.push({ type: 'block-end', index: textIndex, block: { type: 'text', text: textContent } });
-        textOpen = false;
-      }
+      closeText();
     };
 
     const runPromise = (async () => {
@@ -1900,6 +1977,9 @@ export class AntigravityDriver {
         client = ensured.client;
         acpSessionId = ensured.acpSessionId;
         const sel = ensured.sel;
+        const reportContextWindow = createContextWindowReporter(
+          agent?.session, await this.resolveModel(options.model || sel.baseModel), options.reasoningEffort,
+        );
         this._touchActivity(route.hostId, acpSessionId);
 
         this.activeTurns.set(acpSessionId, {
@@ -1919,6 +1999,7 @@ export class AntigravityDriver {
           if (kind === 'usage_update') {
             const used = toNonNegInt(update.used);
             if (used > 0) latestUsageUpdate.used = used;
+            reportContextWindow(update.size);
             this._recordLearnedContextWindow(sel.baseModel, update.size);
           } else if (kind === 'agent_thought_chunk') {
             const delta = update?.content?.text || '';
@@ -1931,8 +2012,7 @@ export class AntigravityDriver {
             const delta = update?.content?.text || '';
             if (delta) {
               ensureText();
-              textContent += delta;
-              queue.push({ type: 'text-delta', index: textIndex, text: delta });
+              emitText(fileLinks.push(delta));
             }
           } else if (kind === 'available_commands_update' && Array.isArray(update?.availableCommands)) {
             this.availableCommands = update.availableCommands;
@@ -1986,6 +2066,7 @@ export class AntigravityDriver {
             const toolPayload = buildAcpToolEvent(update, {
               engine: 'antigravity',
               hostLabel: route.label,
+              sessionId: dshSessionId,
               isRemote: Boolean(route.isRemote),
             });
             if (!toolTracker.emit(toolPayload)) {
@@ -2105,11 +2186,12 @@ export class AntigravityDriver {
             const rawIn = toNonNegInt(res.usage.inputTokens);
             const out = toNonNegInt(res.usage.outputTokens);
             const total = toNonNegInt(res.usage.totalTokens);
-            aggUsage.inputTokens += uncachedPromptTokens(rawIn, cachedRead, cachedWrite, out, total);
+            const thoughtTokens = toNonNegInt(res.usage.thoughtTokens);
+            aggUsage.inputTokens += uncachedPromptTokens(rawIn, cachedRead, cachedWrite, out, total, thoughtTokens);
             aggUsage.outputTokens += out;
             aggUsage.cacheReadTokens += cachedRead;
             aggUsage.cacheWriteTokens += cachedWrite;
-            aggUsage.reasoningTokens += toNonNegInt(res.usage.thoughtTokens);
+            aggUsage.reasoningTokens += thoughtTokens;
             aggUsage.totalTokens += total;
           }
 

@@ -25,6 +25,469 @@ window.__ModuleLoader__.load({
       return mod.exports;
     }
 
+    // --- module: ./file-paths.cjs ---
+    __modules["./file-paths.cjs"] = function (require, module, exports) {
+      'use strict';
+
+      function normalizeDisplayPath(value, isRemote = false) {
+        return !isRemote && typeof value === 'string' && /^\/[a-z]:[\\/]/i.test(value)
+          ? value.slice(1).replace(/\\/g, '/')
+          : value;
+      }
+
+      function parseFileLinkUrl(rawUrl) {
+        if (typeof rawUrl !== 'string' || /[\0\r\n]/.test(rawUrl)) return null;
+        const match = rawUrl.match(/^file:\/\/(?:localhost)?(\/[^#?]*)(?:#(.*))?$/i);
+        if (!match) return null;
+        let decoded;
+        try { decoded = decodeURIComponent(match[1]); } catch { return null; }
+        if (/[\0\r\n]/.test(decoded) || /^[\\/]{2}/.test(decoded)) return null;
+
+        let prefix = '/';
+        if (/^\/[a-z]:[\\/]/i.test(decoded)) {
+          if (decoded.slice(3).includes(':')) return null;
+          prefix = decoded[1].toUpperCase() + ':/';
+          decoded = decoded.slice(3).replace(/\\/g, '/');
+        }
+        const parts = [];
+        for (const part of decoded.split('/')) {
+          if (part === '..') parts.pop();
+          else if (part && part !== '.') parts.push(part);
+        }
+
+        let lineStart = null;
+        let lineEnd = null;
+        if (match[2] !== undefined) {
+          const fragment = match[2].match(/^L(\d+)(?:C(\d+))?(?:-L(\d+)(?:C(\d+))?)?$/);
+          if (!fragment) return null;
+          const valid = fragment.slice(1).every((part) => {
+            const value = Number(part);
+            return part === undefined || (Number.isSafeInteger(value) && value > 0);
+          });
+          if (!valid) return null;
+          lineStart = Number(fragment[1]);
+          lineEnd = fragment[3] === undefined ? null : Number(fragment[3]);
+          if (lineEnd !== null && lineEnd < lineStart) return null;
+        }
+        return { path: prefix + parts.join('/'), lineStart, lineEnd };
+      }
+
+      module.exports = { normalizeDisplayPath, parseFileLinkUrl };
+    };
+
+    // --- module: ./file-preview.cjs ---
+    __modules["./file-preview.cjs"] = function (require, module, exports) {
+      'use strict';
+
+      const React = require('react');
+      const { Fragment, useCallback, useEffect, useMemo, useRef, useState } = React;
+      const { jsx, jsxs } = require('react/jsx-runtime');
+      const {
+        Button,
+        FileTypeIcon,
+        IconCheckOutlineRegular,
+        IconCopyOutlineRegular,
+        IconNowrapFillRegular,
+        IconRefreshOutlineRegular,
+        IconWrapFillRegular,
+        PathLabel,
+        Tooltip,
+        languageForPath,
+        useClipboardCopy,
+        useCodeHighlighter,
+      } = require('@deepseek-ai/dsh-client-ui-primitives');
+      const { apiCall, basenameOfPath } = require('./api.cjs');
+      const { useBridgeI18n } = require('./i18n.cjs');
+      const { parseFileLinkUrl } = require('./file-paths.cjs');
+
+      const REMOTE_FILE_TAB_ID = 'dsh-multi-agent:remote-file';
+      const REMOTE_FILE_TAB_KIND = 'agent-bridge-remote-file';
+      const REMOTE_FILE_PREFIX = 'dsh-resource://agent-bridge-remote-file/session/';
+      const LOCAL_FILE_PREFIX = 'dsh-resource://file/session/';
+
+      function isWindowsStylePath(value) {
+        return /^[A-Za-z]:[/\\]/.test(value) || value.startsWith('\\\\');
+      }
+
+      function isAbsoluteWorkspacePath(filePath) {
+        return filePath.startsWith('/') || isWindowsStylePath(filePath);
+      }
+
+      function encodeAddressSegment(segment) {
+        return encodeURIComponent(segment).replace(/%3A/gi, ':');
+      }
+
+      function encodeAddressPath(filePath) {
+        return filePath.split('/').map(encodeAddressSegment).join('/');
+      }
+
+      function relativizeToCwd(filePath, cwd) {
+        if (!filePath || !cwd) return filePath || '';
+        const normFile = String(filePath).replace(/\\/g, '/');
+        const normRoot = String(cwd).replace(/\\/g, '/').replace(/\/+$/, '');
+        if (!normRoot) return normFile;
+        if (isWindowsStylePath(normRoot)) {
+          const lowerFile = normFile.toLowerCase();
+          const lowerRoot = normRoot.toLowerCase();
+          if (lowerFile.startsWith(lowerRoot + '/')) return normFile.slice(normRoot.length + 1);
+          return normFile;
+        }
+        if (normFile.startsWith(normRoot + '/')) return normFile.slice(normRoot.length + 1);
+        return normFile;
+      }
+
+      function localFileAddress(sessionId, cwd, filePath) {
+        const normalized = String(filePath || '').replace(/\\/g, '/');
+        if (!isAbsoluteWorkspacePath(normalized)) {
+          const clean = normalized.replace(/^(?:\.\/)+/, '');
+          return LOCAL_FILE_PREFIX + encodeAddressSegment(sessionId) + '/' + encodeAddressPath(clean);
+        }
+        const relative = relativizeToCwd(normalized, cwd);
+        const target = relative !== normalized ? relative : normalized;
+        return LOCAL_FILE_PREFIX + encodeAddressSegment(sessionId) + '/' + encodeAddressPath(target);
+      }
+
+      function remoteFileAddress(sessionId, filePath) {
+        const normalized = String(filePath || '').replace(/\\/g, '/');
+        return REMOTE_FILE_PREFIX + encodeAddressSegment(sessionId) + '/' + encodeAddressPath(normalized);
+      }
+
+      function parseRemoteFileAddress(address) {
+        if (typeof address !== 'string' || !address.startsWith(REMOTE_FILE_PREFIX)) return undefined;
+        const end = address.search(/[?#]/);
+        const body = address.slice(REMOTE_FILE_PREFIX.length, end === -1 ? undefined : end);
+        const slash = body.indexOf('/');
+        if (slash <= 0 || slash === body.length - 1) return undefined;
+        try {
+          const sessionId = decodeURIComponent(body.slice(0, slash));
+          const segments = body.slice(slash + 1).split('/').map(decodeURIComponent);
+          const path = segments.join('/');
+          if (!sessionId || !path) return undefined;
+          return { sessionId, path };
+        } catch {
+          return undefined;
+        }
+      }
+
+      function buildDiffLabels(t) {
+        return {
+          codeLabel: t('code.label'),
+          wrapLabel: t('code.wrap'),
+          unwrapLabel: t('code.unwrap'),
+          copy: t('common.copy'),
+          copied: t('common.copied'),
+          collapse: t('common.collapse'),
+          collapseAria: t('code.collapseAria'),
+          expand: (hidden) => t('code.expand', { hidden }),
+          expandAria: (hidden) => t('code.expandAria', { hidden }),
+        };
+      }
+
+      function buildReadLabels(t) {
+        return { ...buildDiffLabels(t), window: (shown, total) => t('code.window', { shown, total }) };
+      }
+
+      function buildTerminalLabels(t) {
+        return {
+          commandLine: (line) => t('terminal.commandLine', { line }),
+          signal: (signal) => t('terminal.signal', { signal }),
+          exitCode: (code) => t('tool.exit', { code }),
+          noExitCode: t('terminal.noExitCode'),
+          running: t('tool.statusRunning'),
+          failed: t('tool.statusFailed'),
+          done: t('tool.statusCompleted'),
+          copy: t('common.copy'),
+          copied: t('common.copied'),
+          noOutput: t('terminal.noOutput'),
+          collapseAria: t('code.collapseAria'),
+          collapse: t('common.collapse'),
+          expandAria: (hidden) => t('code.expandAria', { hidden }),
+          expand: (hidden) => t('code.expand', { hidden }),
+        };
+      }
+
+      function openLocalOrRemoteFile({ file, openFile, openRemoteFile }) {
+        if (!file?.path) return;
+        if (file.isRemote) {
+          openRemoteFile?.(file);
+        } else if (typeof openFile === 'function') {
+          openFile(file.path, file.lineStart ? { line: file.lineStart } : undefined);
+        }
+      }
+
+      function createFileLinkInterceptor({ onOpenRemoteFile } = {}) {
+        const scopes = new WeakMap();
+        const scopeOf = (element) => element?.closest?.('[data-conversation-scroll]') || element?.closest?.('[data-chat-flow]');
+        let remoteHandler = onOpenRemoteFile || null;
+
+        return {
+          setRemoteHandler(handler) {
+            remoteHandler = handler || null;
+          },
+          openRemote(file) {
+            remoteHandler?.(file);
+          },
+          track(element, context) {
+            const scope = scopeOf(element);
+            if (!scope) return;
+            const markers = scopes.get(scope) || new Set();
+            scopes.set(scope, markers);
+            markers.add(context);
+            return () => markers.delete(context);
+          },
+          onClick(event) {
+            if (event.button !== 0 || event.metaKey || event.ctrlKey || event.altKey) return;
+            const anchor = (event.target?.nodeType === 1 ? event.target : event.target?.parentElement)?.closest?.('a[href]');
+            const href = anchor?.getAttribute('href');
+            const scope = scopeOf(anchor);
+            if (!scope || !/^file:/i.test(href || '')) return;
+            event.preventDefault();
+            event.stopPropagation();
+            const ref = parseFileLinkUrl(href);
+            let context;
+            for (let current = scope; current && !context; current = scopeOf(current.parentElement)) {
+              context = Array.from(scopes.get(current) || []).at(-1);
+            }
+            if (!ref || !context) return;
+            openLocalOrRemoteFile({
+              file: { ...ref, sessionId: context.sessionId, isRemote: context.isRemote },
+              openFile: context.openFile,
+              openRemoteFile: remoteHandler,
+            });
+          },
+        };
+      }
+
+      function remoteFileTabDefinition() {
+        return {
+          id: REMOTE_FILE_TAB_ID,
+          kind: REMOTE_FILE_TAB_KIND,
+          patterns: ['dsh-resource://agent-bridge-remote-file/**'],
+          priority: 'extension',
+          canOpen: (address) => parseRemoteFileAddress(address) !== undefined,
+          title: (address) => {
+            const parsed = parseRemoteFileAddress(address);
+            return parsed ? (basenameOfPath(parsed.path) || parsed.path) : address;
+          },
+        };
+      }
+
+      function RemoteFileTabTitle({ useTabInfo }) {
+        const { tab } = useTabInfo();
+        return jsxs(Fragment, {
+          children: [
+            jsx(FileTypeIcon, { path: tab.title, size: 16, className: 'dab-sidebar-title-icon' }),
+            tab.title,
+          ],
+        });
+      }
+
+      function RemoteFileTab({ useTabInfo }) {
+        const { t } = useBridgeI18n();
+        const { tab } = useTabInfo();
+        const { navigation, signal } = tab;
+        const parsed = useMemo(() => parseRemoteFileAddress(tab.contentId), [tab.contentId]);
+        const targetLine = typeof navigation?.params?.line === 'number' && navigation.params.line >= 1
+          ? navigation.params.line
+          : undefined;
+        const [wrap, setWrap] = useState(false);
+        const [reloadNonce, setReloadNonce] = useState(0);
+        const [result, setResult] = useState(null);
+        const [markedLine, setMarkedLine] = useState(null);
+        const bodyRef = useRef(null);
+        const scrolledRevisionRef = useRef(-1);
+
+        const reload = useCallback(() => {
+          setResult(null);
+          setReloadNonce((n) => n + 1);
+        }, []);
+
+        useEffect(() => {
+          if (typeof tab.actions?.bindCommands !== 'function') return;
+          return tab.actions.bindCommands({ refresh: reload });
+        }, [tab.actions, reload]);
+
+        useEffect(() => {
+          if (!parsed?.path || !parsed?.sessionId) {
+            setResult({ errorKey: 'preview.error.request' });
+            return;
+          }
+          const controller = new AbortController();
+          const onTabAbort = () => controller.abort();
+          signal?.addEventListener?.('abort', onTabAbort, { once: true });
+          setResult(null);
+          void apiCall('files/read', {
+            sessionId: parsed.sessionId,
+            path: parsed.path,
+            ...(targetLine ? { lineStart: targetLine } : {}),
+          }, { signal: controller.signal }).then(
+            (data) => { if (!controller.signal.aborted) setResult(data); },
+            (error) => { if (!controller.signal.aborted) setResult({ error: error.message }); },
+          );
+          return () => {
+            controller.abort();
+            signal?.removeEventListener?.('abort', onTabAbort);
+          };
+        }, [parsed?.sessionId, parsed?.path, targetLine, reloadNonce, signal]);
+
+        const filePath = result?.path || parsed?.path || '';
+        const displayPath = result?.displayPath || filePath || t('preview.title');
+        const content = result?.content || '';
+        const rawLines = useMemo(
+          () => (content ? content.replace(/\r?\n$/, '').split(/\r?\n/) : []),
+          [content]
+        );
+        const firstLine = result?.firstLine ?? 1;
+        const lines = useMemo(
+          () => rawLines.map((text, index) => ({ number: firstLine + index, text })),
+          [rawLines, firstLine]
+        );
+        const highlighter = useCodeHighlighter(languageForPath(filePath));
+        const highlighted = useMemo(
+          () => (lines.length ? highlighter(lines.map((line) => line.text).join('\n')) : undefined),
+          [lines, highlighter]
+        );
+        const copy = useClipboardCopy(filePath);
+
+        useEffect(() => {
+          if (!targetLine || !lines.length || !bodyRef.current) return;
+          const rev = navigation?.revision ?? 0;
+          if (scrolledRevisionRef.current === rev) return;
+          const row = bodyRef.current.querySelector('[data-line-number="' + targetLine + '"]');
+          if (!row) return;
+          scrolledRevisionRef.current = rev;
+          row.scrollIntoView?.({ block: 'center' });
+          setMarkedLine(targetLine);
+          const timer = setTimeout(() => setMarkedLine((prev) => (prev === targetLine ? null : prev)), 2200);
+          return () => clearTimeout(timer);
+        }, [targetLine, lines.length, navigation?.revision]);
+
+        const errorMessage = result?.error || (result?.errorKey && t(result.errorKey));
+        const lineOutOfRange = Boolean(
+          result?.ok && !result.binary && targetLine
+          && (targetLine < firstLine || targetLine > (lines.length ? firstLine + lines.length - 1 : 0))
+        );
+
+        return jsxs('div', {
+          className: 'dab-rfile-root',
+          'data-agent-bridge-remote-file': filePath,
+          children: [
+            jsxs('div', {
+              className: 'dab-rfile-header',
+              children: [
+                jsx('div', {
+                  className: 'dab-rfile-path',
+                  children: jsx(PathLabel, { path: displayPath }),
+                }),
+                result?.hostLabel && jsx('span', { className: 'dab-rfile-host', children: result.hostLabel }),
+                jsxs('span', {
+                  className: 'dab-review-tools',
+                  children: [
+                    jsx(Tooltip, {
+                      label: t(wrap ? 'review.nowrap' : 'review.wrap'),
+                      side: 'bottom',
+                      delayMs: 500,
+                      children: jsx('button', {
+                        type: 'button',
+                        className: 'dab-review-tool',
+                        'aria-pressed': wrap,
+                        'aria-label': t('review.wrapAria'),
+                        onClick: () => setWrap((v) => !v),
+                        children: wrap ? jsx(IconNowrapFillRegular, {}) : jsx(IconWrapFillRegular, {}),
+                      }),
+                    }),
+                    jsx(Tooltip, {
+                      label: t(copy.copied ? 'common.copied' : 'preview.copyPath'),
+                      side: 'bottom',
+                      delayMs: 500,
+                      children: jsx('button', {
+                        type: 'button',
+                        className: 'dab-review-tool',
+                        disabled: !filePath,
+                        'aria-label': t('preview.copyPath'),
+                        onClick: copy.onCopy,
+                        children: copy.copied ? jsx(IconCheckOutlineRegular, {}) : jsx(IconCopyOutlineRegular, {}),
+                      }),
+                    }),
+                    jsx(Tooltip, {
+                      label: t('common.refresh'),
+                      side: 'bottom',
+                      delayMs: 500,
+                      children: jsx('button', {
+                        type: 'button',
+                        className: 'dab-review-tool',
+                        'aria-label': t('common.refresh'),
+                        onClick: reload,
+                        children: jsx(IconRefreshOutlineRegular, {}),
+                      }),
+                    }),
+                  ],
+                }),
+              ],
+            }),
+            !result && jsx('p', { className: 'dab-diff-status', role: 'status', children: t('preview.loading') }),
+            errorMessage && jsxs('div', {
+              className: 'dab-diff-status',
+              children: [
+                jsx('span', { children: errorMessage }),
+                jsx(Button, { size: 'sm', onClick: reload, children: t('preview.retry') }),
+              ],
+            }),
+            result?.binary && jsx('p', { className: 'dab-diff-status', children: t('preview.binary') }),
+            result?.ok && !result.binary && !lines.length && firstLine === 1 && jsx('p', {
+              className: 'dab-diff-status',
+              children: t('preview.empty'),
+            }),
+            result?.ok && !result.binary && lines.length > 0 && jsxs('div', {
+              ref: bodyRef,
+              className: 'dab-rfile-body',
+              'data-rfile-wrap': wrap || undefined,
+              children: [
+                result.truncated && jsx('p', { className: 'dab-diff-note', children: t('preview.truncated') }),
+                lineOutOfRange && jsx('p', {
+                  className: 'dab-diff-note',
+                  children: t('preview.lineUnavailable', { line: targetLine }),
+                }),
+                lines.map((line, index) => {
+                  const spans = highlighted?.[index];
+                  return jsxs('div', {
+                    className: 'dab-rfile-line' + (markedLine === line.number ? ' dab-rfile-line-target' : ''),
+                    'data-line-number': line.number,
+                    children: [
+                      jsx('span', { className: 'dab-diff-number', children: line.number }),
+                      jsx('span', {
+                        className: 'dab-diff-text',
+                        children: spans === undefined
+                          ? line.text
+                          : spans.map((span, spanIdx) => jsx('span', { style: span.style, children: span.text }, spanIdx)),
+                      }),
+                    ],
+                  }, line.number);
+                }),
+              ],
+            }),
+          ],
+        });
+      }
+
+      module.exports = {
+        REMOTE_FILE_TAB_ID,
+        REMOTE_FILE_TAB_KIND,
+        localFileAddress,
+        relativizeToCwd,
+        remoteFileAddress,
+        parseRemoteFileAddress,
+        remoteFileTabDefinition,
+        RemoteFileTabTitle,
+        RemoteFileTab,
+        buildDiffLabels,
+        buildReadLabels,
+        buildTerminalLabels,
+        openLocalOrRemoteFile,
+        createFileLinkInterceptor,
+      };
+    };
+
     // --- module: ./styles.cjs ---
     __modules["./styles.cjs"] = function (require, module, exports) {
       "use strict";
@@ -36,7 +499,7 @@ window.__ModuleLoader__.load({
           flex-direction: column;
           gap: 20px;
           padding: 4px 2px 28px;
-          color: var(--dsw-alias-label-primary, #1f2937);
+          color: var(--dsw-alias-label-primary);
           font-size: 13px;
           line-height: 1.5;
         }
@@ -47,8 +510,8 @@ window.__ModuleLoader__.load({
           min-height: 0;
           overflow-y: auto;
           padding: 24px 28px 40px;
-          background: var(--dsw-alias-bg-layer-1, transparent);
-          color: var(--dsw-alias-label-primary, #1f2937);
+          background: var(--dsw-alias-bg-layer-1);
+          color: var(--dsw-alias-label-primary);
         }
         .dab-main-view-inner {
           max-width: 960px;
@@ -60,18 +523,25 @@ window.__ModuleLoader__.load({
           justify-content: space-between;
           gap: 12px;
           padding-bottom: 12px;
-          border-bottom: 1px solid var(--dsw-alias-border-l2, rgba(127, 127, 127, 0.2));
+          border-bottom: 0.5px solid var(--dsw-alias-border-l2);
         }
         .dab-title {
           margin: 0;
           font-size: 17px;
-          font-weight: 600;
-          color: var(--dsw-alias-label-primary, inherit);
+          font-weight: 500;
+          color: var(--dsw-alias-label-primary);
         }
         .dab-mono {
-          font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+          font-family: var(--ds-font-family-code, ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace);
           font-size: 11.5px;
           word-break: break-all;
+        }
+        .dab-mono input {
+          font-family: inherit;
+          font-size: 12px;
+        }
+        .dab-nowrap {
+          white-space: nowrap;
         }
         .dab-banner {
           display: flex;
@@ -79,24 +549,24 @@ window.__ModuleLoader__.load({
           justify-content: space-between;
           gap: 10px;
           padding: 10px 12px;
-          border-radius: var(--dsw-radius-md, 8px);
+          border-radius: var(--dsw-radius-md);
           font-size: 12.5px;
           border: 1px solid transparent;
         }
         .dab-banner-ok {
-          background: rgba(16, 185, 129, 0.12);
-          border-color: rgba(16, 185, 129, 0.35);
-          color: var(--dsw-alias-state-success-primary, #047857);
+          background: color-mix(in srgb, var(--dsw-alias-state-success-primary) 10%, transparent);
+          border-color: color-mix(in srgb, var(--dsw-alias-state-success-primary) 35%, transparent);
+          color: var(--dsw-alias-state-success-primary);
         }
         .dab-banner-err {
-          background: rgba(239, 68, 68, 0.12);
-          border-color: rgba(239, 68, 68, 0.35);
-          color: var(--dsw-alias-state-error-primary, #b91c1c);
+          background: color-mix(in srgb, var(--dsw-alias-state-error-primary) 10%, transparent);
+          border-color: color-mix(in srgb, var(--dsw-alias-state-error-primary) 35%, transparent);
+          color: var(--dsw-alias-state-error-primary);
         }
         .dab-banner-warn {
-          background: rgba(245, 158, 11, 0.12);
-          border-color: rgba(245, 158, 11, 0.42);
-          color: var(--dsw-alias-state-warning-primary, #b45309);
+          background: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 12%, transparent);
+          border-color: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 42%, transparent);
+          color: var(--dsw-alias-state-warn-label);
         }
         .dab-header-actions {
           display: flex;
@@ -113,14 +583,14 @@ window.__ModuleLoader__.load({
           gap: 10px;
           flex-wrap: wrap;
           padding: 10px 12px;
-          border-radius: var(--dsw-radius-md, 8px);
-          border: 1px solid rgba(245, 158, 11, 0.45);
-          background: rgba(245, 158, 11, 0.1);
+          border-radius: var(--dsw-radius-md);
+          border: 1px solid color-mix(in srgb, var(--dsw-alias-state-warn-primary) 45%, transparent);
+          background: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 10%, transparent);
           font-size: 12.5px;
         }
         .dab-restart-confirm[data-active-warn="true"] {
-          border-color: rgba(239, 68, 68, 0.45);
-          background: rgba(239, 68, 68, 0.09);
+          border-color: color-mix(in srgb, var(--dsw-alias-state-error-primary) 45%, transparent);
+          background: color-mix(in srgb, var(--dsw-alias-state-error-primary) 9%, transparent);
         }
         .dab-section {
           display: flex;
@@ -137,16 +607,16 @@ window.__ModuleLoader__.load({
         .dab-section-title {
           margin: 0;
           font-size: 14px;
-          font-weight: 600;
+          font-weight: 500;
         }
         .dab-card {
           display: flex;
           flex-direction: column;
           gap: 10px;
           padding: 13px 14px;
-          border-radius: var(--dsw-radius-md, 10px);
-          background: var(--dsw-alias-bg-module-platform, rgba(127, 127, 127, 0.04));
-          border: 1px solid var(--dsw-alias-border-l2, rgba(127, 127, 127, 0.18));
+          border-radius: var(--dsw-radius-xl);
+          background: var(--dsw-alias-settings-card-fill);
+          border: 0.5px solid var(--dsw-alias-settings-card-stroke);
         }
         .dab-row {
           display: flex;
@@ -164,34 +634,7 @@ window.__ModuleLoader__.load({
         }
         .dab-host-name {
           font-size: 14px;
-          font-weight: 600;
-        }
-        .dab-badge {
-          display: inline-flex;
-          align-items: center;
-          gap: 4px;
-          padding: 2px 8px;
-          border-radius: 999px;
-          font-size: 11px;
           font-weight: 500;
-          border: 1px solid var(--dsw-alias-border-l2, rgba(127, 127, 127, 0.25));
-          color: var(--dsw-alias-label-secondary, #4b5563);
-          background: transparent;
-        }
-        .dab-badge-ok {
-          color: var(--dsw-alias-state-success-primary, #047857);
-          border-color: rgba(16, 185, 129, 0.4);
-          background: rgba(16, 185, 129, 0.1);
-        }
-        .dab-badge-warn {
-          color: var(--dsw-alias-state-warning-primary, #d97706);
-          border-color: rgba(245, 158, 11, 0.45);
-          background: rgba(245, 158, 11, 0.12);
-        }
-        .dab-badge-err {
-          color: var(--dsw-alias-state-error-primary, #b91c1c);
-          border-color: rgba(239, 68, 68, 0.4);
-          background: rgba(239, 68, 68, 0.1);
         }
         .dab-grid {
           display: grid;
@@ -203,34 +646,46 @@ window.__ModuleLoader__.load({
           flex-direction: column;
           gap: 4px;
         }
+        .dab-field > span:has(> input) {
+          box-sizing: border-box;
+          width: 100%;
+        }
+        .dab-input-grow {
+          box-sizing: border-box;
+          flex: 1 1 auto;
+          min-width: 0;
+        }
         .dab-label {
           font-size: 12px;
           font-weight: 500;
-          color: var(--dsw-alias-label-secondary, #4b5563);
+          color: var(--dsw-alias-label-secondary);
         }
-        .dab-input, .dab-select, .dab-textarea {
+        .dab-select,
+        .dab-textarea {
           box-sizing: border-box;
           width: 100%;
-          padding: 7px 10px;
-          border-radius: var(--dsw-radius-sm, 6px);
-          border: 1px solid var(--dsw-alias-border-l2, rgba(127, 127, 127, 0.3));
-          background: var(--dsw-alias-bg-layer-2, transparent);
-          color: var(--dsw-alias-label-primary, inherit);
+          padding: 6px 10px;
+          border-radius: var(--dsw-radius-md);
+          border: 0.5px solid var(--dsw-alias-border-l4);
+          background: var(--dsw-alias-bg-layer-1);
+          color: var(--dsw-alias-label-primary);
           color-scheme: inherit;
           font-size: 12.5px;
+          line-height: 20px;
           outline: none;
         }
-        .dab-input:focus, .dab-select:focus, .dab-textarea:focus {
-          border-color: var(--dsw-alias-brand-primary, #2563eb);
+        .dab-select:focus,
+        .dab-textarea:focus {
+          border-color: var(--dsw-alias-state-business-primary);
         }
         .dab-select option {
-          background: var(--dsw-alias-bg-layer-2, #ffffff);
-          color: var(--dsw-alias-label-primary, #1f2937);
+          background: var(--dsw-alias-bg-layer-2);
+          color: var(--dsw-alias-label-primary);
         }
         .dab-textarea {
           min-height: 62px;
           resize: vertical;
-          font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+          font-family: var(--ds-font-family-code, ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace);
           font-size: 12px;
         }
         .dab-actions {
@@ -239,70 +694,67 @@ window.__ModuleLoader__.load({
           gap: 8px;
           flex-wrap: wrap;
         }
-        .dab-btn {
-          display: inline-flex;
-          align-items: center;
-          justify-content: center;
-          gap: 5px;
-          padding: 6px 12px;
-          border-radius: var(--dsw-radius-sm, 6px);
-          border: 1px solid var(--dsw-alias-border-l2, rgba(127, 127, 127, 0.3));
-          background: transparent;
-          color: var(--dsw-alias-label-primary, inherit);
-          font-size: 12.5px;
-          font-weight: 500;
-          cursor: pointer;
-          transition: background 0.12s ease;
-        }
-        .dab-btn-sm {
-          padding: 4px 9px;
-          font-size: 12px;
-        }
-        .dab-btn:hover:not(:disabled) {
-          background: var(--dsw-alias-interactive-bg-hover, rgba(127, 127, 127, 0.12));
-        }
-        .dab-btn:disabled {
-          opacity: 0.55;
-          cursor: not-allowed;
-        }
-        .dab-btn-primary {
-          background: var(--dsw-alias-button-primary-fill, var(--dsw-alias-brand-primary, #2563eb));
-          border-color: transparent;
-          color: var(--dsw-alias-label-primary-foreground, #ffffff);
-        }
-        .dab-btn-primary:hover:not(:disabled) {
-          opacity: 0.92;
-          background: var(--dsw-alias-button-primary-fill, var(--dsw-alias-brand-primary, #2563eb));
-        }
         .dab-btn-danger {
-          color: var(--dsw-alias-state-error-primary, #dc2626);
-          border-color: rgba(239, 68, 68, 0.35);
+          --dsh-button-outline-color: color-mix(in srgb, var(--dsw-alias-state-error-primary) 40%, transparent);
+          color: var(--dsw-alias-state-error-primary);
         }
-        .dab-btn-danger:hover:not(:disabled) {
-          background: rgba(239, 68, 68, 0.1);
+        @media (hover: hover) {
+          .dab-btn-danger:hover:not(:disabled) {
+            background: var(--dsw-alias-interactive-bg-hover-danger);
+          }
         }
         .dab-link-btn {
           background: none;
           border: none;
           padding: 0;
-          color: var(--dsw-alias-brand-primary, #2563eb);
+          color: var(--dsw-alias-link);
           font-size: 12px;
+          font-weight: 500;
           cursor: pointer;
           text-align: left;
         }
-        .dab-link-btn:hover {
-          text-decoration: underline;
+        @media (hover: hover) {
+          .dab-link-btn:hover {
+            text-decoration: underline dotted;
+            text-underline-offset: 3px;
+          }
         }
         .dab-oauth-box {
           display: flex;
           flex-direction: column;
           gap: 6px;
         }
-        .dab-oauth-link {
-          color: var(--dsw-alias-brand-primary, #2563eb);
-          text-decoration: underline;
+        .dab-oauth-open-link {
+          display: inline-flex;
+          align-items: center;
+          justify-content: center;
+          height: 28px;
+          padding: 0 10px;
+          border-radius: var(--dsw-radius-sm);
+          background: var(--dsw-alias-button-primary-fill);
+          color: var(--dsw-alias-label-primary-foreground);
           font-size: 12px;
+          line-height: 18px;
+          font-weight: 500;
+          text-decoration: none;
+        }
+        @media (hover: hover) {
+          .dab-oauth-open-link:hover {
+            background: var(--dsw-alias-button-primary-hover);
+          }
+        }
+        .dab-oauth-link {
+          color: var(--dsw-alias-link);
+          font-size: 12px;
+          font-weight: 500;
+          text-decoration: none;
           word-break: break-all;
+        }
+        @media (hover: hover) {
+          .dab-oauth-link:hover {
+            text-decoration: underline dotted;
+            text-underline-offset: 3px;
+          }
         }
         .dab-picker-list {
           display: flex;
@@ -318,12 +770,14 @@ window.__ModuleLoader__.load({
           justify-content: space-between;
           gap: 10px;
           padding: 8px 10px;
-          border-radius: var(--dsw-radius-sm, 8px);
-          border: 1px solid var(--dsw-alias-border-l2, rgba(127, 127, 127, 0.2));
-          background: var(--dsw-alias-bg-layer-2, transparent);
+          border-radius: var(--dsw-radius-md);
+          border: 0.5px solid var(--dsw-alias-border-l2);
+          background: var(--dsw-alias-bg-layer-1);
         }
-        .dab-picker-row:hover {
-          background: var(--dsw-alias-interactive-bg-hover, rgba(127, 127, 127, 0.08));
+        @media (hover: hover) {
+          .dab-picker-row:hover {
+            background: var(--dsw-alias-interactive-bg-hover);
+          }
         }
         .dab-picker-meta {
           display: flex;
@@ -336,9 +790,9 @@ window.__ModuleLoader__.load({
           flex-direction: column;
           gap: 8px;
           padding: 10px 12px;
-          border-radius: var(--dsw-radius-md, 8px);
-          border: 1px solid var(--dsw-alias-border-l2, rgba(127, 127, 127, 0.24));
-          background: var(--dsw-alias-bg-layer-2, rgba(127, 127, 127, 0.04));
+          border-radius: var(--dsw-radius-lg);
+          border: 0.5px solid var(--dsw-alias-border-l2);
+          background: var(--dsw-alias-bg-module-platform);
         }
         .dab-dir-list {
           display: flex;
@@ -353,10 +807,12 @@ window.__ModuleLoader__.load({
           justify-content: space-between;
           gap: 8px;
           padding: 5px 8px;
-          border-radius: var(--dsw-radius-sm, 6px);
+          border-radius: var(--dsw-radius-sm);
         }
-        .dab-dir-item:hover {
-          background: var(--dsw-alias-interactive-bg-hover, rgba(127, 127, 127, 0.1));
+        @media (hover: hover) {
+          .dab-dir-item:hover {
+            background: var(--dsw-alias-interactive-bg-hover);
+          }
         }
         .dab-dir-name-btn {
           flex: 1 1 auto;
@@ -368,13 +824,13 @@ window.__ModuleLoader__.load({
           background: none;
           border: none;
           padding: 2px 0;
-          color: var(--dsw-alias-label-primary, inherit);
+          color: var(--dsw-alias-label-primary);
           font-size: 12.5px;
           cursor: pointer;
         }
         .dab-dir-icon {
           flex: none;
-          color: var(--dsw-alias-label-secondary, #6b7280);
+          color: var(--dsw-alias-label-secondary);
         }
         .dab-dir-name-text {
           min-width: 0;
@@ -386,57 +842,39 @@ window.__ModuleLoader__.load({
           flex: none;
           opacity: 0.9;
         }
-        .dab-switch {
-          display: inline-flex;
-          align-items: center;
-          gap: 8px;
-          cursor: pointer;
-          user-select: none;
-          font-size: 13px;
-          font-weight: 500;
-        }
         .dab-muted {
           font-size: 12px;
-          color: var(--dsw-alias-label-tertiary, #9ca3af);
+          color: var(--dsw-alias-label-tertiary);
         }
         .dab-advanced {
           display: flex;
           flex-direction: column;
           gap: 10px;
           padding-top: 8px;
-          border-top: 1px dashed var(--dsw-alias-border-l2, rgba(127, 127, 127, 0.22));
+          border-top: 1px dashed var(--dsw-alias-border-l2);
         }
-        .dab-modal-backdrop {
-          position: fixed;
-          inset: 0;
-          z-index: 9999;
-          display: flex;
-          align-items: center;
-          justify-content: center;
-          padding: 16px;
-          background: var(--dsw-alias-bg-mask-1, rgba(0, 0, 0, 0.42));
-          backdrop-filter: var(--dsw-mask-blur, blur(2px));
-        }
-        .dab-modal {
-          box-sizing: border-box;
+
+        /* --- Unified Directory Modal (hosted inside native ui-primitives Modal) --- */
+        .dab-dir-modal.dab-dir-modal {
           width: min(680px, 100%);
           max-height: min(580px, calc(100dvh - 32px));
-          display: flex;
-          flex-direction: column;
-          border-radius: var(--dsw-radius-panel, 14px);
-          background: var(--dsw-alias-bg-layer-2, #ffffff);
-          color: var(--dsw-alias-label-primary, #1f2937);
-          border: 1px solid var(--dsw-alias-border-l2, rgba(127, 127, 127, 0.22));
-          box-shadow: var(--dsw-elevation-prominent, 0 18px 48px rgba(0, 0, 0, 0.22));
-          overflow: hidden;
+          padding: 0;
+          gap: 0;
+          color: var(--dsw-alias-label-primary);
           font-size: 13px;
+          --dsh-scrollbar-thumb: var(--dsw-alias-scrollbar-bg-l2);
+          --dsh-scrollbar-thumb-hover: var(--dsw-alias-scrollbar-hover-l2);
+        }
+        .dab-dir-modal-scope {
+          display: contents;
         }
         .dab-modal-header {
           display: flex;
           flex-direction: column;
           gap: 10px;
+          flex: none;
           padding: 16px 20px 12px;
-          border-bottom: 1px solid var(--dsw-alias-border-l2, rgba(127, 127, 127, 0.16));
+          border-bottom: 0.5px solid var(--dsw-alias-border-l3);
         }
         .dab-modal-title-row {
           display: flex;
@@ -447,25 +885,14 @@ window.__ModuleLoader__.load({
         .dab-modal-title {
           margin: 0;
           font-size: 16px;
-          font-weight: 600;
+          line-height: 24px;
+          font-weight: 500;
+          color: var(--dsw-alias-label-primary);
         }
         .dab-modal-close {
-          display: inline-flex;
-          align-items: center;
-          justify-content: center;
           width: 28px;
-          height: 28px;
-          background: none;
-          border: none;
-          color: var(--dsw-alias-label-secondary, #6b7280);
-          cursor: pointer;
           padding: 0;
-          border-radius: var(--dsw-radius-sm, 6px);
-          line-height: 1;
-        }
-        .dab-modal-close:hover {
-          background: var(--dsw-alias-interactive-bg-hover, rgba(127, 127, 127, 0.12));
-          color: var(--dsw-alias-label-primary, inherit);
+          color: var(--dsw-alias-label-secondary);
         }
         .dab-host-tabs {
           display: flex;
@@ -473,34 +900,12 @@ window.__ModuleLoader__.load({
           gap: 6px;
           flex-wrap: wrap;
         }
-        .dab-host-tab {
-          display: inline-flex;
-          align-items: center;
-          gap: 6px;
-          padding: 5px 12px;
-          border-radius: 999px;
-          border: 1px solid var(--dsw-alias-border-l2, rgba(127, 127, 127, 0.26));
-          background: transparent;
-          color: var(--dsw-alias-label-secondary, #4b5563);
-          font-size: 12.5px;
-          font-weight: 500;
-          line-height: 1.3;
-          cursor: pointer;
-          transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+        .dab-host-tab:not([aria-selected='true']) {
+          box-shadow: inset 0 0 0 0.5px var(--dsw-alias-border-l3);
         }
-        .dab-host-tab:hover:not(:disabled) {
-          background: var(--dsw-alias-interactive-bg-hover, rgba(127, 127, 127, 0.1));
-          color: var(--dsw-alias-label-primary, inherit);
-        }
-        .dab-host-tab-active {
-          background: var(--dsw-alias-button-primary-fill, var(--dsw-alias-brand-primary, #2563eb));
-          border-color: transparent;
-          color: var(--dsw-alias-label-primary-foreground, #ffffff);
-        }
-        .dab-host-tab-active:hover:not(:disabled) {
-          opacity: 0.92;
-          background: var(--dsw-alias-button-primary-fill, var(--dsw-alias-brand-primary, #2563eb));
-          color: var(--dsw-alias-label-primary-foreground, #ffffff);
+        .dab-host-tab:disabled {
+          opacity: 0.45;
+          cursor: not-allowed;
         }
         .dab-crumb-bar {
           display: flex;
@@ -521,22 +926,25 @@ window.__ModuleLoader__.load({
           background: none;
           border: none;
           padding: 2px 5px;
-          border-radius: 4px;
-          color: var(--dsw-alias-label-secondary, #4b5563);
+          border-radius: var(--dsw-radius-xs);
+          color: var(--dsw-alias-label-secondary);
           font-size: 12.5px;
+          line-height: 18px;
           cursor: pointer;
           white-space: nowrap;
           max-width: 180px;
           overflow: hidden;
           text-overflow: ellipsis;
         }
-        .dab-crumb-btn:hover {
-          background: var(--dsw-alias-interactive-bg-hover, rgba(127, 127, 127, 0.1));
-          color: var(--dsw-alias-label-primary, inherit);
+        @media (hover: hover) {
+          .dab-crumb-btn:hover {
+            background: var(--dsw-alias-interactive-bg-hover);
+            color: var(--dsw-alias-label-primary);
+          }
         }
         .dab-crumb-btn-cur {
-          color: var(--dsw-alias-label-primary, inherit);
-          font-weight: 600;
+          color: var(--dsw-alias-label-primary);
+          font-weight: 500;
         }
         .dab-modal-body {
           flex: 1 1 auto;
@@ -547,39 +955,50 @@ window.__ModuleLoader__.load({
           flex-direction: column;
           gap: 8px;
         }
+        .dab-new-folder-form {
+          padding-bottom: 6px;
+        }
         .dab-modal-dir-row {
           display: flex;
           align-items: center;
           justify-content: space-between;
           gap: 8px;
           padding: 6px 8px;
-          border-radius: var(--dsw-radius-sm, 7px);
+          border-radius: var(--dsw-radius-sm);
         }
-        .dab-modal-dir-row:hover {
-          background: var(--dsw-alias-interactive-bg-hover, rgba(127, 127, 127, 0.1));
-        }
-        .dab-modal-dir-row .dab-row-open-btn {
-          opacity: 0;
-          transition: opacity 0.1s ease;
-        }
-        .dab-modal-dir-row:hover .dab-row-open-btn,
-        .dab-modal-dir-row:focus-within .dab-row-open-btn {
-          opacity: 1;
+        @media (hover: hover) {
+          .dab-modal-dir-row:hover {
+            background: var(--dsw-alias-interactive-bg-hover);
+          }
+          .dab-modal-dir-row .dab-row-open-btn {
+            opacity: 0;
+            transition: opacity 0.1s ease;
+          }
+          .dab-modal-dir-row:hover .dab-row-open-btn,
+          .dab-modal-dir-row:focus-within .dab-row-open-btn {
+            opacity: 1;
+          }
         }
         .dab-modal-footer {
           display: flex;
           flex-direction: column;
           gap: 8px;
+          flex: none;
           padding: 12px 20px 14px;
-          border-top: 1px solid var(--dsw-alias-border-l2, rgba(127, 127, 127, 0.16));
+          border-top: 0.5px solid var(--dsw-alias-border-l3);
+        }
+        .dab-compact-checkbox {
+          font-size: 12.5px;
+          line-height: 18px;
+          color: var(--dsw-alias-label-secondary);
         }
 
         .dab-device-code {
-          font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+          font-family: var(--ds-font-family-code, ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace);
           font-size: 18px;
-          font-weight: 700;
+          font-weight: 500;
           letter-spacing: 2px;
-          color: var(--dsw-alias-label-primary, inherit);
+          color: var(--dsw-alias-label-primary);
           user-select: all;
         }
         .dab-model-chips {
@@ -587,32 +1006,7 @@ window.__ModuleLoader__.load({
           flex-wrap: wrap;
           gap: 6px;
         }
-        .dab-model-chip {
-          display: inline-flex;
-          align-items: center;
-          gap: 5px;
-          padding: 3px 9px;
-          border-radius: 999px;
-          border: 1px solid var(--dsw-alias-border-l2, rgba(127, 127, 127, 0.32));
-          background: var(--dsw-alias-bg-layer-2, rgba(127, 127, 127, 0.08));
-          color: var(--dsw-alias-label-primary, inherit);
-          font: inherit;
-          font-size: 11.5px;
-          line-height: 1.4;
-          cursor: pointer;
-          transition: opacity 0.12s ease, background 0.12s ease, border-color 0.12s ease;
-        }
-        .dab-model-chip:hover:not(:disabled) {
-          background: var(--dsw-alias-interactive-bg-hover, rgba(127, 127, 127, 0.16));
-        }
-        .dab-model-chip-off {
-          opacity: 0.52;
-          background: transparent;
-          border-style: dashed;
-          color: var(--dsw-alias-label-secondary, #6b7280);
-          text-decoration: line-through;
-        }
-        .dab-model-chip:disabled {
+        .dab-model-chips button:disabled {
           cursor: not-allowed;
           opacity: 0.45;
         }
@@ -631,31 +1025,18 @@ window.__ModuleLoader__.load({
           gap: 8px;
           flex-wrap: wrap;
           padding: 6px 10px 8px;
-          border-radius: 12px 12px 0 0;
-          background: var(--dsw-specific-tip, rgba(127, 127, 127, 0.06));
-          border: 1px solid var(--dsw-alias-border-l1, rgba(127, 127, 127, 0.2));
+          border-radius: var(--dsw-radius-md) var(--dsw-radius-md) 0 0;
+          background: var(--dsw-alias-bg-module-platform);
+          border: 0.5px solid var(--dsw-alias-border-l2);
           border-bottom: none;
           font-size: 12px;
-          color: var(--dsw-alias-label-secondary, #6b7280);
+          color: var(--dsw-alias-label-secondary);
         }
         .dab-btw-dock-left {
           display: inline-flex;
           align-items: center;
           gap: 6px;
           min-width: 0;
-        }
-        .dab-btw-dock-pill {
-          display: inline-flex;
-          align-items: center;
-          gap: 4px;
-          padding: 1px 7px;
-          border-radius: 999px;
-          font-size: 11px;
-          font-weight: 500;
-          color: var(--dsw-alias-brand-primary, #2563eb);
-          background: rgba(37, 99, 235, 0.1);
-          border: 1px solid rgba(37, 99, 235, 0.22);
-          white-space: nowrap;
         }
         .dab-btw-dock-msg {
           font-size: 11.5px;
@@ -665,10 +1046,10 @@ window.__ModuleLoader__.load({
           max-width: 200px;
         }
         .dab-btw-dock-msg-ok {
-          color: var(--dsw-alias-state-success-primary, #047857);
+          color: var(--dsw-alias-state-success-primary);
         }
         .dab-btw-dock-msg-err {
-          color: var(--dsw-alias-state-error-primary, #b91c1c);
+          color: var(--dsw-alias-state-error-primary);
         }
         .dab-btw-dock-actions {
           display: inline-flex;
@@ -676,167 +1057,674 @@ window.__ModuleLoader__.load({
           gap: 5px;
           flex-wrap: wrap;
         }
-        .dab-btw-dock-btn {
-          display: inline-flex;
-          align-items: center;
-          gap: 4px;
-          padding: 3px 9px;
-          border-radius: 7px;
-          border: 1px solid var(--dsw-alias-border-l2, rgba(127, 127, 127, 0.24));
-          background: var(--dsw-alias-bg-layer-1, transparent);
-          color: var(--dsw-alias-label-primary, inherit);
-          font-size: 11.5px;
-          font-weight: 500;
-          line-height: 1.4;
-          cursor: pointer;
-          white-space: nowrap;
-          transition: background 0.12s ease, border-color 0.12s ease, opacity 0.12s ease;
-        }
-        .dab-btw-dock-btn:hover:not(:disabled) {
-          background: var(--dsw-alias-interactive-bg-hover, rgba(127, 127, 127, 0.12));
-        }
-        .dab-btw-dock-btn:disabled {
-          opacity: 0.48;
-          cursor: not-allowed;
-        }
-        .dab-btw-dock-btn-primary {
-          background: var(--dsw-alias-button-primary-fill, var(--dsw-alias-brand-primary, #2563eb));
-          border-color: transparent;
-          color: var(--dsw-alias-label-primary-foreground, #ffffff);
-        }
-        .dab-btw-dock-btn-primary:hover:not(:disabled) {
-          opacity: 0.92;
-          background: var(--dsw-alias-button-primary-fill, var(--dsw-alias-brand-primary, #2563eb));
-        }
 
-        /* --- External Agent Native Monochrome Tool Call Rows (DSH Process-Row Parity) --- */
-        @keyframes dab-tool-pulse {
-          0%, 100% { opacity: 1; }
-          50% { opacity: 0.35; }
-        }
-        .dab-ext-tool-root {
-          min-width: 0;
-          width: 100%;
-        }
-        .dab-ext-tool-row {
+        /* --- External Agent Tool Rows (1:1 parity with DSH ui-tool ToolRow) --- */
+        .dab-tool-root {
           display: flex;
-          align-items: center;
-          gap: 6px;
-          width: 100%;
+          flex-direction: column;
           min-width: 0;
-          padding: 0;
-          border: 0;
-          background: none;
-          color: var(--dsw-alias-label-tertiary, #6b7280);
-          font: inherit;
-          font-size: var(--dsh-content-font-size, 14px);
-          line-height: calc(24px + var(--dsh-content-font-delta, 0px));
-          text-align: left;
-          cursor: pointer;
-          transition: color 100ms ease;
         }
-        .dab-ext-tool-row:disabled {
-          cursor: default;
-        }
-        @media (hover: hover) {
-          .dab-ext-tool-row:hover:not(:disabled) {
-            color: var(--dsw-alias-label-secondary, #4b5563);
-          }
-        }
-        .dab-ext-tool-leading {
-          position: relative;
-          flex: none;
-          display: inline-flex;
-          align-items: center;
-          justify-content: center;
-          width: calc(16px + var(--dsh-content-font-delta, 0px));
-          height: calc(16px + var(--dsh-content-font-delta, 0px));
-          color: inherit;
-        }
-        .dab-ext-tool-leading[data-running="true"] {
-          animation: dab-tool-pulse 1.3s ease-in-out infinite;
-        }
-        .dab-ext-tool-title {
-          flex: none;
-          color: inherit;
+        .dab-sr-only {
+          position: absolute;
+          width: 1px;
+          height: 1px;
+          overflow: hidden;
+          clip: rect(0 0 0 0);
           white-space: nowrap;
         }
-        .dab-ext-tool-dot {
-          flex: none;
-          opacity: 0.65;
+        .dab-tool-leading {
+          flex-shrink: 0;
         }
-        .dab-ext-tool-summary {
+        .dab-tool-title {
+          font-weight: 400;
+        }
+        .dab-tool-sep {
+          flex: none;
+          width: 2px;
+          height: 2px;
+          border-radius: 50%;
+          corner-shape: round;
+          margin: 0 8px;
+          background: var(--dsw-alias-label-caption);
+        }
+        .dab-tool-summary {
           flex: 1 1 auto;
           min-width: 0;
           overflow: hidden;
           text-overflow: ellipsis;
           white-space: nowrap;
-          color: inherit;
+          font-size: var(--dsh-content-font-size-secondary, 13px);
+          line-height: calc(24px + var(--dsh-content-font-delta, 0px));
         }
-        .dab-ext-tool-summary[data-error="true"] {
-          color: var(--dsw-alias-state-error-primary, #dc2626);
+        .dab-tool-summary-error {
+          color: var(--dsw-alias-state-error-primary);
         }
-        .dab-ext-tool-exit {
-          flex: none;
-          font-size: 11px;
-          line-height: 1.4;
-          padding: 0 5px;
-          border-radius: 4px;
-          background: rgba(239, 68, 68, 0.1);
-          color: var(--dsw-alias-state-error-primary, #dc2626);
-          font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-        }
-        .dab-ext-tool-chevron {
-          flex: none;
-          opacity: 0;
-          transition: opacity 100ms ease, transform 120ms ease;
-        }
-        .dab-ext-tool-row:hover .dab-ext-tool-chevron,
-        .dab-ext-tool-row[data-open="true"] .dab-ext-tool-chevron {
-          opacity: 0.78;
-        }
-        .dab-ext-tool-row[data-open="true"] .dab-ext-tool-chevron {
-          transform: rotate(180deg);
-        }
-        .dab-ext-tool-card {
-          margin: 5px 0 8px 22px;
-          border-radius: var(--dsw-radius-md, 8px);
-          border: 1px solid var(--dsw-alias-border-l2, rgba(127, 127, 127, 0.2));
-          background: var(--dsw-alias-bg-layer-2, rgba(127, 127, 127, 0.04));
+        .dab-tool-file-link {
+          flex: 0 1 auto;
+          min-width: 0;
           overflow: hidden;
-          font-size: 12px;
+          text-overflow: ellipsis;
+          white-space: nowrap;
+          margin: 0;
+          padding: 0;
+          border: none;
+          background: none;
+          font: inherit;
+          text-align: left;
+          font-size: var(--dsh-content-font-size-secondary, 13px);
+          line-height: calc(24px + var(--dsh-content-font-delta, 0px));
+          color: inherit;
+          text-decoration: underline dotted;
+          text-decoration-color: currentColor;
+          text-decoration-thickness: 1px;
+          text-underline-offset: 3px;
+          cursor: pointer;
         }
-        .dab-ext-tool-section {
-          padding: 8px 10px;
+        .dab-tool-suffix {
+          flex: none;
+          margin-left: 4px;
+          white-space: nowrap;
+          font-size: var(--dsh-content-font-size-secondary, 13px);
+          line-height: calc(24px + var(--dsh-content-font-delta, 0px));
+        }
+        .dab-tool-diff-stat {
+          margin-left: 10px;
+          font-family: var(--ds-font-family-code);
+          font-size: calc(var(--dsh-content-font-size-secondary, 13px) - 2px);
+          transform: translateY(0.5px);
+        }
+        .dab-tool-row[aria-expanded='true'] .dab-tool-diff-added {
+          color: var(--dsw-alias-state-success-primary);
+        }
+        .dab-tool-row[aria-expanded='true'] .dab-tool-diff-removed {
+          color: var(--dsw-alias-state-error-primary);
+        }
+        @media (hover: hover) {
+          .dab-tool-row:hover .dab-tool-diff-added {
+            color: var(--dsw-alias-state-success-primary);
+          }
+          .dab-tool-row:hover .dab-tool-diff-removed {
+            color: var(--dsw-alias-state-error-primary);
+          }
+        }
+        .dab-tool-exit-badge {
+          flex: none;
+          margin-left: 8px;
+          gap: 5px;
+        }
+        .dab-tool-exit-dot {
+          flex: none;
+          width: 4px;
+          height: 4px;
+          border-radius: 50%;
+          corner-shape: round;
+          background: var(--dsw-alias-state-error-primary);
+        }
+        .dab-tool-body-wrap {
           display: flex;
           flex-direction: column;
-          gap: 4px;
         }
-        .dab-ext-tool-section + .dab-ext-tool-section {
-          border-top: 1px solid var(--dsw-alias-border-l2, rgba(127, 127, 127, 0.14));
+        .dab-tool-body-block {
+          margin: 4px 0 4px 4px;
         }
-        .dab-ext-tool-sec-label {
-          font-size: 11px;
+        .dab-tool-terminal-body {
+          --dsl-terminal-font: var(--dsw-font-markdown-code-block-small);
+          --dsl-terminal-line-height: 18px;
+          --dsl-terminal-output-max-height: 224px;
+          --dsl-terminal-command-whitespace: pre-wrap;
+          border: 0.5px solid var(--dsw-alias-border-l1);
+        }
+        .dab-tool-io-card {
+          display: flex;
+          flex-direction: column;
+          margin: 4px 0 4px 4px;
+          border: 0.5px solid var(--dsw-alias-border-l1);
+          border-radius: var(--dsw-radius-lg);
+          background: var(--dsw-alias-markdown-code-block);
+          font: var(--dsw-font-markdown-code-block-small);
+        }
+        .dab-tool-io-section {
+          display: grid;
+          grid-template-columns: max-content 1fr;
+          column-gap: 14px;
+          align-items: baseline;
+          padding: 12px 16px;
+          max-height: 150px;
+          overflow-y: auto;
+        }
+        .dab-tool-io-label {
+          position: sticky;
+          top: 0;
+          align-self: start;
+          color: var(--dsw-alias-label-caption);
+        }
+        .dab-tool-io-divider {
+          flex: none;
+          height: 0.5px;
+          background: var(--dsw-alias-border-l2);
+        }
+        .dab-tool-io-text {
+          min-width: 0;
+          white-space: pre-wrap;
+          word-break: break-word;
+          color: var(--dsw-alias-label-secondary);
+        }
+        .dab-tool-io-text[data-error] {
+          color: var(--dsw-alias-state-error-primary);
+        }
+
+        /* --- Turn-Tail ChangedFiles Card (1:1 parity with DSH ui-deliverables) --- */
+        .dab-cf-card {
+          --changes-fill: var(--dsw-alias-card-fill);
+          --changes-hover: var(--dsw-alias-card-fill-hover);
+          display: flex;
+          flex-direction: column;
+          min-width: 0;
+          margin-top: 4px;
+          overflow: hidden;
+          border: 0.5px solid var(--dsw-alias-border-l2);
+          border-radius: var(--dsw-radius-lg);
+          background: var(--dsw-alias-bg-layer-1);
+          color: var(--dsw-alias-label-primary);
+        }
+        .dab-cf-card[data-single='true'] {
+          border-color: var(--dsw-alias-border-l1);
+        }
+        .dab-cf-header {
+          display: flex;
+          align-items: center;
+          gap: 10px;
+          box-sizing: border-box;
+          width: 100%;
+          min-width: 0;
+          height: 60px;
+          margin: 0;
+          padding: 8px 10px;
+          border: 0;
+          background: var(--changes-fill);
+          color: inherit;
+          font: inherit;
+          text-align: left;
+          cursor: pointer;
+          transition: background-color 120ms ease;
+        }
+        .dab-cf-header:focus-visible {
+          background: var(--changes-hover);
+          outline: none;
+          box-shadow: inset 0 0 0 2px var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+        }
+        @media (hover: hover) {
+          .dab-cf-header:hover:not(:disabled) {
+            background: var(--changes-hover);
+          }
+        }
+        .dab-cf-tile {
+          display: grid;
+          flex: none;
+          place-items: center;
+          box-sizing: border-box;
+          width: 40px;
+          height: 40px;
+          border: 0.5px solid var(--dsw-alias-border-l1);
+          border-radius: 10px;
+          background: var(--dsw-alias-card-tile-fill);
+        }
+        .dab-cf-titles {
+          display: flex;
+          flex: 1;
+          flex-direction: column;
+          min-width: 0;
+        }
+        .dab-cf-title {
+          overflow: hidden;
+          font-size: 13px;
           font-weight: 500;
-          color: var(--dsw-alias-label-tertiary, #9ca3af);
+          line-height: 20px;
+          text-overflow: ellipsis;
+          white-space: nowrap;
+        }
+        .dab-cf-stat {
+          display: inline-flex;
+          font-size: 10px;
+          line-height: 16px;
+          color: var(--dsw-alias-label-tertiary);
+        }
+        .dab-cf-stat-counts {
+          display: inline-flex;
+          gap: 6px;
+          font-family: var(--ds-font-family-code);
+        }
+        .dab-cf-preview-hint {
+          display: none;
+        }
+        .dab-cf-header:focus-visible .dab-cf-stat-counts {
+          display: none;
+        }
+        .dab-cf-header:focus-visible .dab-cf-preview-hint {
+          display: inline;
+        }
+        @media (hover: hover) {
+          .dab-cf-header:hover .dab-cf-stat-counts {
+            display: none;
+          }
+          .dab-cf-header:hover .dab-cf-preview-hint {
+            display: inline;
+          }
+        }
+        .dab-cf-added {
+          color: var(--dsw-alias-state-success-primary);
+        }
+        .dab-cf-deleted {
+          color: var(--dsw-alias-state-error-primary);
+        }
+        .dab-cf-list {
+          margin: 0;
+          padding: 0;
+          list-style: none;
+          border-top: 0.5px solid var(--dsw-alias-border-l2);
+        }
+        .dab-cf-row {
           display: flex;
           align-items: center;
           justify-content: space-between;
-          gap: 8px;
-        }
-        .dab-ext-tool-pre {
+          gap: 10px;
+          box-sizing: border-box;
+          width: 100%;
+          min-width: 0;
+          min-height: 24px;
           margin: 0;
-          font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-          font-size: 12px;
-          line-height: 1.5;
-          white-space: pre-wrap;
-          word-break: break-word;
-          max-height: 260px;
-          overflow-y: auto;
-          color: var(--dsw-alias-label-primary, inherit);
+          padding: 7px 18px 7px 14px;
+          border: 0;
+          background: transparent;
+          color: var(--dsw-alias-label-tertiary);
+          cursor: pointer;
+          font-family: var(--ds-font-family-code);
+          font-size: 11px;
+          line-height: 18px;
+          text-align: left;
         }
-        .dab-ext-tool-pre[data-error="true"] {
-          color: var(--dsw-alias-state-error-primary, #dc2626);
+        .dab-cf-row:focus-visible {
+          background: var(--dsw-alias-interactive-bg-hover);
+          outline: none;
+          box-shadow: inset 0 0 0 2px var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+        }
+        @media (hover: hover) {
+          .dab-cf-row:hover:not(:disabled) {
+            background: var(--dsw-alias-interactive-bg-hover);
+          }
+        }
+        .dab-cf-path {
+          min-width: 0;
+          overflow: hidden;
+          font-family: var(--dsw-font-family);
+          font-size: 12px;
+          text-overflow: ellipsis;
+          white-space: nowrap;
+        }
+        .dab-cf-counts {
+          display: inline-flex;
+          flex: none;
+          gap: 6px;
+          white-space: nowrap;
+          color: var(--dsw-alias-label-tertiary);
+        }
+        .dab-cf-toggle {
+          display: inline-flex;
+          align-items: center;
+          justify-content: flex-start;
+          gap: 4px;
+          box-sizing: border-box;
+          width: 100%;
+          margin: 0;
+          padding: 10px 18px 10px 14px;
+          border: 0;
+          background: transparent;
+          color: var(--dsw-alias-label-tertiary);
+          cursor: pointer;
+          font: inherit;
+          font-size: 12px;
+          line-height: 18px;
+          text-align: left;
+        }
+        @media (hover: hover) {
+          .dab-cf-toggle:hover {
+            background: var(--dsw-alias-interactive-bg-hover);
+          }
+        }
+        .dab-cf-toggle svg {
+          flex: none;
+          width: 14px;
+          height: 14px;
+        }
+        @media (pointer: coarse) {
+          .dab-cf-row,
+          .dab-cf-toggle {
+            min-height: 44px;
+          }
+        }
+        .dab-cf-preview {
+          max-height: 100%;
+          overflow: hidden;
+        }
+        .dab-cf-preview-path {
+          flex: 1 1 auto;
+          min-width: 0;
+          overflow-x: auto;
+          overflow-y: hidden;
+          color: var(--dsw-alias-label-tertiary);
+          font-family: var(--ds-font-family-code);
+          font-size: 12px;
+          line-height: 20px;
+          white-space: nowrap;
+        }
+        .dab-cf-preview [data-diff-note='metadata'],
+        .dab-cf-preview [data-diff-hunk-header] {
+          display: none;
+        }
+
+        /* --- Shared FileDiff & Right Sidebar ReviewTab / RemoteFileTab --- */
+        .dab-diff-root {
+          --diff-empty-fill: color-mix(in srgb, var(--dsw-alias-interactive-bg-hover) 50%, transparent);
+          display: flex;
+          flex-direction: column;
+          box-sizing: border-box;
+          width: 100%;
+          min-height: 0;
+          color: var(--dsw-alias-label-primary);
+        }
+        .dab-review-root,
+        .dab-rfile-root {
+          display: flex;
+          flex-direction: column;
+          height: 100%;
+          min-height: 0;
+          color: var(--dsw-alias-label-primary);
+        }
+        .dab-diff-header,
+        .dab-rfile-header {
+          display: flex;
+          flex: 0 0 auto;
+          gap: 6px;
+          align-items: center;
+          box-sizing: border-box;
+          height: 38px;
+          padding: 0 6px 0 8px;
+          border-bottom: 0.5px solid var(--dsw-alias-border-l3);
+        }
+        .dab-rfile-header {
+          padding-left: 16px;
+        }
+        .dab-rfile-path {
+          flex: 1 1 auto;
+          min-width: 0;
+          margin-right: 8px;
+        }
+        .dab-rfile-host {
+          flex: none;
+          font-size: 11px;
+          color: var(--dsw-alias-label-tertiary);
+          white-space: nowrap;
+        }
+        .dab-sidebar-title-icon {
+          flex: none;
+        }
+        .dab-diff-status {
+          display: flex;
+          gap: 12px;
+          align-items: center;
+          margin: 0;
+          padding: 16px;
+          font-size: 13px;
+          color: var(--dsw-alias-label-secondary);
+        }
+        .dab-diff-body,
+        .dab-rfile-body {
+          display: flex;
+          flex: 1 1 auto;
+          flex-direction: column;
+          min-height: 0;
+          overflow: auto;
+          padding: 8px 0 16px;
+          font: var(--dsw-font-markdown-code-block);
+        }
+        .dab-diff-columns {
+          display: grid;
+          flex: 1 1 auto;
+          grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+          min-height: 0;
+        }
+        .dab-diff-column,
+        .dab-diff-body[data-review-view='unified']:not([data-review-wrap]),
+        .dab-rfile-body:not([data-rfile-wrap]) {
+          display: grid;
+          grid-template-columns: minmax(max-content, 100%);
+          align-content: start;
+        }
+        .dab-diff-column {
+          min-width: 0;
+          overflow-x: scroll;
+          overscroll-behavior: none;
+        }
+        .dab-diff-column + .dab-diff-column {
+          border-left: 0.5px solid var(--dsw-alias-border-l3);
+        }
+        .dab-diff-side-line {
+          display: grid;
+          grid-template-columns: 3.5em max-content;
+          box-sizing: border-box;
+          min-width: 100%;
+          width: max-content;
+          min-height: 22px;
+          line-height: 22px;
+          white-space: pre;
+        }
+        .dab-diff-note {
+          margin: 0;
+          padding: 4px 16px 8px;
+          font: var(--dsw-font-xs-13);
+          color: var(--dsw-alias-label-tertiary);
+        }
+        .dab-diff-hunk {
+          margin-bottom: 8px;
+        }
+        .dab-diff-hunk-header {
+          padding: 4px 16px;
+          color: var(--dsw-alias-label-tertiary);
+          white-space: pre;
+        }
+        .dab-diff-line {
+          display: grid;
+          grid-template-columns: 3.5em 3.5em 1.2em minmax(0, 1fr);
+          box-sizing: border-box;
+          min-height: 22px;
+          line-height: 22px;
+          white-space: pre;
+        }
+        .dab-rfile-line {
+          display: grid;
+          grid-template-columns: 4em minmax(0, 1fr);
+          box-sizing: border-box;
+          min-height: 22px;
+          line-height: 22px;
+          white-space: pre;
+        }
+        .dab-rfile-line-target {
+          background: var(--dsw-alias-interactive-bg-hover-accent);
+        }
+        .dab-diff-split-line {
+          display: grid;
+          grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+          min-height: 22px;
+          line-height: 22px;
+          white-space: pre;
+        }
+        .dab-diff-cell {
+          display: grid;
+          grid-template-columns: 3.5em minmax(0, 1fr);
+          box-sizing: border-box;
+          min-width: 0;
+        }
+        .dab-diff-cell + .dab-diff-cell {
+          border-left: 0.5px solid var(--dsw-alias-border-l3);
+        }
+        .dab-diff-number {
+          padding-right: 8px;
+          color: var(--dsw-alias-label-tertiary);
+          text-align: right;
+          user-select: none;
+        }
+        .dab-diff-sign {
+          text-align: center;
+          user-select: none;
+        }
+        .dab-diff-text {
+          padding-right: 16px;
+        }
+        .dab-diff-body[data-review-wrap] .dab-diff-line,
+        .dab-diff-body[data-review-wrap] .dab-diff-split-line,
+        .dab-rfile-body[data-rfile-wrap] .dab-rfile-line {
+          white-space: pre-wrap;
+        }
+        .dab-diff-body[data-review-wrap] .dab-diff-text,
+        .dab-rfile-body[data-rfile-wrap] .dab-diff-text {
+          overflow-wrap: anywhere;
+        }
+        .dab-diff-add {
+          --diff-gutter-fill: var(--dsw-alias-file-diff-added-gutter);
+          --diff-marker: var(--dsw-alias-file-diff-added-marker);
+          background: var(--dsw-alias-file-diff-added-bg);
+        }
+        .dab-diff-del {
+          --diff-gutter-fill: var(--dsw-alias-file-diff-deleted-gutter);
+          --diff-marker: var(--dsw-alias-file-diff-deleted-marker);
+          background: var(--dsw-alias-file-diff-deleted-bg);
+        }
+        .dab-diff-add .dab-diff-number,
+        .dab-diff-del .dab-diff-number {
+          background: var(--diff-gutter-fill);
+          color: var(--diff-marker);
+        }
+        .dab-diff-add .dab-diff-number:first-child,
+        .dab-diff-del .dab-diff-number:first-child {
+          box-shadow: inset 3px 0 0 var(--diff-marker);
+        }
+        .dab-diff-add .dab-diff-sign,
+        .dab-diff-del .dab-diff-sign {
+          color: var(--diff-marker);
+        }
+        .dab-diff-context .dab-diff-text {
+          color: var(--dsw-alias-label-secondary);
+        }
+        .dab-diff-empty {
+          background: var(--diff-empty-fill);
+        }
+        .dab-review-selector {
+          flex: 0 1 auto;
+          min-width: 0;
+        }
+        .dab-review-selector-label {
+          flex: 1 1 auto;
+          min-width: 0;
+          overflow: hidden;
+          font-size: 12px;
+          text-overflow: ellipsis;
+          white-space: nowrap;
+        }
+        .dab-review-selector-btn {
+          display: inline-flex;
+          gap: 4px;
+          align-items: center;
+          box-sizing: border-box;
+          max-width: 100%;
+          height: 28px;
+          padding: 0 6px 0 8px;
+          border: 0;
+          border-radius: var(--dsw-radius-sm);
+          background: transparent;
+          color: var(--dsw-alias-label-primary);
+          cursor: pointer;
+          font: inherit;
+          font-size: 12px;
+          line-height: 20px;
+        }
+        .dab-review-selector-btn[aria-expanded='true'] {
+          background: var(--dsw-alias-interactive-bg-hover);
+        }
+        @media (hover: hover) {
+          .dab-review-selector-btn:hover {
+            background: var(--dsw-alias-interactive-bg-hover);
+          }
+        }
+        .dab-review-selector-btn svg {
+          display: block;
+          flex: none;
+        }
+        .dab-review-menu-item {
+          display: flex;
+          gap: 12px;
+          align-items: center;
+          justify-content: space-between;
+          min-width: 0;
+        }
+        .dab-review-menu-path {
+          min-width: 0;
+          overflow: hidden;
+          line-height: 20px;
+          text-overflow: ellipsis;
+          white-space: nowrap;
+        }
+        .dab-review-menu-counts,
+        .dab-review-counts {
+          display: inline-flex;
+          flex: none;
+          gap: 6px;
+          align-items: center;
+          font-family: var(--ds-font-family-code);
+          font-size: 12px;
+          line-height: 20px;
+          color: var(--dsw-alias-label-tertiary);
+        }
+        .dab-review-counts {
+          min-width: 0;
+          margin-right: auto;
+        }
+        .dab-review-tools {
+          display: inline-flex;
+          flex: none;
+          gap: 2px;
+          align-items: center;
+          margin-left: auto;
+        }
+        .dab-review-tool {
+          display: inline-flex;
+          flex: none;
+          align-items: center;
+          justify-content: center;
+          width: 28px;
+          height: 28px;
+          padding: 6px;
+          border: 0;
+          border-radius: var(--dsw-radius-sm);
+          background: transparent;
+          color: var(--dsw-alias-label-secondary);
+          cursor: pointer;
+        }
+        .dab-review-tool svg {
+          width: 15px;
+          height: 15px;
+        }
+        @media (hover: hover) {
+          .dab-review-tool:hover:not(:disabled) {
+            color: var(--dsw-alias-label-primary);
+            background: var(--dsw-alias-interactive-bg-hover);
+          }
+        }
+        .dab-review-tool[aria-pressed='true'] .dab-review-compare-icon {
+          transform: rotate(90deg);
+        }
+        .dab-review-tool:disabled {
+          opacity: 0.45;
+          cursor: default;
         }
         .dab-mount-list {
           display: flex;
@@ -856,11 +1744,11 @@ window.__ModuleLoader__.load({
           gap: 0;
         }
         .dab-list-item {
-          padding: 8px 12px;
+          padding: 10px 14px;
         }
         .dab-list-item + .dab-list-item,
         .dab-mount-row + .dab-mount-row {
-          border-top: 1px solid var(--dsw-alias-border-l2);
+          border-top: 0.5px solid var(--dsw-alias-border-l2);
         }
         .dab-list-item > .dab-actions,
         .dab-list-item > .dab-row-left,
@@ -899,20 +1787,20 @@ window.__ModuleLoader__.load({
           width: auto;
           min-width: 0;
           max-width: min(34%, 240px);
-          padding: 4px 6px;
+          padding: 4px 8px;
         }
         .dab-engine-settings-row .dab-link-btn {
           margin-inline-start: auto;
           flex-shrink: 0;
         }
-        .dab-inline-form > .dab-input,
-        .dab-inline-form > .dab-field {
+        .dab-inline-form > .dab-field,
+        .dab-inline-form > .dab-input-grow {
           flex: 1 1 auto;
           min-width: 0;
         }
-        .dab-inline-form .dab-btn {
+        .dab-inline-form > button {
           flex-shrink: 0;
-          align-self: end;
+          align-self: flex-end;
         }
         .dab-toggle-label {
           display: inline-flex;
@@ -921,44 +1809,10 @@ window.__ModuleLoader__.load({
           cursor: pointer;
           user-select: none;
         }
-        .dab-toggle {
-          appearance: none;
-          box-sizing: border-box;
-          display: inline-grid;
-          align-items: center;
-          margin: 0;
-          width: 32px;
-          height: 18px;
-          flex: 0 0 32px;
-          border: 1px solid var(--dsw-alias-border-l2);
-          border-radius: 999px;
-          background: var(--dsw-alias-bg-layer-2);
-          cursor: pointer;
-        }
-        .dab-toggle::before {
-          content: '';
-          width: 12px;
-          height: 12px;
-          margin-inline-start: 2px;
-          border-radius: 50%;
-          background: var(--dsw-alias-label-secondary);
-        }
-        .dab-toggle:checked {
-          background: var(--dsw-alias-button-primary-fill, var(--dsw-alias-brand-primary));
-          border-color: transparent;
-        }
-        .dab-toggle:checked::before {
-          margin-inline-start: 16px;
-          background: var(--dsw-alias-label-primary-foreground);
-        }
-        .dab-toggle[aria-disabled="true"] {
-          opacity: 0.6;
-          cursor: default;
-        }
         .dab-advanced > summary,
         .dab-host-mounts > summary {
           cursor: pointer;
-          font-weight: 600;
+          font-weight: 500;
         }
         .dab-advanced > summary {
           line-height: 32px;
@@ -995,24 +1849,18 @@ window.__ModuleLoader__.load({
           overflow-wrap: anywhere;
         }
         .dab-warning {
-          color: var(--dsw-alias-state-warning-primary);
+          color: var(--dsw-alias-state-warn-label);
         }
-        .dab-oauth-box .dab-btn {
-          text-decoration: none;
-        }
-        .dab-toggle:focus-visible,
-        .dab-model-chip:focus-visible,
         .dab-host-mounts > summary:focus-visible,
         .dab-advanced > summary:focus-visible,
-        .dab-btn:focus-visible,
-        .dab-host-tab:focus-visible,
         .dab-crumb-btn:focus-visible,
         .dab-dir-name-btn:focus-visible,
-        .dab-modal-close:focus-visible,
         .dab-link-btn:focus-visible,
-        .dab-btw-dock-btn:focus-visible,
-        .dab-ext-tool-row:focus-visible {
-          outline: 2px solid var(--dsw-alias-brand-primary, #2563eb);
+        .dab-oauth-open-link:focus-visible,
+        .dab-oauth-link:focus-visible,
+        .dab-review-selector-btn:focus-visible,
+        .dab-review-tool:focus-visible {
+          outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
           outline-offset: 1px;
         }
       `;
@@ -1115,24 +1963,10 @@ window.__ModuleLoader__.load({
       }
 
       async function copyToClipboard(text) {
-        if (navigator.clipboard?.writeText) {
-          await navigator.clipboard.writeText(text);
-          return true;
-        }
-        const ta = document.createElement('textarea');
-        ta.value = text;
-        ta.style.position = 'fixed';
-        ta.style.opacity = '0';
-        const focused = document.activeElement;
-        document.body.appendChild(ta);
-        ta.select();
-        try {
-          if (!document.execCommand('copy')) throw localizedError('common.copyFailed');
-          return true;
-        } finally {
-          ta.remove();
-          focused?.focus?.();
-        }
+        const { writeClipboard } = require('@deepseek-ai/dsh-client-ui-primitives');
+        const ok = await writeClipboard(text);
+        if (!ok) throw localizedError('common.copyFailed');
+        return true;
       }
 
       function buildPosixCrumbs(posixPath) {
@@ -1435,6 +2269,58 @@ window.__ModuleLoader__.load({
         'tool.cat.job': '后台任务',
         'tool.cat.ask': '向用户提问',
         'tool.exit': '退出码 {code}',
+        'terminal.commandLine': '命令第 {line} 行',
+        'terminal.signal': '信号 {signal}',
+        'terminal.noExitCode': '无退出码',
+        'terminal.noOutput': '无输出',
+        'changes.title': '已编辑 {count} 个文件',
+        'changes.singleTitle': '已编辑 {name}',
+        'changes.added': '+{count}',
+        'changes.deleted': '-{count}',
+        'changes.preview': '在侧边栏预览',
+        'changes.openReview': '在侧边栏查看本轮改动',
+        'changes.viewDiff': '查看 {name} 的改动',
+        'changes.all': '全部 {count} 个文件',
+        'changes.expandAria': '展开全部 {count} 个改动文件',
+        'changes.collapse': '收起',
+        'changes.collapseAria': '收起改动文件列表',
+        'review.title': '第 {turn} 轮改动',
+        'review.selectFile': '选择要查看的文件',
+        'review.split': '切换为左右对比',
+        'review.unified': '切换为单栏对比',
+        'review.splitAria': '左右对比',
+        'review.wrap': '开启自动换行',
+        'review.nowrap': '关闭自动换行',
+        'review.wrapAria': '自动换行',
+        'review.openFile': '在侧边栏打开整个文件',
+        'review.openFileAria': '在侧边栏打开 {name}',
+        'diff.missing': '这轮改动的内容已不可用',
+        'diff.created': '本轮新建的文件',
+        'diff.deleted': '本轮删除的文件',
+        'diff.unchanged': '两侧内容相同',
+        'diff.truncated': '仅显示部分改动。',
+        'diff.truncatedCount': '只显示前 {count} 行',
+        'code.label': '代码',
+        'code.wrap': '自动换行',
+        'code.unwrap': '取消自动换行',
+        'code.collapseAria': '收起代码行',
+        'code.expand': '展开 {hidden} 行',
+        'code.expandAria': '展开隐藏的 {hidden} 行代码',
+        'code.window': '显示 {shown} 行，共 {total} 行',
+        'preview.title': '文件预览',
+        'preview.copyPath': '复制路径',
+        'preview.retry': '重试',
+        'preview.loading': '正在读取文件…',
+        'preview.binary': '二进制文件无法预览。',
+        'preview.truncated': '仅显示文件开头的内容。',
+        'preview.empty': '文件为空。',
+        'preview.lineUnavailable': '预览中没有第 {line} 行。',
+        'preview.error.origin': '远程文件请求来自未经信任的来源。',
+        'preview.error.request': '文件路径或行号无效。',
+        'preview.error.workspace': '当前会话的工作区不可用。',
+        'preview.error.outside': '文件位于工作区之外。',
+        'preview.error.missing': '找不到可预览的文件。',
+        'preview.error.read': '无法读取文件。',
         'tool.action.spawn': '启动子代理',
         'tool.action.wait': '等待子代理完成',
         'tool.action.message': '向子代理发消息',
@@ -1706,6 +2592,58 @@ window.__ModuleLoader__.load({
         'tool.cat.job': 'Background job',
         'tool.cat.ask': 'Ask user',
         'tool.exit': 'Exit {code}',
+        'terminal.commandLine': 'Command line {line}',
+        'terminal.signal': 'Signal {signal}',
+        'terminal.noExitCode': 'No exit code',
+        'terminal.noOutput': 'No output',
+        'changes.title': 'Edited {count} files',
+        'changes.singleTitle': 'Edited {name}',
+        'changes.added': '+{count}',
+        'changes.deleted': '-{count}',
+        'changes.preview': 'Preview in sidebar',
+        'changes.openReview': 'Review this turn\'s changes in the sidebar',
+        'changes.viewDiff': 'View changes to {name}',
+        'changes.all': 'All {count} files',
+        'changes.expandAria': 'Show all {count} changed files',
+        'changes.collapse': 'Collapse',
+        'changes.collapseAria': 'Collapse changed files',
+        'review.title': 'Review · turn {turn}',
+        'review.selectFile': 'Choose the file to review',
+        'review.split': 'Switch to split view',
+        'review.unified': 'Switch to unified view',
+        'review.splitAria': 'Split view',
+        'review.wrap': 'Enable line wrap',
+        'review.nowrap': 'Disable line wrap',
+        'review.wrapAria': 'Line wrap',
+        'review.openFile': 'Open the whole file in the sidebar',
+        'review.openFileAria': 'Open {name} in sidebar',
+        'diff.missing': 'The contents of this turn\'s changes are no longer available',
+        'diff.created': 'Created in this turn',
+        'diff.deleted': 'Deleted in this turn',
+        'diff.unchanged': 'Both sides hold the same lines',
+        'diff.truncated': 'Showing part of the diff.',
+        'diff.truncatedCount': 'Showing the first {count} lines',
+        'code.label': 'Code',
+        'code.wrap': 'Wrap lines',
+        'code.unwrap': 'Unwrap lines',
+        'code.collapseAria': 'Collapse code lines',
+        'code.expand': 'Show {hidden} more lines',
+        'code.expandAria': 'Show {hidden} hidden code lines',
+        'code.window': 'Showing {shown} of {total} lines',
+        'preview.title': 'File preview',
+        'preview.copyPath': 'Copy path',
+        'preview.retry': 'Retry',
+        'preview.loading': 'Reading file...',
+        'preview.binary': 'Binary file preview is unavailable.',
+        'preview.truncated': 'Showing the beginning of the file.',
+        'preview.empty': 'This file is empty.',
+        'preview.lineUnavailable': 'Line {line} is outside this preview.',
+        'preview.error.origin': 'The remote file request came from an untrusted origin.',
+        'preview.error.request': 'The file path or line number is invalid.',
+        'preview.error.workspace': 'This session has no available workspace.',
+        'preview.error.outside': 'This file is outside the workspace.',
+        'preview.error.missing': 'No previewable file was found.',
+        'preview.error.read': 'Could not read the file.',
         'tool.action.spawn': 'Start child conversation',
         'tool.action.wait': 'Wait for child conversation',
         'tool.action.message': 'Message child conversation',
@@ -1894,13 +2832,9 @@ window.__ModuleLoader__.load({
 
     // --- module: ./icons.cjs ---
     __modules["./icons.cjs"] = function (require, module, exports) {
-      "use strict";
+      'use strict';
 
-      const jsx = require("react/jsx-runtime");
-      let UiPrimitives = null;
-      try {
-        UiPrimitives = require("@deepseek-ai/dsh-client-ui-primitives");
-      } catch {}
+      const jsx = require('react/jsx-runtime');
 
       function ExternalAgentIcon({ size = 16 }) {
         return jsx.jsxs('svg', {
@@ -2002,24 +2936,6 @@ window.__ModuleLoader__.load({
         });
       }
 
-      function FolderOutlineIcon({ size = 15, className = 'dab-dir-icon' }) {
-        return jsx.jsx('svg', {
-          width: size,
-          height: size,
-          viewBox: '0 0 16 16',
-          fill: 'none',
-          stroke: 'currentColor',
-          strokeWidth: 1.35,
-          strokeLinecap: 'round',
-          strokeLinejoin: 'round',
-          className,
-          'aria-hidden': 'true',
-          children: jsx.jsx('path', {
-            d: 'M2 4.25A1.25 1.25 0 0 1 3.25 3h3.05c.36 0 .7.16.93.44l.78.96c.14.17.35.27.57.27h4.17A1.25 1.25 0 0 1 14 5.92v5.83A1.25 1.25 0 0 1 12.75 13h-9.5A1.25 1.25 0 0 1 2 11.75V4.25Z',
-          }),
-        });
-      }
-
       function DriveOutlineIcon({ size = 15, className = 'dab-dir-icon' }) {
         return jsx.jsxs('svg', {
           width: size,
@@ -2040,262 +2956,11 @@ window.__ModuleLoader__.load({
         });
       }
 
-      function NativePickerIcon({ size = 13.5 }) {
-        return jsx.jsxs('svg', {
-          width: size,
-          height: size,
-          viewBox: '0 0 16 16',
-          fill: 'none',
-          stroke: 'currentColor',
-          strokeWidth: 1.35,
-          strokeLinecap: 'round',
-          strokeLinejoin: 'round',
-          'aria-hidden': 'true',
-          style: { flexShrink: 0 },
-          children: [
-            jsx.jsx('path', { d: 'M2 4.25A1.25 1.25 0 0 1 3.25 3h2.9c.34 0 .66.15.88.4l.72.85c.14.16.34.25.55.25h4.45A1.25 1.25 0 0 1 14 5.75V7' }),
-            jsx.jsx('path', { d: 'M2 4.25v7.5A1.25 1.25 0 0 0 3.25 13h9.5A1.25 1.25 0 0 0 14 11.75l.65-3.9A.75.75 0 0 0 13.91 7H4.1a1 1 0 0 0-.98.8L2 12.2' }),
-          ],
-        });
-      }
-
-      function CloseIcon({ size = 14 }) {
-        return jsx.jsxs('svg', {
-          width: size,
-          height: size,
-          viewBox: '0 0 16 16',
-          fill: 'none',
-          stroke: 'currentColor',
-          strokeWidth: 1.5,
-          strokeLinecap: 'round',
-          'aria-hidden': 'true',
-          children: [
-            jsx.jsx('line', { x1: 4, y1: 4, x2: 12, y2: 12 }),
-            jsx.jsx('line', { x1: 12, y1: 4, x2: 4, y2: 12 }),
-          ],
-        });
-      }
-
-      function PlusIcon({ size = 12.5 }) {
-        return jsx.jsxs('svg', {
-          width: size,
-          height: size,
-          viewBox: '0 0 16 16',
-          fill: 'none',
-          stroke: 'currentColor',
-          strokeWidth: 1.6,
-          strokeLinecap: 'round',
-          'aria-hidden': 'true',
-          style: { flexShrink: 0 },
-          children: [
-            jsx.jsx('line', { x1: 8, y1: 3, x2: 8, y2: 13 }),
-            jsx.jsx('line', { x1: 3, y1: 8, x2: 13, y2: 8 }),
-          ],
-        });
-      }
-
-      function CheckCircleIcon({ size = 14 }) {
-        return jsx.jsxs('svg', {
-          width: size,
-          height: size,
-          viewBox: '0 0 16 16',
-          fill: 'none',
-          stroke: 'currentColor',
-          strokeWidth: 1.45,
-          strokeLinecap: 'round',
-          strokeLinejoin: 'round',
-          'aria-hidden': 'true',
-          style: { flexShrink: 0 },
-          children: [
-            jsx.jsx('circle', { cx: 8, cy: 8, r: 6 }),
-            jsx.jsx('polyline', { points: '5.5,8.2 7.2,9.9 10.6,6.4' }),
-          ],
-        });
-      }
-
-      function XCircleIcon({ size = 14 }) {
-        return jsx.jsxs('svg', {
-          width: size,
-          height: size,
-          viewBox: '0 0 16 16',
-          fill: 'none',
-          stroke: 'currentColor',
-          strokeWidth: 1.45,
-          strokeLinecap: 'round',
-          'aria-hidden': 'true',
-          style: { flexShrink: 0 },
-          children: [
-            jsx.jsx('circle', { cx: 8, cy: 8, r: 6 }),
-            jsx.jsx('line', { x1: 5.8, y1: 5.8, x2: 10.2, y2: 10.2 }),
-            jsx.jsx('line', { x1: 10.2, y1: 5.8, x2: 5.8, y2: 10.2 }),
-          ],
-        });
-      }
-
-      function CopyOutlineIcon({ size = 14 }) {
-        return jsx.jsxs('svg', {
-          width: size,
-          height: size,
-          viewBox: '0 0 16 16',
-          fill: 'none',
-          stroke: 'currentColor',
-          strokeWidth: 1.4,
-          strokeLinecap: 'round',
-          strokeLinejoin: 'round',
-          'aria-hidden': 'true',
-          children: [
-            jsx.jsx('rect', { x: 5.5, y: 5.5, width: 8, height: 8, rx: 1.5 }),
-            jsx.jsx('path', { d: 'M3.5 10.5h-.25A1.25 1.25 0 0 1 2 9.25v-6A1.25 1.25 0 0 1 3.25 2h6A1.25 1.25 0 0 1 10.5 3.25v.25' }),
-          ],
-        });
-      }
-
-      function ExternalToolCategoryIcon({ category, size = 14 }) {
-        const common = {
-          width: size,
-          height: size,
-          viewBox: '0 0 16 16',
-          fill: 'none',
-          stroke: 'currentColor',
-          strokeWidth: 1.4,
-          strokeLinecap: 'round',
-          strokeLinejoin: 'round',
-          'aria-hidden': 'true',
-        };
-
-        if (category === 'command') {
-          return jsx.jsxs('svg', {
-            ...common,
-            children: [
-              jsx.jsx('polyline', { points: '3,5.25 6.75,8.25 3,11.25' }),
-              jsx.jsx('line', { x1: 8, y1: 11.25, x2: 13, y2: 11.25 }),
-            ],
-          });
-        }
-
-        if (category === 'read') {
-          return jsx.jsxs('svg', {
-            ...common,
-            children: [
-              jsx.jsx('path', { d: 'M3.5 2.25h6l3 3v8.5a1 1 0 0 1-1 1h-8a1 1 0 0 1-1-1v-10.5a1 1 0 0 1 1-1Z' }),
-              jsx.jsx('polyline', { points: '9.5,2.25 9.5,5.25 12.5,5.25' }),
-              jsx.jsx('line', { x1: 5.5, y1: 8.25, x2: 10.5, y2: 8.25 }),
-              jsx.jsx('line', { x1: 5.5, y1: 11, x2: 9, y2: 11 }),
-            ],
-          });
-        }
-
-        if (category === 'edit') {
-          const NativeEdit = UiPrimitives?.IconEditOutlineRegular;
-          if (NativeEdit) return jsx.jsx(NativeEdit, { size });
-          return jsx.jsxs('svg', {
-            ...common,
-            children: [
-              jsx.jsx('path', { d: 'M11.2 2.5a1.5 1.5 0 0 1 2.12 2.12L6 11.95l-3 .75.75-3L11.2 2.5Z' }),
-              jsx.jsx('line', { x1: 9.5, y1: 4.2, x2: 11.6, y2: 6.3 }),
-            ],
-          });
-        }
-
-        if (category === 'write') {
-          return jsx.jsxs('svg', {
-            ...common,
-            children: [
-              jsx.jsx('path', { d: 'M3.5 2.25h6l3 3v8.5a1 1 0 0 1-1 1h-8a1 1 0 0 1-1-1v-10.5a1 1 0 0 1 1-1Z' }),
-              jsx.jsx('line', { x1: 8, y1: 7.25, x2: 8, y2: 11.75 }),
-              jsx.jsx('line', { x1: 5.75, y1: 9.5, x2: 10.25, y2: 9.5 }),
-            ],
-          });
-        }
-
-        if (category === 'search') {
-          return jsx.jsxs('svg', {
-            ...common,
-            children: [
-              jsx.jsx('circle', { cx: 7.25, cy: 7.25, r: 4.5 }),
-              jsx.jsx('line', { x1: 10.6, y1: 10.6, x2: 13.75, y2: 13.75 }),
-            ],
-          });
-        }
-
-        if (category === 'glob') {
-          return jsx.jsx(FolderOutlineIcon, { size, className: '' });
-        }
-
-        if (category === 'web') {
-          return jsx.jsxs('svg', {
-            ...common,
-            children: [
-              jsx.jsx('circle', { cx: 8, cy: 8, r: 5.75 }),
-              jsx.jsx('ellipse', { cx: 8, cy: 8, rx: 2.6, ry: 5.75 }),
-              jsx.jsx('line', { x1: 2.35, y1: 8, x2: 13.65, y2: 8 }),
-            ],
-          });
-        }
-
-        if (category === 'subagent') {
-          return jsx.jsxs('svg', {
-            ...common,
-            children: [
-              jsx.jsx('circle', { cx: 4.25, cy: 3.75, r: 1.5 }),
-              jsx.jsx('circle', { cx: 4.25, cy: 12.25, r: 1.5 }),
-              jsx.jsx('circle', { cx: 11.75, cy: 10, r: 1.5 }),
-              jsx.jsx('line', { x1: 4.25, y1: 5.25, x2: 4.25, y2: 10.75 }),
-              jsx.jsx('path', { d: 'M4.25 6.5c0 2 2 3.5 6 3.5' }),
-            ],
-          });
-        }
-
-        if (category === 'mcp') {
-          return jsx.jsxs('svg', {
-            ...common,
-            children: [
-              jsx.jsx('rect', { x: 2.25, y: 2.25, width: 4.75, height: 4.75, rx: 1 }),
-              jsx.jsx('rect', { x: 9, y: 2.25, width: 4.75, height: 4.75, rx: 1 }),
-              jsx.jsx('rect', { x: 2.25, y: 9, width: 4.75, height: 4.75, rx: 1 }),
-              jsx.jsx('rect', { x: 9, y: 9, width: 4.75, height: 4.75, rx: 1 }),
-            ],
-          });
-        }
-
-        return jsx.jsxs('svg', {
-          ...common,
-          children: [
-            jsx.jsx('path', { d: 'M10.4 3.1a3 3 0 0 0-3.6 3.9L3.1 10.7a1.5 1.5 0 0 0 2.1 2.1l3.7-3.7a3 3 0 0 0 3.9-3.6l-1.7 1.7-2.4-.7-.7-2.4 1.7-1.7Z' }),
-          ],
-        });
-      }
-
-      function ChevronDownTiny({ size = 13 }) {
-        return jsx.jsx('svg', {
-          width: size,
-          height: size,
-          viewBox: '0 0 16 16',
-          fill: 'none',
-          stroke: 'currentColor',
-          strokeWidth: 1.5,
-          strokeLinecap: 'round',
-          strokeLinejoin: 'round',
-          className: 'dab-ext-tool-chevron',
-          'aria-hidden': 'true',
-          children: jsx.jsx('polyline', { points: '4,6 8,10 12,6' }),
-        });
-      }
-
       module.exports = {
         ExternalAgentIcon,
         classifyOsPlatform,
         OsIcon,
-        FolderOutlineIcon,
         DriveOutlineIcon,
-        NativePickerIcon,
-        CloseIcon,
-        PlusIcon,
-        CheckCircleIcon,
-        XCircleIcon,
-        CopyOutlineIcon,
-        ExternalToolCategoryIcon,
-        ChevronDownTiny,
       };
     };
 
@@ -2303,11 +2968,19 @@ window.__ModuleLoader__.load({
     __modules["./hosts-ui.cjs"] = function (require, module, exports) {
       "use strict";
 
-      const React = require("react");
-      const jsx = require("react/jsx-runtime");
+      const React = require('react');
+      const jsx = require('react/jsx-runtime');
       const { useState, useMemo } = React;
-      const { copyToClipboard, splitProxyAndExtraEnv, mergeProxyAndExtraEnv } = require("./api.cjs");
-      const { classifyOsPlatform, OsIcon, CheckCircleIcon, XCircleIcon } = require("./icons.cjs");
+      const {
+        Button,
+        Checkbox,
+        IconCheckCircleOutlineRegular,
+        IconCloseCircleFillRegular,
+        Input,
+        Tag,
+      } = require('@deepseek-ai/dsh-client-ui-primitives');
+      const { copyToClipboard, splitProxyAndExtraEnv, mergeProxyAndExtraEnv } = require('./api.cjs');
+      const { classifyOsPlatform, OsIcon } = require('./icons.cjs');
 
       const { HostMountsInline } = require('./mounts-section.cjs');
       const { useBridgeI18n } = require('./i18n.cjs');
@@ -2375,16 +3048,16 @@ window.__ModuleLoader__.load({
                 jsx.jsxs('div', {
                   className: 'dab-actions',
                   children: [
-                    jsx.jsx('button', {
-                      type: 'button',
-                      className: 'dab-btn dab-btn-sm',
+                    jsx.jsx(Button, {
+                      size: 'sm',
+                      variant: 'outline',
                       disabled: Boolean(busyKey),
                       onClick: onRefreshSsh,
                       children: t('host.rescan'),
                     }),
-                    jsx.jsx('button', {
-                      type: 'button',
-                      className: 'dab-btn dab-btn-sm',
+                    jsx.jsx(Button, {
+                      size: 'sm',
+                      variant: 'outline',
                       disabled: Boolean(busyKey),
                       onClick: onCancel,
                       children: t('common.close'),
@@ -2401,8 +3074,7 @@ window.__ModuleLoader__.load({
                   className: 'dab-field',
                   children: [
                     jsx.jsx('span', { className: 'dab-label', children: t('host.filter') }),
-                    jsx.jsx('input', {
-                      className: 'dab-input',
+                    jsx.jsx(Input, {
                       value: query,
                       onChange: (e) => setQuery(e.target.value),
                       placeholder: t('host.filterPlaceholder'),
@@ -2413,8 +3085,8 @@ window.__ModuleLoader__.load({
                   className: 'dab-field',
                   children: [
                     jsx.jsx('span', { className: 'dab-label', children: t('host.remoteProxy') }),
-                    jsx.jsx('input', {
-                      className: 'dab-input dab-mono',
+                    jsx.jsx(Input, {
+                      className: 'dab-mono',
                       value: proxyUrl,
                       onChange: (e) => setProxyUrl(e.target.value),
                       placeholder: t('host.proxyPlaceholder'),
@@ -2448,8 +3120,8 @@ window.__ModuleLoader__.load({
                                 className: 'dab-row-left',
                                 children: [
                                   jsx.jsx('span', { style: { fontWeight: 600 }, children: h.alias }),
-                                  h.proxyJump && jsx.jsx('span', { className: 'dab-badge', children: t('host.jumpHost', { host: h.proxyJump }) }),
-                                  h.isGitHost && jsx.jsx('span', { className: 'dab-badge', children: 'Git' }),
+                                  h.proxyJump && jsx.jsx(Tag, { tone: 'neutral', children: t('host.jumpHost', { host: h.proxyJump }) }),
+                                  h.isGitHost && jsx.jsx(Tag, { tone: 'neutral', children: 'Git' }),
                                 ],
                               }),
                               jsx.jsx('span', {
@@ -2459,10 +3131,10 @@ window.__ModuleLoader__.load({
                             ],
                           }),
                           h.alreadyAdded
-                            ? jsx.jsx('span', { className: 'dab-badge dab-badge-ok', children: t('host.added') })
-                            : jsx.jsx('button', {
-                                type: 'button',
-                                className: 'dab-btn dab-btn-sm dab-btn-primary',
+                            ? jsx.jsx(Tag, { tone: 'success', children: t('host.added') })
+                            : jsx.jsx(Button, {
+                                size: 'sm',
+                                variant: 'primary',
                                 disabled: Boolean(busyKey),
                                 onClick: () => onQuickAdd({
                                   type: 'ssh',
@@ -2508,8 +3180,8 @@ window.__ModuleLoader__.load({
                       className: 'dab-field',
                       children: [
                         jsx.jsx('span', { className: 'dab-label', children: t('host.target') }),
-                        jsx.jsx('input', {
-                          className: 'dab-input dab-mono',
+                        jsx.jsx(Input, {
+                          className: 'dab-mono',
                           required: true,
                           value: manualTarget,
                           onChange: (e) => setManualTarget(e.target.value),
@@ -2521,8 +3193,7 @@ window.__ModuleLoader__.load({
                       className: 'dab-field',
                       children: [
                         jsx.jsx('span', { className: 'dab-label', children: t('host.optionalName') }),
-                        jsx.jsx('input', {
-                          className: 'dab-input',
+                        jsx.jsx(Input, {
                           value: manualName,
                           onChange: (e) => setManualName(e.target.value),
                           placeholder: t('host.useTargetName'),
@@ -2544,8 +3215,8 @@ window.__ModuleLoader__.load({
                       className: 'dab-field',
                       children: [
                         jsx.jsx('span', { className: 'dab-label', children: t('host.agCli') }),
-                        jsx.jsx('input', {
-                          className: 'dab-input dab-mono',
+                        jsx.jsx(Input, {
+                          className: 'dab-mono',
                           value: cliPath,
                           onChange: (e) => setCliPath(e.target.value),
                           placeholder: t('host.autoDetect'),
@@ -2556,8 +3227,8 @@ window.__ModuleLoader__.load({
                       className: 'dab-field',
                       children: [
                         jsx.jsx('span', { className: 'dab-label', children: t('host.remoteLoginDir') }),
-                        jsx.jsx('input', {
-                          className: 'dab-input dab-mono',
+                        jsx.jsx(Input, {
+                          className: 'dab-mono',
                           value: remoteAuthDir,
                           onChange: (e) => setRemoteAuthDir(e.target.value),
                           placeholder: t('host.useSeparateDir'),
@@ -2568,9 +3239,10 @@ window.__ModuleLoader__.load({
                 }),
                 jsx.jsx('div', {
                   className: 'dab-actions',
-                  children: jsx.jsx('button', {
+                  children: jsx.jsx(Button, {
                     type: 'submit',
-                    className: 'dab-btn dab-btn-primary',
+                    size: 'sm',
+                    variant: 'primary',
                     disabled: Boolean(busyKey) || !manualTarget.trim(),
                     children: t('host.addAndProbe'),
                   }),
@@ -2659,8 +3331,7 @@ window.__ModuleLoader__.load({
                   className: 'dab-field',
                   children: [
                     jsx.jsx('span', { className: 'dab-label', children: t('host.name') }),
-                    jsx.jsx('input', {
-                      className: 'dab-input',
+                    jsx.jsx(Input, {
                       value: name,
                       onChange: (e) => setName(e.target.value),
                       placeholder: isLocal ? t('common.local') : t('host.namePlaceholder'),
@@ -2671,8 +3342,8 @@ window.__ModuleLoader__.load({
                   className: 'dab-field',
                   children: [
                     jsx.jsx('span', { className: 'dab-label', children: t('host.target') }),
-                    jsx.jsx('input', {
-                      className: 'dab-input dab-mono',
+                    jsx.jsx(Input, {
+                      className: 'dab-mono',
                       required: true,
                       value: sshTarget,
                       onChange: (e) => setSshTarget(e.target.value),
@@ -2699,8 +3370,8 @@ window.__ModuleLoader__.load({
                   className: 'dab-field',
                   children: [
                     jsx.jsx('span', { className: 'dab-label', children: t('host.proxy') }),
-                    jsx.jsx('input', {
-                      className: 'dab-input dab-mono',
+                    jsx.jsx(Input, {
+                      className: 'dab-mono',
                       value: proxyUrl,
                       onChange: (e) => setProxyUrl(e.target.value),
                       placeholder: t('host.proxyPlaceholder'),
@@ -2729,8 +3400,8 @@ window.__ModuleLoader__.load({
                       className: 'dab-field',
                       children: [
                         jsx.jsx('span', { className: 'dab-label', children: t('host.localAgCli') }),
-                        jsx.jsx('input', {
-                          className: 'dab-input dab-mono',
+                        jsx.jsx(Input, {
+                          className: 'dab-mono',
                           value: cliPath,
                           onChange: (e) => setCliPath(e.target.value),
                           placeholder: t('host.autoDetect'),
@@ -2741,8 +3412,8 @@ window.__ModuleLoader__.load({
                       className: 'dab-field',
                       children: [
                         jsx.jsx('span', { className: 'dab-label', children: t('host.cxCli') }),
-                        jsx.jsx('input', {
-                          className: 'dab-input dab-mono',
+                        jsx.jsx(Input, {
+                          className: 'dab-mono',
                           value: codexCliPath,
                           onChange: (e) => setCodexCliPath(e.target.value),
                           placeholder: t('host.autoDetect'),
@@ -2753,8 +3424,8 @@ window.__ModuleLoader__.load({
                       className: 'dab-field',
                       children: [
                         jsx.jsx('span', { className: 'dab-label', children: t('host.noProxy') }),
-                        jsx.jsx('input', {
-                          className: 'dab-input dab-mono',
+                        jsx.jsx(Input, {
+                          className: 'dab-mono',
                           value: noProxy,
                           onChange: (e) => setNoProxy(e.target.value),
                           placeholder: 'localhost,127.0.0.1,::1',
@@ -2768,8 +3439,8 @@ window.__ModuleLoader__.load({
                           className: 'dab-label',
                           children: t('host.agLoginDir'),
                         }),
-                        jsx.jsx('input', {
-                          className: 'dab-input dab-mono',
+                        jsx.jsx(Input, {
+                          className: 'dab-mono',
                           value: agAuthDir,
                           onChange: (e) => setAgAuthDir(e.target.value),
                           placeholder: isLocal
@@ -2785,8 +3456,8 @@ window.__ModuleLoader__.load({
                           className: 'dab-label',
                           children: t('host.cxLoginDir'),
                         }),
-                        jsx.jsx('input', {
-                          className: 'dab-input dab-mono',
+                        jsx.jsx(Input, {
+                          className: 'dab-mono',
                           value: cxAuthDir,
                           onChange: (e) => setCxAuthDir(e.target.value),
                           placeholder: isLocal
@@ -2797,17 +3468,10 @@ window.__ModuleLoader__.load({
                     }),
                   ],
                 }),
-                isLocal && authDirsChanged && jsx.jsxs('label', {
-                  className: 'dab-switch',
-                  style: { fontSize: '12px' },
-                  children: [
-                    jsx.jsx('input', {
-                      type: 'checkbox',
-                      checked: migrateDirs,
-                      onChange: (e) => setMigrateDirs(e.target.checked),
-                    }),
-                    jsx.jsx('span', { children: t('settings.copyStorage') }),
-                  ],
+                isLocal && authDirsChanged && jsx.jsx(Checkbox, {
+                  checked: migrateDirs,
+                  label: t('settings.copyStorage'),
+                  onChange: setMigrateDirs,
                 }),
                 jsx.jsxs('label', {
                   className: 'dab-field',
@@ -2827,15 +3491,16 @@ window.__ModuleLoader__.load({
             jsx.jsxs('div', {
               className: 'dab-actions',
               children: [
-                jsx.jsx('button', {
+                jsx.jsx(Button, {
                   type: 'submit',
-                  className: 'dab-btn dab-btn-primary',
+                  size: 'sm',
+                  variant: 'primary',
                   disabled: busy,
                   children: t('common.save'),
                 }),
-                jsx.jsx('button', {
-                  type: 'button',
-                  className: 'dab-btn',
+                jsx.jsx(Button, {
+                  size: 'sm',
+                  variant: 'outline',
                   disabled: busy,
                   onClick: onCancel,
                   children: t('common.cancel'),
@@ -2850,9 +3515,14 @@ window.__ModuleLoader__.load({
       const ENGINES = { antigravity: 'Antigravity', codex: 'Codex' };
 
       function hostButton(label, onClick, { tone = '', ...props } = {}) {
-        return h('button', {
-          type: 'button', className: 'dab-btn dab-btn-sm' + (tone ? ' dab-btn-' + tone : ''),
-          children: label, onClick, ...props,
+        return h(Button, {
+          type: 'button',
+          size: 'sm',
+          variant: tone === 'primary' ? 'primary' : 'outline',
+          className: tone === 'danger' ? 'dab-btn-danger' : undefined,
+          children: label,
+          onClick,
+          ...props,
         });
       }
 
@@ -2881,7 +3551,7 @@ window.__ModuleLoader__.load({
               children: [
                 device && h('code', { className: 'dab-device-code', 'data-codex-user-code': '1', children: flow.userCode }),
                 h('a', {
-                  className: 'dab-btn dab-btn-sm', href: url, target: '_blank', rel: 'noopener noreferrer',
+                  className: 'dab-oauth-open-link', href: url, target: '_blank', rel: 'noopener noreferrer',
                   children: t('auth.openPage'),
                 }),
                 hostButton(t(device ? 'auth.copyCode' : 'auth.copyLink'), copy),
@@ -2903,8 +3573,8 @@ window.__ModuleLoader__.load({
                 if (!busy && code.trim()) return onSubmitLogin(host.id, id, flow.flowId, code.trim());
               },
               children: [
-                h('input', {
-                  className: 'dab-input dab-mono', value: code, disabled: busy,
+                h(Input, {
+                  className: 'dab-input-grow dab-mono', value: code, disabled: busy,
                   placeholder: callbackLabel, 'aria-label': callbackLabel, onChange: (e) => setCode(e.target.value),
                 }),
                 hostButton(t('auth.submit'), undefined, {
@@ -2963,7 +3633,7 @@ window.__ModuleLoader__.load({
                     probe?.ok && h('span', {
                       className: 'dab-probe-ok', role: 'img', 'aria-label': t('host.probeOk'),
                       title: [probe.cliPath, probe.cliVersion].filter(Boolean).join(' · ') || t('host.probeOk'),
-                      children: h(CheckCircleIcon, { size: 14 }),
+                      children: h(IconCheckCircleOutlineRegular, { size: 14 }),
                     }),
                     h('span', {
                       className: 'dab-muted dab-account-label',
@@ -3003,7 +3673,7 @@ window.__ModuleLoader__.load({
                   })
                 : hs('div', {
                     className: 'dab-probe-error', role: 'status',
-                    children: [h(XCircleIcon, { size: 14 }), [t('host.probeFailed'), probe.error, probe.cliPath].filter(Boolean).join(' · ')],
+                    children: [h(IconCloseCircleFillRegular, { size: 14 }), [t('host.probeFailed'), probe.error, probe.cliPath].filter(Boolean).join(' · ')],
                   })
             ),
             isCodex && showLogin && !flow && hs('div', {
@@ -3025,8 +3695,8 @@ window.__ModuleLoader__.load({
                 if (!busy && keyDraft.trim()) return start({ method: 'apiKey', apiKey: keyDraft.trim() });
               },
               children: [
-                h('input', {
-                  type: 'password', className: 'dab-input dab-mono', value: keyDraft, disabled: busy,
+                h(Input, {
+                  type: 'password', className: 'dab-input-grow dab-mono', value: keyDraft, disabled: busy,
                   'aria-label': 'OpenAI API Key', placeholder: 'sk-…', onChange: (e) => setKeyDraft(e.target.value),
                 }),
                 hostButton(t('auth.login'), undefined, {
@@ -3082,7 +3752,7 @@ window.__ModuleLoader__.load({
                     h('strong', { children: name }),
                     !open && healthy && engines.map((id) => hs('span', {
                       className: 'dab-row-left dab-muted',
-                      children: [ENGINES[id], h(CheckCircleIcon, { size: 13 })],
+                      children: [ENGINES[id], h(IconCheckCircleOutlineRegular, { size: 13 })],
                     }, id)),
                     !open && h('span', { className: 'dab-muted', children: t('mounts.count', { count: mounts.length }) }),
                   ],
@@ -3137,8 +3807,8 @@ window.__ModuleLoader__.load({
       const React = require('react');
       const jsx = require('react/jsx-runtime');
       const { useState, useCallback, useRef, useEffect } = React;
+      const { Button, IconFolderCloseRegular } = require('@deepseek-ai/dsh-client-ui-primitives');
       const { apiCall } = require('./api.cjs');
-      const { FolderOutlineIcon } = require('./icons.cjs');
       const { useBridgeI18n } = require('./i18n.cjs');
 
       /**
@@ -3301,16 +3971,14 @@ window.__ModuleLoader__.load({
                   disabled: Boolean(disabled),
                   onClick: () => onNavigate?.(dir),
                   children: [
-                    jsx.jsx(FolderOutlineIcon, { size: iconSize }),
+                    jsx.jsx(IconFolderCloseRegular, { size: iconSize, className: 'dab-dir-icon' }),
                     jsx.jsx('span', { className: 'dab-dir-name-text', children: dir.name }),
                   ],
                 }),
-                jsx.jsx('button', {
-                  type: 'button',
-                  className:
-                    'dab-btn dab-btn-sm' +
-                    (actionPrimary ? ' dab-btn-primary' : '') +
-                    (actionExtraClass ? ' ' + actionExtraClass : ''),
+                jsx.jsx(Button, {
+                  size: 'sm',
+                  variant: actionPrimary ? 'primary' : 'outline',
+                  className: actionExtraClass || undefined,
                   disabled: Boolean(disabled),
                   onClick: () => onAction?.(dir),
                   children: actionLabel || t('common.select'),
@@ -3335,15 +4003,20 @@ window.__ModuleLoader__.load({
 
       const { useState, useEffect, useRef } = require('react');
       const { jsx, jsxs } = require('react/jsx-runtime');
+      const { Button, Checkbox, Input } = require('@deepseek-ai/dsh-client-ui-primitives');
       const { buildPosixCrumbs } = require('./api.cjs');
       const { useBridgeI18n, translateMessage } = require('./i18n.cjs');
       const { useRemoteDirListing, PosixBreadcrumbBar, RemoteDirList } = require('./remote-browser.cjs');
 
       function button(label, onClick, props = {}) {
         const { tone = '', ...attributes } = props;
-        return jsx('button', {
-          type: 'button', className: 'dab-btn dab-btn-sm' + (tone ? ' dab-btn-' + tone : ''),
-          children: label, onClick, ...attributes,
+        return jsx(Button, {
+          size: 'sm',
+          variant: tone === 'primary' ? 'primary' : 'outline',
+          className: tone === 'danger' ? 'dab-btn-danger' : undefined,
+          children: label,
+          onClick,
+          ...attributes,
         });
       }
 
@@ -3371,8 +4044,8 @@ window.__ModuleLoader__.load({
             jsxs('div', {
               className: 'dab-inline-form',
               children: [
-                jsx('input', {
-                  className: 'dab-input dab-mono', 'data-mount-path-input': '1', value: path, disabled: busy,
+                jsx(Input, {
+                  className: 'dab-input-grow dab-mono', 'data-mount-path-input': '1', value: path, disabled: busy,
                   'aria-label': t('mounts.remotePath'), placeholder: t('mounts.pathPlaceholder'),
                   onChange: (event) => setPath(event.target.value),
                 }),
@@ -3394,15 +4067,14 @@ window.__ModuleLoader__.load({
                     jsxs('div', {
                       className: 'dab-actions',
                       children: [
-                        jsxs('label', {
-                          className: 'dab-switch',
-                          children: [jsx('input', {
-                            type: 'checkbox', checked: hidden, disabled: busy || loading,
-                            onChange: (event) => {
-                              setHidden(event.target.checked);
-                              void browse(listing?.currentPath || '~', event.target.checked);
-                            },
-                          }), t('common.hiddenDirs')],
+                        jsx(Checkbox, {
+                          checked: hidden,
+                          disabled: busy || loading,
+                          label: t('common.hiddenDirs'),
+                          onChange: (checked) => {
+                            setHidden(checked);
+                            void browse(listing?.currentPath || '~', checked);
+                          },
                         }),
                         listing?.parentPath && button(t('common.parentDir'), () => browse(listing.parentPath), { disabled: busy || loading }),
                       ],
@@ -3422,13 +4094,13 @@ window.__ModuleLoader__.load({
             jsxs('div', {
               className: 'dab-inline-form',
               children: [
-                jsx('input', {
-                  className: 'dab-input', value: title, disabled: busy,
+                jsx(Input, {
+                  className: 'dab-input-grow', value: title, disabled: busy,
                   'aria-label': t('mounts.displayName'), placeholder: t('mounts.displayName'),
                   onChange: (event) => setTitle(event.target.value),
                 }),
-                jsx('button', {
-                  className: 'dab-btn dab-btn-sm dab-btn-primary', type: 'submit', 'data-mount-submit-btn': '1',
+                jsx(Button, {
+                  size: 'sm', variant: 'primary', type: 'submit', 'data-mount-submit-btn': '1',
                   disabled: busy || loading || !path.trim(), children: t('mounts.submitBtn'),
                 }),
                 button(t('common.cancel'), onCancel, { disabled: busy }),
@@ -3515,8 +4187,18 @@ window.__ModuleLoader__.load({
       const React = require('react');
       const { jsx, jsxs } = require('react/jsx-runtime');
       const { useState, useEffect, useCallback, useRef } = React;
+      const {
+        Button,
+        Checkbox,
+        IconCheckCircleOutlineRegular,
+        IconCloseCircleFillRegular,
+        IconFolderCloseRegular,
+        Input,
+        Pill,
+        Switch,
+      } = require('@deepseek-ai/dsh-client-ui-primitives');
       const { apiCall, copyToClipboard } = require('./api.cjs');
-      const { FolderOutlineIcon, DriveOutlineIcon, CheckCircleIcon, XCircleIcon } = require('./icons.cjs');
+      const { DriveOutlineIcon } = require('./icons.cjs');
       const { SshHostPicker, HostCard } = require('./hosts-ui.cjs');
       const { useBridgeI18n, translateMessage } = require('./i18n.cjs');
 
@@ -3597,9 +4279,13 @@ window.__ModuleLoader__.load({
       }
 
       function button(children, onClick, { tone = '', ...props } = {}) {
-        return jsx('button', {
-          type: 'button', className: 'dab-btn dab-btn-sm' + (tone ? ' dab-btn-' + tone : ''),
-          onClick, children, ...props,
+        return jsx(Button, {
+          size: 'sm',
+          variant: tone === 'primary' ? 'primary' : 'outline',
+          className: tone === 'danger' ? 'dab-btn-danger' : undefined,
+          onClick,
+          children,
+          ...props,
         });
       }
 
@@ -3607,12 +4293,8 @@ window.__ModuleLoader__.load({
         return jsxs('label', {
           className: 'dab-toggle-label', title,
           children: [
-            jsx('input', {
-              className: 'dab-toggle', type: 'checkbox', role: 'switch',
-              checked, 'aria-disabled': disabled || undefined,
-              onChange: (e) => { if (!disabled) onChange(e.target.checked); },
-            }),
-            label,
+            jsx(Switch, { checked, onChange, label, disabled, title }),
+            jsx('span', { children: label }),
           ],
         });
       }
@@ -3669,9 +4351,10 @@ window.__ModuleLoader__.load({
                 ...models.map((model) => {
                   const checked = !hidden.has(model.id);
                   const lastVisible = checked && visible.length <= 1;
-                  return jsxs('button', {
-                    type: 'button', className: 'dab-model-chip' + (checked ? '' : ' dab-model-chip-off'),
-                    disabled: disabled || lastVisible, 'aria-pressed': checked,
+                  return jsxs(Pill, {
+                    active: checked,
+                    'aria-pressed': checked,
+                    disabled: disabled || lastVisible,
                     title: lastVisible ? t('settings.keepModel') : undefined,
                     onClick: () => save((current) => {
                       const next = new Set(current.hiddenModels || []);
@@ -3686,10 +4369,10 @@ window.__ModuleLoader__.load({
                       }
                       return patch;
                     }),
-                    children: [checked && jsx(CheckCircleIcon, { size: 12 }), model.name],
+                    children: [checked && jsx(IconCheckCircleOutlineRegular, { size: 12 }), model.name],
                   }, model.id);
                 }),
-                hidden.size > 0 && button(t('settings.showAllModels'), () => save({ hiddenModels: [] }), { disabled }),
+                visible.length < models.length && button(t('settings.showAllModels'), () => save({ hiddenModels: [] }), { disabled }),
               ],
             }),
           ],
@@ -3710,14 +4393,14 @@ window.__ModuleLoader__.load({
               className: 'dab-field',
               children: [
                 jsx('span', { className: 'dab-label', children: label }),
-                jsx('input', {
-                  className: 'dab-input dab-mono', value: draft ?? value, disabled,
+                jsx(Input, {
+                  className: 'dab-mono', value: draft ?? value, disabled,
                   onChange: (e) => setDraft(e.target.value), placeholder: t('host.autoDetect'),
                 }),
               ],
             }),
-            jsx('button', {
-              type: 'submit', className: 'dab-btn dab-btn-sm', disabled: disabled || draft === null || draft.trim() === value,
+            jsx(Button, {
+              type: 'submit', size: 'sm', variant: 'outline', disabled: disabled || draft === null || draft.trim() === value,
               children: t('common.save'),
             }),
           ],
@@ -3793,8 +4476,8 @@ window.__ModuleLoader__.load({
               className: 'dab-field',
               children: [
                 jsx('span', { className: 'dab-label', children: t('settings.storage') }),
-                jsx('input', {
-                  className: 'dab-input dab-mono', value: cacheRoot, disabled: busy,
+                jsx(Input, {
+                  className: 'dab-mono', value: cacheRoot, disabled: busy,
                   placeholder: storage.defaultLocalAuthRoot, title: storage.effectiveLocalCacheRoot,
                   onChange: (e) => {
                     setDraft(e.target.value);
@@ -3826,16 +4509,13 @@ window.__ModuleLoader__.load({
               role: 'alert',
               className: 'dab-probe-error',
               'data-storage-error': '1',
-              children: [jsx(XCircleIcon, { size: 14 }), translateMessage(currentPreview.error)],
+              children: [jsx(IconCloseCircleFillRegular, { size: 14 }), translateMessage(currentPreview.error)],
             }),
-            changed && currentPreview?.pathChanged && jsxs('label', {
-              className: 'dab-switch',
-              children: [
-                jsx('input', {
-                  type: 'checkbox', checked: migrateStorage, disabled: busy, onChange: (e) => setMigrateStorage(e.target.checked),
-                }),
-                t('settings.copyStorage'),
-              ],
+            changed && currentPreview?.pathChanged && jsx(Checkbox, {
+              checked: migrateStorage,
+              disabled: busy,
+              label: t('settings.copyStorage'),
+              onChange: setMigrateStorage,
             }),
             browsing && jsxs('div', {
               className: 'dab-dir-browser',
@@ -3863,7 +4543,7 @@ window.__ModuleLoader__.load({
                         type: 'button', className: 'dab-dir-name-btn', title: ent.path, disabled: busy,
                         onClick: () => loadDirectory(ent.path),
                         children: [
-                          jsx(ent.isDrive ? DriveOutlineIcon : FolderOutlineIcon, { size: 14 }),
+                          jsx(ent.isDrive ? DriveOutlineIcon : IconFolderCloseRegular, { size: 14, className: 'dab-dir-icon' }),
                           jsx('span', { className: 'dab-dir-name-text', children: ent.name }),
                         ],
                       }),
@@ -4029,14 +4709,14 @@ window.__ModuleLoader__.load({
           if (typeof visible?.ui?.showSidebarEntry === 'boolean') onSidebarPreference?.(visible.ui.showSidebarEntry);
         }, [notify, onSidebarPreference]);
 
-        const loadState = useCallback(async (silent = false) => {
+        const loadState = useCallback(async (silent = false, { refreshModels = false } = {}) => {
           if (settingsBusyKey || (silent && reading.current)) return;
           const id = ++requestId.current;
           reading.current = true;
           const isCurrent = () => active.current && requestId.current === id;
           if (!silent) setLoading(true);
           try {
-            const data = await apiCall('state');
+            const data = await apiCall('state', undefined, refreshModels ? { headers: { 'X-DSH-Refresh-Models': '1' } } : undefined);
             if (!isCurrent()) return;
             applyState(data.state);
             const local = data.state.hosts?.find((host) => host.id === 'local');
@@ -4183,7 +4863,7 @@ window.__ModuleLoader__.load({
                             ? t(savedDeferred ? 'settings.savedDeferred' : 'settings.saved')
                             : '',
                     }),
-                    button(t('common.refresh'), () => loadState(false), { disabled: busy || loading }),
+                    button(t('common.refresh'), () => loadState(false, { refreshModels: true }), { disabled: busy || loading }),
                   ],
                 }),
               ],
@@ -4332,9 +5012,19 @@ window.__ModuleLoader__.load({
       "use strict";
 
       const React = require("react");
-      const ReactDOM = require("react-dom");
       const jsx = require("react/jsx-runtime");
       const { useState, useEffect, useCallback, useMemo, useRef } = React;
+      const {
+        Button,
+        Checkbox,
+        IconCloseOutlineRegular,
+        IconFolderCloseRegular,
+        IconFolderOpenOutlineRegular,
+        IconPlusOutlineRegular,
+        Input,
+        Modal,
+        Pill,
+      } = require("@deepseek-ai/dsh-client-ui-primitives");
       const {
         apiCall,
         buildPosixCrumbs,
@@ -4342,19 +5032,10 @@ window.__ModuleLoader__.load({
         LOCAL_VIRTUAL_ROOT,
         isDirectoryPickerUnavailableError,
       } = require("./api.cjs");
-      const {
-        OsIcon,
-        FolderOutlineIcon,
-        DriveOutlineIcon,
-        NativePickerIcon,
-        CloseIcon,
-        PlusIcon,
-      } = require("./icons.cjs");
+      const { OsIcon, DriveOutlineIcon } = require("./icons.cjs");
       const { SshHostPicker } = require("./hosts-ui.cjs");
       const { useRemoteDirListing, RemoteDirList } = require("./remote-browser.cjs");
       const { useBridgeI18n, localizedError, translateMessage } = require("./i18n.cjs");
-
-      const FOCUSABLE_SELECTOR = 'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
       /**
        * Unified Local + Remote SSH directory picker registered into DSH's native
@@ -4397,9 +5078,6 @@ window.__ModuleLoader__.load({
         const abortRef = useRef(null);
         const activeTabRef = useRef('local');
         const useBridgeLocalRef = useRef(Boolean(hasNativeDesktopPicker));
-        const dialogRef = useRef(null);
-        const focusOptions = useRef(null);
-        focusOptions.current = { busy, submitting, onCancel };
 
         const remoteBrowser = useRemoteDirListing({
           onPlatformDetected: (hostId, platform) => {
@@ -4536,62 +5214,6 @@ window.__ModuleLoader__.load({
             if (platformRefreshTimer) clearTimeout(platformRefreshTimer);
           };
         }, [open, hasNativeDesktopPicker, loadBridgeState, loadLocalDir, remoteBrowser.abort, remoteBrowser.setError]);
-
-        // Focus trap (Tab / Shift+Tab), focus restoration, and Escape close
-        useEffect(() => {
-          if (!open || typeof document === 'undefined') return;
-          const opener = document.activeElement;
-          const visibleControls = (dialog) => Array.from(dialog.querySelectorAll(FOCUSABLE_SELECTOR)).filter((el) => {
-            if (el.disabled) return false;
-            const style = typeof window !== 'undefined' && typeof window.getComputedStyle === 'function'
-              ? window.getComputedStyle(el)
-              : null;
-            if (style && (style.display === 'none' || style.visibility === 'hidden')) return false;
-            if (typeof el.getClientRects === 'function' && el.getClientRects().length === 0) return false;
-            return el.offsetParent !== null || style?.position === 'fixed';
-          });
-          const focusTimer = setTimeout(() => {
-            const dialog = dialogRef.current;
-            if (dialog) (visibleControls(dialog)[0] || dialog).focus();
-          }, 0);
-
-          const onKeyDown = (e) => {
-            const current = focusOptions.current;
-            if (e.key === 'Escape' && !current.busy && !current.submitting) {
-              e.preventDefault?.();
-              e.stopPropagation?.();
-              current.onCancel?.();
-              return;
-            }
-            if (e.key === 'Tab') {
-              const dialog = dialogRef.current;
-              if (!dialog) return;
-              const focusables = visibleControls(dialog);
-              e.preventDefault?.();
-              e.stopPropagation?.();
-              if (focusables.length === 0) {
-                dialog.focus();
-                return;
-              }
-              const curIdx = focusables.indexOf(document.activeElement);
-              let nextIdx;
-              if (curIdx < 0) {
-                nextIdx = e.shiftKey ? focusables.length - 1 : 0;
-              } else {
-                nextIdx = (curIdx + (e.shiftKey ? -1 : 1) + focusables.length) % focusables.length;
-              }
-              focusables[nextIdx].focus();
-            }
-          };
-          window.addEventListener('keydown', onKeyDown, true);
-          return () => {
-            clearTimeout(focusTimer);
-            window.removeEventListener('keydown', onKeyDown, true);
-            if (opener && opener.isConnected && typeof opener.focus === 'function') {
-              try { opener.focus(); } catch {}
-            }
-          };
-        }, [open]);
 
         const switchTab = (nextTab) => {
           abortRef.current?.abort();
@@ -4735,7 +5357,7 @@ window.__ModuleLoader__.load({
           }
         };
 
-        if (!open || typeof document === 'undefined') return null;
+        if (!open) return null;
 
         const isLocalTab = activeTab === 'local';
         const isAddSshTab = activeTab === '__add_ssh__';
@@ -4757,19 +5379,28 @@ window.__ModuleLoader__.load({
           : '';
         const activeParentPath = isLocalTab ? derivedLocalParent : remoteListing?.parentPath;
 
-        const modal = jsx.jsx('div', {
-          className: 'dab-modal-backdrop',
-          'data-unified-directory-dialog': 'true',
-          onMouseDown: (e) => {
-            if (e.target === e.currentTarget && !isBusy) onCancel?.();
+        return jsx.jsx(Modal, {
+          open,
+          onClose: () => {
+            if (!isBusy) onCancel?.();
           },
+          title: t('dirModal.title'),
+          className: 'dab-dir-modal',
+          headless: true,
           children: jsx.jsxs('div', {
-            ref: dialogRef,
-            tabIndex: -1,
-            className: 'dab-modal',
-            role: 'dialog',
-            'aria-modal': 'true',
-            'aria-labelledby': 'dab-dir-modal-title',
+            className: 'dab-dir-modal-scope',
+            'data-unified-directory-dialog': 'true',
+            onKeyDown: (e) => {
+              if (e.key !== 'Escape') return;
+              if (editingPath) {
+                e.stopPropagation();
+                setEditingPath(false);
+              } else if (creatingFolder) {
+                e.stopPropagation();
+                setCreatingFolder(false);
+                setNewFolderName('');
+              }
+            },
             children: [
               // Modal Header + Host Tabs + Breadcrumbs
               jsx.jsxs('div', {
@@ -4778,14 +5409,15 @@ window.__ModuleLoader__.load({
                   jsx.jsxs('div', {
                     className: 'dab-modal-title-row',
                     children: [
-                      jsx.jsx('h3', { id: 'dab-dir-modal-title', className: 'dab-modal-title', children: t('dirModal.title') }),
-                      jsx.jsx('button', {
-                        type: 'button',
+                      jsx.jsx('h2', { id: 'dab-dir-modal-title', className: 'dab-modal-title', children: t('dirModal.title') }),
+                      jsx.jsx(Button, {
+                        variant: 'ghost',
+                        size: 'sm',
                         className: 'dab-modal-close',
                         'aria-label': t('common.close'),
                         disabled: isBusy,
                         onClick: () => onCancel?.(),
-                        children: jsx.jsx(CloseIcon, { size: 15 }),
+                        children: jsx.jsx(IconCloseOutlineRegular, { size: 14 }),
                       }),
                     ],
                   }),
@@ -4805,12 +5437,13 @@ window.__ModuleLoader__.load({
                       switchTab(tabIds[nextIdx]);
                     },
                     children: [
-                      jsx.jsxs('button', {
-                        type: 'button',
+                      jsx.jsxs(Pill, {
+                        active: isLocalTab,
                         role: 'tab',
                         'aria-selected': isLocalTab,
-                        className: 'dab-host-tab' + (isLocalTab ? ' dab-host-tab-active' : ''),
+                        className: 'dab-host-tab',
                         'data-host-tab': 'local',
+                        'data-modal-autofocus': '',
                         disabled: isBusy,
                         onClick: () => switchTab('local'),
                         children: [
@@ -4823,11 +5456,11 @@ window.__ModuleLoader__.load({
                         ],
                       }),
                       sshHosts.map((h) =>
-                        jsx.jsxs('button', {
-                          type: 'button',
+                        jsx.jsxs(Pill, {
+                          active: activeTab === h.id,
                           role: 'tab',
                           'aria-selected': activeTab === h.id,
-                          className: 'dab-host-tab' + (activeTab === h.id ? ' dab-host-tab-active' : ''),
+                          className: 'dab-host-tab',
                           'data-host-tab': h.id,
                           disabled: isBusy,
                           onClick: () => switchTab(h.id),
@@ -4841,16 +5474,16 @@ window.__ModuleLoader__.load({
                           ],
                         }, h.id)
                       ),
-                      jsx.jsxs('button', {
-                        type: 'button',
+                      jsx.jsxs(Pill, {
+                        active: isAddSshTab,
                         role: 'tab',
                         'aria-selected': isAddSshTab,
-                        className: 'dab-host-tab' + (isAddSshTab ? ' dab-host-tab-active' : ''),
+                        className: 'dab-host-tab',
                         'data-host-tab': '__add_ssh__',
                         disabled: isBusy,
                         onClick: () => switchTab('__add_ssh__'),
                         children: [
-                          jsx.jsx(PlusIcon, { size: 12.5 }),
+                          jsx.jsx(IconPlusOutlineRegular, { size: 12.5 }),
                           jsx.jsx('span', { children: t('dirModal.addSsh') }),
                         ],
                       }),
@@ -4862,23 +5495,23 @@ window.__ModuleLoader__.load({
                         className: 'dab-crumb-bar',
                         onSubmit: handlePathSubmit,
                         children: [
-                          jsx.jsx('input', {
-                            className: 'dab-input dab-mono',
-                            style: { flex: '1 1 auto' },
+                          jsx.jsx(Input, {
+                            className: 'dab-input-grow dab-mono',
                             autoFocus: true,
                             value: pathDraft,
                             onChange: (e) => setPathDraft(e.target.value),
                             placeholder: isLocalTab ? t('dirModal.localPathPlaceholder') : t('dirModal.remotePathPlaceholder'),
                           }),
-                          jsx.jsx('button', {
+                          jsx.jsx(Button, {
                             type: 'submit',
-                            className: 'dab-btn dab-btn-sm dab-btn-primary',
+                            size: 'sm',
+                            variant: 'primary',
                             disabled: isBusy || isLoading,
                             children: t('common.jump'),
                           }),
-                          jsx.jsx('button', {
-                            type: 'button',
-                            className: 'dab-btn dab-btn-sm',
+                          jsx.jsx(Button, {
+                            size: 'sm',
+                            variant: 'outline',
                             disabled: isBusy,
                             onClick: () => setEditingPath(false),
                             children: t('common.cancel'),
@@ -4888,18 +5521,18 @@ window.__ModuleLoader__.load({
                     : jsx.jsxs('div', {
                         className: 'dab-crumb-bar',
                         children: [
-                          jsx.jsx('button', {
-                            type: 'button',
-                            className: 'dab-btn dab-btn-sm',
+                          jsx.jsx(Button, {
+                            size: 'sm',
+                            variant: 'outline',
                             disabled: isBusy || isLoading || (!isLocalTab && !activeRemoteHost),
                             onClick: () => isLocalTab
                               ? loadLocalDir(localListing?.home)
                               : (activeRemoteHost && loadRemoteDir(activeRemoteHost.id, '~', showHidden)),
                             children: t('common.home'),
                           }),
-                          activeParentPath && activeParentPath !== currentPath && jsx.jsx('button', {
-                            type: 'button',
-                            className: 'dab-btn dab-btn-sm',
+                          activeParentPath && activeParentPath !== currentPath && jsx.jsx(Button, {
+                            size: 'sm',
+                            variant: 'outline',
                             title: t('common.goUp'),
                             'aria-label': t('common.goUp'),
                             disabled: isBusy || isLoading || (!isLocalTab && !activeRemoteHost),
@@ -4928,20 +5561,18 @@ window.__ModuleLoader__.load({
                               }, c.path)
                             ),
                           }),
-                          isLocalTab && hasNativeDesktopPicker && typeof pickNativeDirectory === 'function' && jsx.jsxs('button', {
-                            type: 'button',
-                            className: 'dab-btn dab-btn-sm',
+                          isLocalTab && hasNativeDesktopPicker && typeof pickNativeDirectory === 'function' && jsx.jsx(Button, {
+                            size: 'sm',
+                            variant: 'outline',
+                            icon: jsx.jsx(IconFolderOpenOutlineRegular, { size: 14 }),
                             title: t('common.systemPickerTitle'),
                             disabled: isBusy,
                             onClick: () => void handlePickNativeLocal(),
-                            children: [
-                              jsx.jsx(NativePickerIcon, { size: 13 }),
-                              jsx.jsx('span', { children: t('common.systemPicker') }),
-                            ],
+                            children: t('common.systemPicker'),
                           }),
-                          jsx.jsx('button', {
-                            type: 'button',
-                            className: 'dab-btn dab-btn-sm',
+                          jsx.jsx(Button, {
+                            size: 'sm',
+                            variant: 'outline',
                             disabled: isBusy || isLoading,
                             onClick: () => {
                               setPathDraft(isLocalVirtualRoot ? '' : currentPath);
@@ -4985,27 +5616,26 @@ window.__ModuleLoader__.load({
                         ? jsx.jsxs(React.Fragment, {
                             children: [
                               creatingFolder && !isLocalVirtualRoot && jsx.jsxs('form', {
-                                className: 'dab-row',
+                                className: 'dab-row dab-new-folder-form',
                                 onSubmit: handleCreateLocalFolder,
-                                style: { paddingBottom: '6px' },
                                 children: [
-                                  jsx.jsx('input', {
-                                    className: 'dab-input',
-                                    style: { flex: '1 1 auto' },
+                                  jsx.jsx(Input, {
+                                    className: 'dab-input-grow',
                                     autoFocus: true,
                                     value: newFolderName,
                                     onChange: (e) => setNewFolderName(e.target.value),
                                     placeholder: t('common.newFolderPlaceholder'),
                                   }),
-                                  jsx.jsx('button', {
+                                  jsx.jsx(Button, {
                                     type: 'submit',
-                                    className: 'dab-btn dab-btn-sm dab-btn-primary',
+                                    size: 'sm',
+                                    variant: 'primary',
                                     disabled: isBusy || !newFolderName.trim(),
                                     children: t('common.create'),
                                   }),
-                                  jsx.jsx('button', {
-                                    type: 'button',
-                                    className: 'dab-btn dab-btn-sm',
+                                  jsx.jsx(Button, {
+                                    size: 'sm',
+                                    variant: 'outline',
                                     onClick: () => {
                                       setCreatingFolder(false);
                                       setNewFolderName('');
@@ -5028,13 +5658,14 @@ window.__ModuleLoader__.load({
                                           children: [
                                             ent.isDrive
                                               ? jsx.jsx(DriveOutlineIcon, { size: 15 })
-                                              : jsx.jsx(FolderOutlineIcon, { size: 15 }),
+                                              : jsx.jsx(IconFolderCloseRegular, { size: 15, className: 'dab-dir-icon' }),
                                             jsx.jsx('span', { className: 'dab-dir-name-text', children: ent.name }),
                                           ],
                                         }),
-                                        jsx.jsx('button', {
-                                          type: 'button',
-                                          className: 'dab-btn dab-btn-sm dab-row-open-btn',
+                                        jsx.jsx(Button, {
+                                          size: 'sm',
+                                          variant: 'outline',
+                                          className: 'dab-row-open-btn',
                                           disabled: isBusy,
                                           onClick: () => handleOpenLocal(ent.path),
                                           children: t('common.open'),
@@ -5066,10 +5697,9 @@ window.__ModuleLoader__.load({
                   !isLocalTab && activeRemoteHost && jsx.jsxs('div', {
                     className: 'dab-row',
                     children: [
-                      jsx.jsx('span', { className: 'dab-label', style: { whiteSpace: 'nowrap' }, children: t('dirModal.workspaceName') }),
-                      jsx.jsx('input', {
-                        className: 'dab-input',
-                        style: { flex: '1 1 200px' },
+                      jsx.jsx('span', { className: 'dab-label dab-nowrap', children: t('dirModal.workspaceName') }),
+                      jsx.jsx(Input, {
+                        className: 'dab-input-grow',
                         value: remoteTitleDraft,
                         onChange: (e) => setRemoteTitleDraft(e.target.value),
                         placeholder: activeRemoteHost.name + ' · ' + (currentBaseName || t('dirModal.root')),
@@ -5082,27 +5712,20 @@ window.__ModuleLoader__.load({
                       jsx.jsxs('div', {
                         className: 'dab-actions',
                         children: [
-                          jsx.jsxs('label', {
-                            className: 'dab-muted',
-                            style: { display: 'inline-flex', alignItems: 'center', gap: '5px', cursor: 'pointer' },
-                            children: [
-                              jsx.jsx('input', {
-                                type: 'checkbox',
-                                checked: showHidden,
-                                onChange: (e) => {
-                                  const next = e.target.checked;
-                                  setShowHidden(next);
-                                  if (!isLocalTab && activeRemoteHost && currentPath) {
-                                    loadRemoteDir(activeRemoteHost.id, currentPath, next);
-                                  }
-                                },
-                              }),
-                              t('common.showHidden'),
-                            ],
+                          jsx.jsx(Checkbox, {
+                            checked: showHidden,
+                            label: t('common.showHidden'),
+                            className: 'dab-compact-checkbox',
+                            onChange: (next) => {
+                              setShowHidden(next);
+                              if (!isLocalTab && activeRemoteHost && currentPath) {
+                                loadRemoteDir(activeRemoteHost.id, currentPath, next);
+                              }
+                            },
                           }),
-                          isLocalTab && !isLocalVirtualRoot && jsx.jsx('button', {
-                            type: 'button',
-                            className: 'dab-btn dab-btn-sm',
+                          isLocalTab && !isLocalVirtualRoot && jsx.jsx(Button, {
+                            size: 'sm',
+                            variant: 'outline',
                             disabled: isBusy || !currentPath,
                             onClick: () => setCreatingFolder((v) => !v),
                             children: t('common.newFolder'),
@@ -5112,16 +5735,16 @@ window.__ModuleLoader__.load({
                       jsx.jsxs('div', {
                         className: 'dab-actions',
                         children: [
-                          jsx.jsx('button', {
-                            type: 'button',
-                            className: 'dab-btn dab-btn-sm',
+                          jsx.jsx(Button, {
+                            size: 'sm',
+                            variant: 'outline',
                             disabled: isBusy,
                             onClick: () => onCancel?.(),
                             children: t('common.cancel'),
                           }),
-                          jsx.jsx('button', {
-                            type: 'button',
-                            className: 'dab-btn dab-btn-sm dab-btn-primary',
+                          jsx.jsx(Button, {
+                            size: 'sm',
+                            variant: 'primary',
                             disabled: isBusy || isLoading || !currentPath || isLocalVirtualRoot,
                             onClick: () => isLocalTab
                               ? handleOpenLocal(currentPath)
@@ -5141,8 +5764,6 @@ window.__ModuleLoader__.load({
             ],
           }),
         });
-
-        return ReactDOM.createPortal(modal, document.body);
       }
 
       module.exports = { UnifiedDirectoryFlow };
@@ -5155,6 +5776,7 @@ window.__ModuleLoader__.load({
       const React = require('react');
       const jsx = require('react/jsx-runtime');
       const { useState, useEffect, useCallback, useMemo, useRef } = React;
+      const { Button, Tag } = require('@deepseek-ai/dsh-client-ui-primitives');
       const { apiCall, copyToClipboard } = require('./api.cjs');
       const { t, useBridgeI18n, localizedError, translateMessage } = require('./i18n.cjs');
 
@@ -5475,7 +6097,7 @@ window.__ModuleLoader__.load({
               jsx.jsxs('div', {
                 className: 'dab-btw-dock-left',
                 children: [
-                  jsx.jsx('span', { className: 'dab-btw-dock-pill', children: t('btw.branchBadge') }),
+                  jsx.jsx(Tag, { tone: 'neutral', children: t('btw.branchBadge') }),
                   feedback && jsx.jsx('span', {
                     role: feedback.kind === 'err' ? 'alert' : 'status',
                     'aria-live': 'polite',
@@ -5488,27 +6110,27 @@ window.__ModuleLoader__.load({
               jsx.jsxs('div', {
                 className: 'dab-btw-dock-actions',
                 children: [
-                  jsx.jsx('button', {
-                    type: 'button',
-                    className: 'dab-btw-dock-btn dab-btw-dock-btn-primary',
+                  jsx.jsx(Button, {
+                    size: 'sm',
+                    variant: 'primary',
                     'data-dab-btw-fill': '1',
                     disabled: Boolean(busyAction) || isRunning,
                     title: t('btw.insertToMainTitle'),
                     onClick: () => void handleFillParent(),
                     children: busyAction === 'fill' ? t('btw.working') : t('btw.insertToMain'),
                   }),
-                  jsx.jsx('button', {
-                    type: 'button',
-                    className: 'dab-btw-dock-btn',
+                  jsx.jsx(Button, {
+                    size: 'sm',
+                    variant: 'outline',
                     'data-dab-btw-sendback': '1',
                     disabled: Boolean(busyAction) || isRunning,
                     title: t('btw.sendToMainTitle'),
                     onClick: () => void handleSendBack(),
                     children: busyAction === 'send' ? t('btw.working') : t('btw.sendToMain'),
                   }),
-                  jsx.jsx('button', {
-                    type: 'button',
-                    className: 'dab-btw-dock-btn',
+                  jsx.jsx(Button, {
+                    size: 'sm',
+                    variant: 'outline',
                     'data-dab-btw-promote': '1',
                     disabled: Boolean(busyAction) || isRunning,
                     title: t('btw.promoteTitle'),
@@ -5535,22 +6157,69 @@ window.__ModuleLoader__.load({
 
     // --- module: ./tool-rows.cjs ---
     __modules["./tool-rows.cjs"] = function (require, module, exports) {
-      "use strict";
+      'use strict';
 
-      const React = require("react");
-      const jsx = require("react/jsx-runtime");
-      const { useState } = React;
-      const { ExternalToolCategoryIcon, ChevronDownTiny } = require("./icons.cjs");
-      const { useBridgeI18n, isBuiltinDefaultToolLabel, translateLegacyToolTarget } = require("./i18n.cjs");
-
-      // =========================================================================
-      // External Agent Native Monochrome Tool Call Row (conversation.chat.node)
-      // =========================================================================
+      const React = require('react');
+      const { Fragment, useCallback, useEffect, useId, useMemo, useRef, useState } = React;
+      const { jsx, jsxs } = require('react/jsx-runtime');
+      const { createSnapshotStore, defineStore } = require('@deepseek-ai/dsh-client-store');
+      const {
+        DiffBlock,
+        DisclosureRow,
+        FileTypeIcon,
+        HoverCard,
+        IconApiOutlineRegular,
+        IconBranchOutlineRegular,
+        IconBrowseOutlineRegular,
+        IconChecklistOutlineRegular,
+        IconChevronDownOutlineRegular,
+        IconChevronUpOutlineRegular,
+        IconClockOutlineRegular,
+        IconCodeOutlineRegular,
+        IconCompareSplitOutlineRegular,
+        IconCordisPluginOutlineRegular,
+        IconEditOutlineRegular,
+        IconFolderCloseRegular,
+        IconGlobeOutlineRegular,
+        IconInspectOutlineRegular,
+        IconNowrapFillRegular,
+        IconQuestionOutlineRegular,
+        IconSearchOutlineRegular,
+        IconSparkleRegular,
+        IconWrapFillRegular,
+        Menu,
+        PathLabel,
+        ReadBlock,
+        Tag,
+        TerminalBlock,
+        TextShimmer,
+        Tooltip,
+        languageForPath,
+        useCodeHighlighter,
+      } = require('@deepseek-ai/dsh-client-ui-primitives');
+      const { basenameOfPath } = require('./api.cjs');
+      const { useBridgeI18n, isBuiltinDefaultToolLabel, translateLegacyToolTarget } = require('./i18n.cjs');
+      const { normalizeDisplayPath } = require('./file-paths.cjs');
+      const {
+        buildDiffLabels,
+        buildReadLabels,
+        buildTerminalLabels,
+        localFileAddress,
+        openLocalOrRemoteFile,
+        relativizeToCwd,
+        remoteFileAddress,
+      } = require('./file-preview.cjs');
 
       const EXT_TOOL_EVENT_TYPE = 'plugin:agent-bridge/tool';
-      const LEGACY_EXT_TOOL_EVENT_TYPE = 'agent-bridge/tool';
       const EXT_TOOL_NODE_KIND = 'ext-tool-call';
 
+      const CHANGES_REVIEW_TAB_ID = 'dsh-multi-agent:changes-review';
+      const CHANGES_REVIEW_TAB_KIND = 'agent-bridge-changes-review';
+      const CHANGES_REVIEW_PREFIX = 'dsh-resource://agent-bridge-changes/session/';
+
+      const COLLAPSED_ROWS = 4;
+      const MAX_RENDERED_LINES = 5000;
+      const GROUPED_NUM = new Intl.NumberFormat('en-US');
 
       function mergeExternalToolState(prev, event) {
         const d = event?.data && typeof event.data === 'object' ? event.data : {};
@@ -5562,6 +6231,7 @@ window.__ModuleLoader__.load({
           seq: prev?.seq ?? event?.seq ?? 0,
           engine: d.engine || prev?.engine || 'external',
           hostLabel: d.hostLabel || prev?.hostLabel || '',
+          sessionId: d.sessionId || prev?.sessionId || '',
           isRemote: d.isRemote !== undefined ? Boolean(d.isRemote) : Boolean(prev?.isRemote),
           name: d.name || prev?.name || 'tool',
           category: d.category || prev?.category || 'tool',
@@ -5572,6 +6242,7 @@ window.__ModuleLoader__.load({
           input: d.input || prev?.input || '',
           output: d.output || prev?.output || '',
           error: d.error || prev?.error || '',
+          diffs: d.diffs ?? prev?.diffs ?? [],
         };
       }
 
@@ -5586,6 +6257,7 @@ window.__ModuleLoader__.load({
         dsh_job: 'job',
       };
       const NATIVE_ACTION_CATEGORIES = new Set(Object.values(MCP_ACTIONS));
+      const FILE_LINK_CATEGORIES = new Set(['read', 'edit', 'write']);
       const TOOL_NAMES = {
         command: /^(run_command|commandexecution|command|bash|pwsh|shell|terminal)$/,
         read: /^(read|read_file|view_file|view_file_outline|view_code_item)$/,
@@ -5608,113 +6280,783 @@ window.__ModuleLoader__.load({
         return Object.entries(TOOL_NAMES).find(([, pattern]) => pattern.test(name))?.[0];
       }
 
-      function ExternalToolNodeView({ node }) {
-        const { t } = useBridgeI18n();
-        const data = node?.data || {};
-        const [open, setOpen] = useState(false);
-        const isRunning = data.status === 'running';
-        const isError = data.status === 'failed' || (typeof data.exitCode === 'number' && data.exitCode !== 0);
-        const category = resolveToolCategory(data);
-        const target = NATIVE_ACTION_CATEGORIES.has(category) && typeof data.target === 'string'
-          ? translateLegacyToolTarget(data.target)
-          : data.target;
-        const summaryText = target
-          || (isError && data.error ? data.error.replace(/\s+/g, ' ').trim() : '')
-          || data.name
-          || '';
-        const hasDetails = Boolean(data.input || data.output || data.error || data.hostLabel);
-        const customLabel = isBuiltinDefaultToolLabel(data.label) ? '' : data.label;
-        const labelText = category ? t('tool.cat.' + category) : customLabel || t('tool.defaultLabel');
-        const statusText = isRunning
-          ? t('tool.statusRunning')
-          : (isError ? t('tool.statusFailed') : t('tool.statusCompleted'));
-        const cardId = 'dab-tool-card-' + String(data.callId || data.seq || 'item').replace(/[^a-zA-Z0-9_-]/g, '_');
+      function renderToolCategoryIcon(category) {
+        switch (category) {
+          case 'command': return jsx(IconApiOutlineRegular, {});
+          case 'read':
+          case 'image': return jsx(IconBrowseOutlineRegular, {});
+          case 'edit':
+          case 'write': return jsx(IconEditOutlineRegular, {});
+          case 'search': return jsx(IconSearchOutlineRegular, {});
+          case 'glob': return jsx(IconFolderCloseRegular, {});
+          case 'web': return jsx(IconGlobeOutlineRegular, {});
+          case 'subagent':
+          case 'spawn':
+          case 'wait':
+          case 'message':
+          case 'children': return jsx(IconBranchOutlineRegular, {});
+          case 'mcp':
+          case 'targets': return jsx(IconCordisPluginOutlineRegular, {});
+          case 'schedule':
+          case 'job': return jsx(IconClockOutlineRegular, {});
+          case 'ask': return jsx(IconQuestionOutlineRegular, {});
+          case 'todo': return jsx(IconChecklistOutlineRegular, {});
+          default: return jsx(IconSparkleRegular, {});
+        }
+      }
 
-        return jsx.jsxs('div', {
-          className: 'dab-ext-tool-root',
-          'data-ext-tool-call': data.callId || '',
-          'data-ext-tool-status': data.status || 'running',
-          children: [
-            jsx.jsxs('button', {
-              type: 'button',
-              className: 'dab-ext-tool-row',
-              'data-open': open ? 'true' : undefined,
-              'aria-expanded': hasDetails ? open : undefined,
-              'aria-controls': hasDetails ? cardId : undefined,
-              'aria-label': [labelText, summaryText, statusText].filter(Boolean).join(' · '),
-              disabled: !hasDetails,
-              onClick: () => {
-                if (hasDetails) setOpen((v) => !v);
-              },
+      const HUNK_RE = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/m;
+
+      function diffOpeningLine(diff) {
+        const match = diff?.unifiedDiff?.match(HUNK_RE);
+        return Number(match?.[3]) || null;
+      }
+
+      function splitContentLines(text) {
+        if (!text) return [];
+        return String(text).replace(/\r?\n$/, '').split(/\r?\n/);
+      }
+
+      function parseUnifiedDiffToHunks(diff) {
+        const { unifiedDiff, oldText, newText } = diff || {};
+        if (unifiedDiff) {
+          const hunks = [];
+          let current = null;
+          let remaining = null;
+          const flush = () => {
+            if (current && current.lines.length > 0) hunks.push(current);
+            current = null;
+            remaining = null;
+          };
+          for (const line of String(unifiedDiff).split(/\r?\n/)) {
+            const header = line.match(HUNK_RE);
+            if (header) {
+              flush();
+              const oldStart = Number(header[1]);
+              const oldLines = header[2] !== undefined ? Number(header[2]) : 1;
+              const newStart = Number(header[3]);
+              const newLines = header[4] !== undefined ? Number(header[4]) : 1;
+              current = { oldStart, oldLines, newStart, newLines, lines: [] };
+              remaining = [oldLines, newLines];
+            } else if (current && remaining && (remaining[0] > 0 || remaining[1] > 0)) {
+              const prefix = line[0];
+              if (prefix === ' ' || prefix === '-' || prefix === '+') {
+                current.lines.push(line);
+                if (prefix === ' ' || prefix === '-') remaining[0] = Math.max(0, remaining[0] - 1);
+                if (prefix === ' ' || prefix === '+') remaining[1] = Math.max(0, remaining[1] - 1);
+              }
+            }
+          }
+          flush();
+          return hunks;
+        }
+        if (typeof oldText === 'string' || typeof newText === 'string') {
+          const removed = oldText ? splitContentLines(oldText) : [];
+          const added = newText ? splitContentLines(newText) : [];
+          if (!removed.length && !added.length) return [];
+          return [{
+            oldStart: removed.length ? 1 : 0,
+            oldLines: removed.length,
+            newStart: added.length ? 1 : 0,
+            newLines: added.length,
+            lines: [
+              ...removed.map((line) => '-' + line),
+              ...added.map((line) => '+' + line),
+            ],
+          }];
+        }
+        return [];
+      }
+
+      function unifiedDiffToDiffBlocks(diff) {
+        const { path, unifiedDiff, oldText, newText } = diff;
+        if (!unifiedDiff) {
+          return typeof newText === 'string' || typeof oldText === 'string'
+            ? [{ path, oldText: oldText ?? null, newText: newText ?? '' }]
+            : [];
+        }
+        const blocks = [];
+        let remaining = null;
+        let oldLines = [];
+        let newLines = [];
+        const join = (lines) => (lines.length ? lines.join('\n') + '\n' : '');
+        const save = () => {
+          if (oldLines.length || newLines.length) {
+            blocks.push({ path, oldText: join(oldLines), newText: join(newLines) });
+          }
+          oldLines = [];
+          newLines = [];
+        };
+        for (const line of unifiedDiff.split(/\r?\n/)) {
+          const header = line.match(HUNK_RE);
+          if (header) {
+            save();
+            remaining = [Number(header[2] ?? 1), Number(header[4] ?? 1)];
+          } else if (remaining && (remaining[0] > 0 || remaining[1] > 0)) {
+            if (line[0] === ' ' || line[0] === '-') { oldLines.push(line.slice(1)); remaining[0]--; }
+            if (line[0] === ' ' || line[0] === '+') { newLines.push(line.slice(1)); remaining[1]--; }
+          }
+        }
+        save();
+        return blocks;
+      }
+
+      function countDiffs(diffs) {
+        return diffs.reduce(
+          (sum, diff) => ({
+            added: sum.added + (diff.added || 0),
+            removed: sum.removed + (diff.removed || 0),
+          }),
+          { added: 0, removed: 0 }
+        );
+      }
+
+      function normalizedDiffs(data) {
+        return (data.diffs || []).map((diff) => ({
+          ...diff,
+          path: normalizeDisplayPath(diff.path, data.isRemote),
+          oldPath: normalizeDisplayPath(diff.oldPath, data.isRemote),
+        }));
+      }
+
+      function selectTurnFileNodes(nodes) {
+        return nodes.filter(
+          (node) => node?.kind === EXT_TOOL_NODE_KIND
+            && node.data?.status === 'completed'
+            && !(typeof node.data?.exitCode === 'number' && node.data.exitCode !== 0)
+            && node.data?.diffs?.length
+        );
+      }
+
+      function groupChangedFiles(nodes, sessionId, cwd) {
+        const files = new Map();
+        for (const node of nodes) {
+          if (node?.kind !== EXT_TOOL_NODE_KIND) continue;
+          const data = node.data;
+          for (const diff of normalizedDiffs(data)) {
+            const lineStart = diffOpeningLine(diff);
+            const hunks = parseUnifiedDiffToHunks(diff);
+            const added = diff.added || 0;
+            const deleted = diff.removed || 0;
+            const existing = files.get(diff.path);
+            if (existing) {
+              existing.diffs.push(diff);
+              existing.hunks.push(...hunks);
+              existing.added += added;
+              existing.deleted += deleted;
+              existing.lineStart ||= lineStart;
+              if (diff.truncated) existing.truncated = true;
+            } else {
+              const display = relativizeToCwd(diff.path, cwd) || diff.path;
+              files.set(diff.path, {
+                path: diff.path,
+                display,
+                basename: basenameOfPath(diff.path) || diff.path,
+                lineStart,
+                sessionId: sessionId || data.sessionId || '',
+                isRemote: Boolean(data.isRemote),
+                added,
+                deleted,
+                truncated: Boolean(diff.truncated),
+                hunks,
+                diffs: [diff],
+              });
+            }
+          }
+        }
+        return [...files.values()].map((file) => {
+          const firstDiff = file.diffs[0];
+          const hasOld = file.hunks.some((h) => h.oldLines > 0) || (firstDiff && firstDiff.oldText !== null && firstDiff.oldText !== undefined && firstDiff.oldText !== '');
+          const hasNew = file.hunks.some((h) => h.newLines > 0) || (firstDiff && firstDiff.newText !== '');
+          return {
+            ...file,
+            before: file.hunks.length > 0 ? hasOld : true,
+            after: file.hunks.length > 0 ? hasNew : true,
+          };
+        });
+      }
+
+      function changesReviewAddress({ sessionId, turn }) {
+        return CHANGES_REVIEW_PREFIX + encodeURIComponent(String(sessionId || '')) + '/' + String(turn);
+      }
+
+      function parseChangesReviewAddress(address) {
+        if (typeof address !== 'string' || !address.startsWith(CHANGES_REVIEW_PREFIX)) return undefined;
+        const parts = address.slice(CHANGES_REVIEW_PREFIX.length).split('/');
+        if (parts.length !== 2) return undefined;
+        const [rawSessionId, rawTurn] = parts;
+        if (!rawSessionId || !/^[1-9]\d*$/.test(rawTurn)) return undefined;
+        try {
+          return { sessionId: decodeURIComponent(rawSessionId), turn: Number(rawTurn) };
+        } catch {
+          return undefined;
+        }
+      }
+
+      function changesReviewTabDefinition(t) {
+        return {
+          id: CHANGES_REVIEW_TAB_ID,
+          kind: CHANGES_REVIEW_TAB_KIND,
+          patterns: ['dsh-resource://agent-bridge-changes/**'],
+          priority: 'extension',
+          canOpen: (address) => parseChangesReviewAddress(address) !== undefined,
+          title: (address) => {
+            const parsed = parseChangesReviewAddress(address);
+            return parsed ? t('review.title', { turn: String(parsed.turn) }) : address;
+          },
+        };
+      }
+
+      function createReviewStore() {
+        return defineStore({
+          init: () => ({ byTab: {} }),
+          actions: {
+            navigated: (draft, tabId, revision, index) => {
+              const tab = draft.byTab[tabId];
+              if (tab === undefined) {
+                draft.byTab[tabId] = { index, split: true, wrap: false, navigated: revision };
+              } else {
+                tab.index = index;
+                tab.navigated = revision;
+              }
+            },
+            selected: (draft, tabId, index) => {
+              if (draft.byTab[tabId]) draft.byTab[tabId].index = index;
+            },
+            toggledSplit: (draft, tabId) => {
+              if (draft.byTab[tabId]) draft.byTab[tabId].split = !draft.byTab[tabId].split;
+            },
+            toggledWrap: (draft, tabId) => {
+              if (draft.byTab[tabId]) draft.byTab[tabId].wrap = !draft.byTab[tabId].wrap;
+            },
+            forget: (draft, tabId) => {
+              const next = {};
+              for (const [id, value] of Object.entries(draft.byTab)) {
+                if (id !== tabId) next[id] = value;
+              }
+              draft.byTab = next;
+            },
+          },
+        });
+      }
+
+      function turnChangesKey(sessionId, turn) {
+        return String(sessionId || '') + '\0' + String(turn);
+      }
+
+      function summarySignature(summary) {
+        if (!summary) return '';
+        return [
+          summary.cwd || '',
+          summary.isRemote ? '1' : '0',
+          ...summary.files.map((file) => [
+            file.path, file.display, file.added, file.deleted, file.hunks.length, file.truncated ? '1' : '0',
+          ].join(':')),
+        ].join('|');
+      }
+
+      function createTurnChangesRegistry() {
+        const state = createSnapshotStore({});
+        const signatures = new Map();
+        const nodesByTurn = new Map();
+
+        function commit(sessionId, turn, summary) {
+          if (!sessionId || !Number.isSafeInteger(turn) || turn < 1) return;
+          const key = turnChangesKey(sessionId, turn);
+          const sig = summarySignature(summary);
+          if (signatures.get(key) === sig) return;
+          signatures.set(key, sig);
+          state.update((draft) => {
+            if (summary && summary.files.length > 0) draft[key] = summary;
+            else delete draft[key];
+          });
+        }
+
+        return {
+          state,
+          recordTurn(sessionId, turn, files, { cwd, isRemote } = {}) {
+            if (!sessionId || !Number.isSafeInteger(turn) || turn < 1) return;
+            const totals = files.reduce(
+              (sum, file) => ({ added: sum.added + file.added, deleted: sum.deleted + file.deleted }),
+              { added: 0, deleted: 0 }
+            );
+            commit(sessionId, turn, files.length > 0 ? {
+              sessionId,
+              turn,
+              cwd: cwd || '',
+              isRemote: Boolean(isRemote),
+              files,
+              total: files.length,
+              added: totals.added,
+              deleted: totals.deleted,
+            } : null);
+          },
+          recordNode(node) {
+            const data = node?.data;
+            const turn = node?.location?.turn;
+            const sessionId = data?.sessionId;
+            if (!sessionId || !Number.isSafeInteger(turn) || turn < 1) return;
+            if (!selectTurnFileNodes([node]).length) return;
+            const key = turnChangesKey(sessionId, turn);
+            let bucket = nodesByTurn.get(key);
+            if (!bucket) {
+              bucket = new Map();
+              nodesByTurn.set(key, bucket);
+            }
+            bucket.set(data.callId || String(node.anchorSeq), node);
+            const existing = state.getSnapshot()[key];
+            const files = groupChangedFiles([...bucket.values()], sessionId, existing?.cwd);
+            this.recordTurn(sessionId, turn, files, {
+              cwd: existing?.cwd,
+              isRemote: Boolean(data.isRemote || existing?.isRemote),
+            });
+          },
+          reset() {
+            signatures.clear();
+            nodesByTurn.clear();
+            state.set({});
+          },
+        };
+      }
+
+      // =========================================================================
+      // Shared FileDiff (1:1 parity with @deepseek-ai/dsh-client-ui-deliverables)
+      // =========================================================================
+
+      function hunkRows(hunk) {
+        let oldNo = hunk.oldStart;
+        let newNo = hunk.newStart;
+        return hunk.lines.map((line) => {
+          const text = line.slice(1);
+          if (line[0] === '+') return { kind: 'add', old: undefined, new: newNo++, text };
+          if (line[0] === '-') return { kind: 'del', old: oldNo++, new: undefined, text };
+          return { kind: 'context', old: oldNo++, new: newNo++, text };
+        });
+      }
+
+      function splitRows(hunk) {
+        const rows = [];
+        let dels = [];
+        let adds = [];
+        const flush = () => {
+          for (let at = 0; at < Math.max(dels.length, adds.length); at += 1) {
+            const left = dels[at];
+            const right = adds[at];
+            rows.push({ ...(left !== undefined ? { left } : {}), ...(right !== undefined ? { right } : {}) });
+          }
+          dels = [];
+          adds = [];
+        };
+        for (const row of hunkRows(hunk)) {
+          if (row.kind === 'del') dels.push({ no: row.old, text: row.text, kind: 'del' });
+          else if (row.kind === 'add') adds.push({ no: row.new, text: row.text, kind: 'add' });
+          else {
+            flush();
+            rows.push({
+              left: { no: row.old, text: row.text, kind: 'context' },
+              right: { no: row.new, text: row.text, kind: 'context' },
+            });
+          }
+        }
+        flush();
+        return rows;
+      }
+
+      function renderedHunks(hunks) {
+        let budget = MAX_RENDERED_LINES;
+        const kept = [];
+        for (const hunk of hunks) {
+          if (budget === 0) return { hunks: kept, truncated: true };
+          kept.push(hunk.lines.length <= budget ? hunk : { ...hunk, lines: hunk.lines.slice(0, budget) });
+          budget -= Math.min(budget, hunk.lines.length);
+        }
+        return { hunks: kept, truncated: hunks.some((hunk, at) => kept[at] !== hunk) };
+      }
+
+      function highlightedSide(rows, side, highlighter) {
+        const source = [];
+        for (const row of rows) {
+          const no = row[side];
+          if (no !== undefined) source.push({ no, text: row.text });
+        }
+        if (!source.length) return new Map();
+        const highlighted = highlighter(source.map((line) => line.text).join('\n'));
+        if (!highlighted) return undefined;
+        return new Map(source.map((line, index) => [line.no, highlighted[index] ?? []]));
+      }
+
+      function hunkHighlights(hunk, highlighter) {
+        const rows = hunkRows(hunk);
+        return {
+          old: highlightedSide(rows, 'old', highlighter),
+          new: highlightedSide(rows, 'new', highlighter),
+        };
+      }
+
+      function hunkHeaderText(hunk) {
+        return '@@ -' + hunk.oldStart + ',' + hunk.oldLines + ' +' + hunk.newStart + ',' + hunk.newLines + ' @@';
+      }
+
+      function splitRowKind(row) {
+        return row.left?.kind === 'del' ? 'del' : (row.right?.kind === 'add' ? 'add' : 'context');
+      }
+
+      function DiffText({ text, spans }) {
+        return jsx('span', {
+          className: 'dab-diff-text',
+          'data-diff-code': spans === undefined ? undefined : '',
+          children: spans === undefined
+            ? text
+            : spans.map((span, index) => jsx('span', { style: span.style, children: span.text }, index)),
+        });
+      }
+
+      function SplitColumns({ hunks, highlights }) {
+        const paired = useMemo(
+          () => hunks.map((hunk) => ({ header: hunkHeaderText(hunk), rows: splitRows(hunk) })),
+          [hunks]
+        );
+        const columns = useRef({ left: null, right: null });
+        const offsets = useRef({ left: { scrollLeft: 0, scrollTop: 0 }, right: { scrollLeft: 0, scrollTop: 0 } });
+        const follow = (side) => (event) => {
+          const peer = side === 'left' ? 'right' : 'left';
+          const other = columns.current[peer];
+          if (!other) return;
+          for (const axis of ['scrollLeft', 'scrollTop']) {
+            const value = event.currentTarget[axis];
+            if (offsets.current[side][axis] === value) continue;
+            offsets.current[side][axis] = value;
+            other[axis] = value;
+            offsets.current[peer][axis] = other[axis];
+          }
+        };
+        return jsx('div', {
+          className: 'dab-diff-columns',
+          children: ['left', 'right'].map((side) => jsx('div', {
+            className: 'dab-diff-column',
+            'data-diff-side': side,
+            ref: (element) => { columns.current[side] = element; },
+            onScroll: follow(side),
+            children: paired.map((hunk, position) => jsxs('section', {
+              className: 'dab-diff-hunk',
               children: [
-                jsx.jsx('span', {
-                  className: 'dab-ext-tool-leading',
-                  'data-running': isRunning ? 'true' : undefined,
-                  'aria-hidden': 'true',
-                  children: jsx.jsx(ExternalToolCategoryIcon, { category: data.category || 'tool', size: 14 }),
+                jsx('div', { className: 'dab-diff-hunk-header', 'data-diff-hunk-header': '', children: hunk.header }),
+                hunk.rows.map((row, at) => {
+                  const cell = row[side];
+                  const spans = cell === undefined
+                    ? undefined
+                    : highlights[position]?.[side === 'left' ? 'old' : 'new']?.get(cell.no);
+                  return jsxs('div', {
+                    className: 'dab-diff-side-line ' + (cell === undefined ? 'dab-diff-empty' : 'dab-diff-' + cell.kind),
+                    'data-diff-line': splitRowKind(row),
+                    children: [
+                      jsx('span', { className: 'dab-diff-number', children: cell?.no ?? '' }),
+                      jsx(DiffText, { text: cell?.text ?? '', spans }),
+                    ],
+                  }, at);
                 }),
-                jsx.jsx('span', {
-                  className: 'dab-ext-tool-title',
-                  children: labelText,
+              ],
+            }, position)),
+          }, side)),
+        });
+      }
+
+      function FileDiff({ file, split, wrap, t }) {
+        const { hunks, truncated } = useMemo(() => renderedHunks(file?.hunks || []), [file?.hunks]);
+        const highlighter = useCodeHighlighter(languageForPath(file?.path || ''));
+        const highlights = useMemo(() => hunks.map((hunk) => hunkHighlights(hunk, highlighter)), [hunks, highlighter]);
+        if (!file) return jsx('p', { className: 'dab-diff-status', children: t('diff.missing') });
+        const hasAdditions = hunks.some((hunk) => hunk.lines.some((line) => line.startsWith('+')));
+        const hasDeletions = hunks.some((hunk) => hunk.lines.some((line) => line.startsWith('-')));
+        const oneSided = hasAdditions !== hasDeletions;
+        const effectiveSplit = Boolean(split) && !oneSided;
+        const noteKey = !file.before ? 'diff.created' : (!file.after ? 'diff.deleted' : (!hunks.length ? 'diff.unchanged' : null));
+
+        return jsxs('div', {
+          className: 'dab-diff-body',
+          'data-review-view': effectiveSplit ? 'split' : 'unified',
+          'data-review-wrap': wrap || undefined,
+          children: [
+            noteKey && jsx('p', {
+              className: 'dab-diff-note',
+              'data-diff-note': hunks.length === 0 ? 'empty' : 'metadata',
+              children: t(noteKey),
+            }),
+            file.truncated && jsx('p', { className: 'dab-diff-note', children: t('diff.truncated') }),
+            truncated && jsx('p', {
+              className: 'dab-diff-note',
+              'data-diff-truncated': '',
+              children: t('diff.truncatedCount', { count: String(MAX_RENDERED_LINES) }),
+            }),
+            effectiveSplit && !wrap
+              ? jsx(SplitColumns, { hunks, highlights })
+              : hunks.map((hunk, position) => {
+                const highlighted = highlights[position];
+                return jsxs('section', {
+                  className: 'dab-diff-hunk',
+                  children: [
+                    jsx('div', { className: 'dab-diff-hunk-header', 'data-diff-hunk-header': '', children: hunkHeaderText(hunk) }),
+                    effectiveSplit
+                      ? splitRows(hunk).map((row, at) => jsxs('div', {
+                        className: 'dab-diff-split-line',
+                        'data-diff-line': splitRowKind(row),
+                        children: [
+                          jsxs('span', {
+                            className: 'dab-diff-cell ' + (row.left === undefined ? 'dab-diff-empty' : 'dab-diff-' + row.left.kind),
+                            children: [
+                              jsx('span', { className: 'dab-diff-number', children: row.left?.no ?? '' }),
+                              jsx(DiffText, {
+                                text: row.left?.text ?? '',
+                                spans: row.left === undefined ? undefined : highlighted?.old?.get(row.left.no),
+                              }),
+                            ],
+                          }),
+                          jsxs('span', {
+                            className: 'dab-diff-cell ' + (row.right === undefined ? 'dab-diff-empty' : 'dab-diff-' + row.right.kind),
+                            children: [
+                              jsx('span', { className: 'dab-diff-number', children: row.right?.no ?? '' }),
+                              jsx(DiffText, {
+                                text: row.right?.text ?? '',
+                                spans: row.right === undefined ? undefined : highlighted?.new?.get(row.right.no),
+                              }),
+                            ],
+                          }),
+                        ],
+                      }, at))
+                      : hunkRows(hunk).map((row, at) => jsxs('div', {
+                        className: 'dab-diff-line dab-diff-' + row.kind,
+                        'data-diff-line': row.kind,
+                        children: [
+                          jsx('span', { className: 'dab-diff-number', children: row.old ?? '' }),
+                          jsx('span', { className: 'dab-diff-number', children: row.new ?? '' }),
+                          jsx('span', {
+                            className: 'dab-diff-sign',
+                            children: row.kind === 'add' ? '+' : (row.kind === 'del' ? '-' : ' '),
+                          }),
+                          jsx(DiffText, {
+                            text: row.text,
+                            spans: row.kind === 'add' ? highlighted?.new?.get(row.new) : highlighted?.old?.get(row.old),
+                          }),
+                        ],
+                      }, at)),
+                  ],
+                }, position);
+              }),
+          ],
+        });
+      }
+
+      // =========================================================================
+      // Turn-Tail Compact ChangedFiles Card (60px collapsed + HoverCard preview)
+      // =========================================================================
+
+      function DiffCounts({ added, deleted, t }) {
+        return jsxs(Fragment, {
+          children: [
+            jsx('span', { className: 'dab-cf-added', children: t('changes.added', { count: GROUPED_NUM.format(added) }) }),
+            jsx('span', { className: 'dab-cf-deleted', children: t('changes.deleted', { count: GROUPED_NUM.format(deleted) }) }),
+          ],
+        });
+      }
+
+      function ChangedFileHoverPreview({ file, t }) {
+        return jsxs('div', {
+          className: 'dab-diff-root dab-cf-preview',
+          'data-changes-hover-preview': '',
+          children: [
+            jsx('div', {
+              className: 'dab-diff-header',
+              children: jsx(PathLabel, { path: file.display || file.path, className: 'dab-cf-preview-path' }),
+            }),
+            jsx(FileDiff, { file, split: false, wrap: false, t }),
+          ],
+        });
+      }
+
+      const EMPTY_TURN_NODES = [];
+
+      function sameTurnNodes(left, right) {
+        return left.length === right.length && left.every((node, index) => node === right[index]);
+      }
+
+      function selectTurnDiffNodes(snapshot, turnNumber) {
+        const keys = snapshot?.locations?.getTurn?.(turnNumber);
+        if (!keys || !keys.length) return EMPTY_TURN_NODES;
+        const selected = selectTurnFileNodes(keys.map((key) => snapshot?.nodes?.get?.(key)));
+        return selected.length ? selected : EMPTY_TURN_NODES;
+      }
+
+      function selectSessionLinkMeta(snapshot, fallbackSessionId) {
+        let sessionId = fallbackSessionId || '';
+        let isRemote = false;
+        const values = snapshot?.nodes?.values?.();
+        if (values) {
+          for (const node of values) {
+            if (node?.kind !== EXT_TOOL_NODE_KIND) continue;
+            if (!sessionId && node.data?.sessionId) sessionId = node.data.sessionId;
+            if (node.data?.isRemote === true) isRemote = true;
+            if (sessionId && isRemote) break;
+          }
+        }
+        return sessionId + '\0' + (isRemote ? '1' : '0');
+      }
+
+      function ExternalTurnTailView({
+        turn,
+        openFile,
+        sessionId,
+        useChat,
+        useSessions,
+        fileLinks,
+        turnChanges,
+        openChangesReview,
+      }) {
+        const { t } = useBridgeI18n();
+        const cardRef = useRef(null);
+        const marker = useRef(null);
+        const pathDescId = useId();
+        const [expanded, setExpanded] = useState(false);
+
+        const turnNumber = turn?.turn ?? turn;
+        const currentNodes = useChat((snapshot) => selectTurnDiffNodes(snapshot, turnNumber), sameTurnNodes);
+        const metaKey = useChat((snapshot) => selectSessionLinkMeta(snapshot, sessionId));
+        const sep = metaKey.indexOf('\0');
+        const trackedSessionId = sep >= 0 ? metaKey.slice(0, sep) : (sessionId || '');
+        const isRemote = sep >= 0 && metaKey.slice(sep + 1) === '1';
+        const cwd = typeof useSessions === 'function'
+          ? useSessions((sessions) => sessions?.byId?.[trackedSessionId]?.cwd)
+          : undefined;
+
+        const hasNativeDeliverables = Boolean(turn?.data?.get?.('deliverables')?.changes);
+        const files = useMemo(
+          () => (hasNativeDeliverables ? [] : groupChangedFiles(currentNodes, trackedSessionId || sessionId, cwd)),
+          [hasNativeDeliverables, currentNodes, trackedSessionId, sessionId, cwd]
+        );
+
+        useEffect(
+          () => fileLinks?.track(marker.current, { sessionId: trackedSessionId, openFile, isRemote }),
+          [fileLinks, openFile, trackedSessionId, isRemote]
+        );
+
+        useEffect(() => {
+          if (!turnChanges || !trackedSessionId || !Number.isSafeInteger(turnNumber) || turnNumber < 1) return;
+          if (files.length > 0) {
+            turnChanges.recordTurn(trackedSessionId, turnNumber, files, { cwd, isRemote });
+          }
+        }, [turnChanges, trackedSessionId, turnNumber, files, cwd, isRemote]);
+
+        const hiddenMarker = jsx('span', { ref: marker, hidden: true });
+        if (!files.length) return hiddenMarker;
+
+        const totalAdded = files.reduce((sum, f) => sum + f.added, 0);
+        const totalDeleted = files.reduce((sum, f) => sum + f.deleted, 0);
+        const singleFile = files.length === 1 ? files[0] : undefined;
+        const foldable = files.length > COLLAPSED_ROWS;
+        const rows = foldable && !expanded ? files.slice(0, COLLAPSED_ROWS) : files;
+
+        const openReview = (index) => {
+          if (!trackedSessionId || !Number.isSafeInteger(turnNumber)) return;
+          turnChanges?.recordTurn(trackedSessionId, turnNumber, files, { cwd, isRemote });
+          openChangesReview?.({ sessionId: trackedSessionId, turn: turnNumber }, index);
+        };
+
+        const header = jsxs('button', {
+          type: 'button',
+          className: 'dab-cf-header',
+          'aria-label': singleFile ? t('changes.viewDiff', { name: singleFile.display }) : t('changes.openReview'),
+          'aria-describedby': singleFile ? pathDescId : undefined,
+          onClick: () => openReview(0),
+          children: [
+            jsx('span', {
+              className: 'dab-cf-tile',
+              children: singleFile
+                ? jsx(FileTypeIcon, { path: singleFile.path, size: 20 })
+                : jsx(FileTypeIcon, { kind: 'code', size: 20 }),
+            }),
+            jsxs('span', {
+              className: 'dab-cf-titles',
+              children: [
+                jsx('span', {
+                  className: 'dab-cf-title',
+                  children: singleFile
+                    ? t('changes.singleTitle', { name: singleFile.basename })
+                    : t('changes.title', { count: String(files.length) }),
                 }),
-                summaryText && jsx.jsx('span', { className: 'dab-ext-tool-dot', 'aria-hidden': 'true', children: '·' }),
-                summaryText && jsx.jsx('span', {
-                  className: 'dab-ext-tool-summary',
-                  'data-error': isError ? 'true' : undefined,
-                  title: summaryText,
-                  children: summaryText,
+                jsxs('span', {
+                  className: 'dab-cf-stat',
+                  children: [
+                    jsx('span', {
+                      className: 'dab-cf-stat-counts',
+                      children: jsx(DiffCounts, { added: totalAdded, deleted: totalDeleted, t }),
+                    }),
+                    jsx('span', { className: 'dab-cf-preview-hint', children: t('changes.preview') }),
+                  ],
                 }),
-                typeof data.exitCode === 'number' && data.exitCode !== 0 && jsx.jsx('span', {
-                  className: 'dab-ext-tool-exit',
-                  children: t('tool.exit', { code: data.exitCode }),
-                }),
-                hasDetails && jsx.jsx(ChevronDownTiny, { size: 13 }),
               ],
             }),
-            open && hasDetails && jsx.jsxs('div', {
-              id: cardId,
-              role: 'region',
-              'aria-label': labelText,
-              className: 'dab-ext-tool-card',
+          ],
+        });
+
+        return jsxs(Fragment, {
+          children: [
+            hiddenMarker,
+            jsxs('div', {
+              ref: cardRef,
+              className: 'dab-cf-card',
+              'data-changed-files': '',
+              'data-single': singleFile ? 'true' : undefined,
               children: [
-                (data.input || target) && jsx.jsxs('div', {
-                  className: 'dab-ext-tool-section',
-                  children: [
-                    jsx.jsxs('div', {
-                      className: 'dab-ext-tool-sec-label',
-                      children: [
-                        jsx.jsx('span', { children: category === 'command' ? t('tool.sectionCommand') : t('tool.sectionInput') }),
-                        jsx.jsx('span', {
-                          className: 'dab-mono',
-                          children: [data.hostLabel, data.name].filter(Boolean).join(' · '),
+                singleFile
+                  ? jsxs(Fragment, {
+                    children: [
+                      jsx(HoverCard, {
+                        variant: 'preview',
+                        widthAnchorRef: cardRef,
+                        openDelayMs: 500,
+                        anchor: header,
+                        content: jsx(ChangedFileHoverPreview, { file: singleFile, t }),
+                      }),
+                      jsx('span', { id: pathDescId, hidden: true, children: singleFile.path }),
+                    ],
+                  })
+                  : header,
+                !singleFile && jsx('ul', {
+                  className: 'dab-cf-list',
+                  children: rows.map((file, index) => jsxs('li', {
+                    children: [
+                      jsx(HoverCard, {
+                        variant: 'preview',
+                        widthAnchorRef: cardRef,
+                        openDelayMs: 500,
+                        content: jsx(ChangedFileHoverPreview, { file, t }),
+                        anchor: jsxs('button', {
+                          type: 'button',
+                          className: 'dab-cf-row',
+                          'aria-label': t('changes.viewDiff', { name: file.display }),
+                          'aria-describedby': pathDescId + '-' + index,
+                          onClick: () => openReview(index),
+                          children: [
+                            jsx('span', { className: 'dab-cf-path', children: file.display }),
+                            jsx('span', {
+                              className: 'dab-cf-counts',
+                              children: jsx(DiffCounts, { added: file.added, deleted: file.deleted, t }),
+                            }),
+                          ],
                         }),
-                      ],
-                    }),
-                    jsx.jsx('pre', {
-                      className: 'dab-ext-tool-pre',
-                      children: data.input || target,
-                    }),
-                  ],
+                      }),
+                      jsx('span', { id: pathDescId + '-' + index, hidden: true, children: file.path }),
+                    ],
+                  }, file.path)),
                 }),
-                data.output && jsx.jsxs('div', {
-                  className: 'dab-ext-tool-section',
+                foldable && jsxs('button', {
+                  type: 'button',
+                  className: 'dab-cf-toggle',
+                  'aria-expanded': expanded,
+                  'aria-label': t(expanded ? 'changes.collapseAria' : 'changes.expandAria', { count: String(files.length) }),
+                  onClick: () => setExpanded((value) => !value),
                   children: [
-                    jsx.jsx('div', { className: 'dab-ext-tool-sec-label', children: t('tool.sectionOutput') }),
-                    jsx.jsx('pre', {
-                      className: 'dab-ext-tool-pre',
-                      children: data.output,
-                    }),
-                  ],
-                }),
-                data.error && jsx.jsxs('div', {
-                  className: 'dab-ext-tool-section',
-                  children: [
-                    jsx.jsx('div', { className: 'dab-ext-tool-sec-label', children: t('tool.sectionError') }),
-                    jsx.jsx('pre', {
-                      className: 'dab-ext-tool-pre',
-                      'data-error': 'true',
-                      children: data.error,
-                    }),
+                    jsx('span', { children: t(expanded ? 'changes.collapse' : 'changes.all', { count: String(files.length) }) }),
+                    expanded ? jsx(IconChevronUpOutlineRegular, {}) : jsx(IconChevronDownOutlineRegular, {}),
                   ],
                 }),
               ],
@@ -5723,11 +7065,460 @@ window.__ModuleLoader__.load({
         });
       }
 
+      // =========================================================================
+      // Right Sidebar Changes Review Tab (1:1 parity with native ReviewTab)
+      // =========================================================================
+
+      function navigatedIndex(params) {
+        const index = params?.index;
+        return typeof index === 'number' && Number.isSafeInteger(index) && index >= 0 ? index : undefined;
+      }
+
+      function ExternalChangesReviewTab({
+        useTabInfo,
+        sessionId,
+        useSessions,
+        useStore,
+        actions,
+        useTurnChanges,
+      }) {
+        const { t } = useBridgeI18n();
+        const { tab } = useTabInfo();
+        const { navigation, signal } = tab;
+        const coordinates = useMemo(() => parseChangesReviewAddress(tab.contentId), [tab.contentId]);
+        const targetSessionId = coordinates?.sessionId || sessionId;
+        const targetTurn = coordinates?.turn;
+        const cwd = typeof useSessions === 'function'
+          ? useSessions((sessions) => sessions?.byId?.[targetSessionId]?.cwd)
+          : undefined;
+        const summary = useTurnChanges((map) => (
+          coordinates ? map[turnChangesKey(coordinates.sessionId, coordinates.turn)] : undefined
+        ));
+        const tabState = useStore((store) => store.byTab[tab.id]);
+        const [menuOpen, setMenuOpen] = useState(false);
+
+        useEffect(() => {
+          if (tabState?.navigated === navigation?.revision) return;
+          actions.navigated(tab.id, navigation?.revision ?? 0, navigatedIndex(navigation?.params) ?? tabState?.index ?? 0);
+        }, [tabState, navigation?.revision, navigation?.params, actions, tab.id]);
+
+        useEffect(() => {
+          if (!signal) return;
+          const forget = () => actions.forget(tab.id);
+          signal.addEventListener('abort', forget, { once: true });
+          return () => signal.removeEventListener('abort', forget);
+        }, [signal, actions, tab.id]);
+
+        const files = summary?.files || [];
+        const index = tabState !== undefined && files[tabState.index] !== undefined ? tabState.index : 0;
+        const file = files[index];
+        const split = tabState?.split !== false;
+        const wrap = tabState?.wrap === true;
+
+        const openWholeFile = () => {
+          if (!file) return;
+          const lineOpts = file.lineStart ? { params: { line: file.lineStart } } : undefined;
+          if (file.isRemote) {
+            tab.actions.openResource(remoteFileAddress(targetSessionId, file.path), lineOpts);
+          } else {
+            tab.actions.openResource(localFileAddress(targetSessionId, cwd || summary?.cwd, file.path), lineOpts);
+          }
+        };
+
+        return jsxs('div', {
+          className: 'dab-diff-root dab-review-root',
+          'data-changes-review': '',
+          'data-review-state': file ? 'ready' : 'missing',
+          children: [
+            jsxs('div', {
+              className: 'dab-diff-header',
+              children: [
+                !file
+                  ? jsx('span', {
+                    className: 'dab-review-selector-label',
+                    children: targetTurn ? t('review.title', { turn: String(targetTurn) }) : tab.title,
+                  })
+                  : jsx(Menu, {
+                    className: 'dab-review-selector',
+                    open: menuOpen,
+                    autoFocus: true,
+                    portal: true,
+                    align: 'start',
+                    dense: true,
+                    onClose: () => setMenuOpen(false),
+                    anchor: jsxs('button', {
+                      type: 'button',
+                      className: 'dab-review-selector-btn',
+                      'aria-haspopup': 'menu',
+                      'aria-expanded': menuOpen,
+                      'aria-label': t('review.selectFile'),
+                      title: file.display,
+                      'data-review-file': file.path,
+                      onClick: () => setMenuOpen((value) => !value),
+                      children: [
+                        jsx(PathLabel, { path: file.display }),
+                        jsx(IconChevronDownOutlineRegular, { size: 12 }),
+                      ],
+                    }),
+                    items: files.map((entry, at) => ({
+                      id: String(at),
+                      label: jsxs('span', {
+                        className: 'dab-review-menu-item',
+                        children: [
+                          jsx('span', { className: 'dab-review-menu-path', children: entry.display }),
+                          jsx('span', {
+                            className: 'dab-review-menu-counts',
+                            children: jsx(DiffCounts, { added: entry.added, deleted: entry.deleted, t }),
+                          }),
+                        ],
+                      }),
+                    })),
+                    selectedId: String(index),
+                    onSelect: (id) => {
+                      actions.selected(tab.id, Number(id));
+                      setMenuOpen(false);
+                    },
+                  }),
+                file && jsx('span', {
+                  className: 'dab-review-counts',
+                  children: jsx(DiffCounts, { added: file.added, deleted: file.deleted, t }),
+                }),
+                jsxs('span', {
+                  className: 'dab-review-tools',
+                  children: [
+                    jsx(Tooltip, {
+                      label: t(split ? 'review.unified' : 'review.split'),
+                      side: 'bottom',
+                      delayMs: 500,
+                      children: jsx('button', {
+                        type: 'button',
+                        className: 'dab-review-tool',
+                        'aria-pressed': split,
+                        'aria-label': t('review.splitAria'),
+                        'data-review-tool': 'split',
+                        onClick: () => actions.toggledSplit(tab.id),
+                        children: jsx(IconCompareSplitOutlineRegular, { className: 'dab-review-compare-icon' }),
+                      }),
+                    }),
+                    jsx(Tooltip, {
+                      label: t(wrap ? 'review.nowrap' : 'review.wrap'),
+                      side: 'bottom',
+                      delayMs: 500,
+                      children: jsx('button', {
+                        type: 'button',
+                        className: 'dab-review-tool',
+                        'aria-pressed': wrap,
+                        'aria-label': t('review.wrapAria'),
+                        'data-review-tool': 'wrap',
+                        onClick: () => actions.toggledWrap(tab.id),
+                        children: wrap ? jsx(IconNowrapFillRegular, {}) : jsx(IconWrapFillRegular, {}),
+                      }),
+                    }),
+                    file && jsx(Tooltip, {
+                      label: t('review.openFile'),
+                      side: 'bottom',
+                      delayMs: 500,
+                      children: jsx('button', {
+                        type: 'button',
+                        className: 'dab-review-tool',
+                        'aria-label': t('review.openFileAria', { name: file.display }),
+                        'data-review-tool': 'open-file',
+                        onClick: openWholeFile,
+                        children: jsx(IconInspectOutlineRegular, {}),
+                      }),
+                    }),
+                  ],
+                }),
+              ],
+            }),
+            file
+              ? jsx(FileDiff, { file, split, wrap, t })
+              : jsx('p', { className: 'dab-diff-status', children: t('diff.missing') }),
+          ],
+        });
+      }
+
+      // =========================================================================
+      // Collapsed Drawer External Tool Call Row (1:1 parity with native ToolRow)
+      // =========================================================================
+
+      function parseReadOutputLines(output) {
+        const raw = splitContentLines(output);
+        if (!raw.length) return [];
+        const numbered = raw.every((line) => /^\s*\d+(?:[:\t|]|(?:\s*\u2192))/.test(line));
+        if (numbered) {
+          return raw.map((line, index) => {
+            const m = line.match(/^\s*(\d+)(?:[:\t|]\s?|\s*\u2192\s?)(.*)$/);
+            return { number: m ? Number(m[1]) : index + 1, text: m ? m[2] : line };
+          });
+        }
+        return raw.map((text, index) => ({ number: index + 1, text }));
+      }
+
+      function ExternalToolNodeView({ node, cwd, openFile, sessionId, fileLinks, useDisclosure }) {
+        const { t } = useBridgeI18n();
+        const data = node?.data || {};
+        const nativeDisclosure = typeof useDisclosure === 'function' ? useDisclosure() : null;
+        const [localOpen, setLocalOpen] = useState(false);
+        const expanded = nativeDisclosure ? nativeDisclosure.expanded : localOpen;
+        const toggleExpand = useCallback(() => {
+          if (nativeDisclosure) nativeDisclosure.toggle();
+          else setLocalOpen((v) => !v);
+        }, [nativeDisclosure]);
+
+        const isRunning = data.status === 'running';
+        const isError = data.status === 'failed' || (typeof data.exitCode === 'number' && data.exitCode !== 0);
+        const category = resolveToolCategory(data);
+        const rawTarget = NATIVE_ACTION_CATEGORIES.has(category) && typeof data.target === 'string'
+          ? translateLegacyToolTarget(data.target)
+          : normalizeDisplayPath(data.target, data.isRemote);
+        const displayTarget = FILE_LINK_CATEGORIES.has(category) && rawTarget
+          ? (relativizeToCwd(rawTarget, cwd) || rawTarget)
+          : rawTarget;
+
+        const files = useMemo(
+          () => groupChangedFiles([node], sessionId || data.sessionId, cwd),
+          [node, sessionId, data.sessionId, cwd]
+        );
+        const diffs = useMemo(() => files.flatMap((file) => file.diffs), [files]);
+        const diffBlocks = useMemo(
+          () => files.flatMap((file) => file.diffs.flatMap((diff) => unifiedDiffToDiffBlocks({ ...diff, path: file.display }))),
+          [files]
+        );
+        const diffStats = useMemo(() => (diffs.length ? countDiffs(diffs) : null), [diffs]);
+        const diffLabels = useMemo(() => buildDiffLabels(t), [t]);
+        const readLabels = useMemo(() => buildReadLabels(t), [t]);
+        const terminalLabels = useMemo(() => buildTerminalLabels(t), [t]);
+
+        const hasExitBadge = typeof data.exitCode === 'number' && data.exitCode !== 0;
+        const summaryText = displayTarget
+          || (isError && !hasExitBadge && data.error ? data.error.replace(/\s+/g, ' ').trim() : '')
+          || data.name
+          || '';
+        const hasDetails = Boolean(data.input || data.output || data.error || data.hostLabel || diffBlocks.length);
+        const open = expanded && hasDetails;
+        const customLabel = isBuiltinDefaultToolLabel(data.label) ? '' : data.label;
+        const labelText = category ? t('tool.cat.' + category) : (customLabel || t('tool.defaultLabel'));
+        const statusText = isRunning
+          ? t('tool.statusRunning')
+          : (isError ? t('tool.statusFailed') : null);
+
+        const canClickFileSummary = Boolean(
+          !isRunning && !isError && !hasExitBadge && FILE_LINK_CATEGORIES.has(category) && rawTarget
+          && (data.isRemote ? fileLinks?.openRemote : typeof openFile === 'function')
+        );
+        const targetLine = files[0]?.lineStart || null;
+        const onSummaryFileClick = useCallback((event) => {
+          event.stopPropagation();
+          openLocalOrRemoteFile({
+            file: {
+              path: rawTarget,
+              lineStart: targetLine,
+              sessionId: sessionId || data.sessionId,
+              isRemote: Boolean(data.isRemote),
+            },
+            openFile,
+            openRemoteFile: (f) => fileLinks?.openRemote(f),
+          });
+        }, [rawTarget, targetLine, sessionId, data.sessionId, data.isRemote, openFile, fileLinks]);
+        const onSummaryLinkKeyDown = useCallback((event) => {
+          if (event.key === 'Enter' || event.key === ' ') event.stopPropagation();
+        }, []);
+
+        const readLines = useMemo(
+          () => (open && !diffBlocks.length && category === 'read' && data.output && !isError
+            ? parseReadOutputLines(data.output)
+            : []),
+          [open, diffBlocks.length, category, data.output, isError]
+        );
+
+        const collapsedContent = summaryText !== '' && jsxs(Fragment, {
+          children: [
+            jsx('span', { className: 'dab-tool-sep', 'data-shimmer-decoration': '', 'aria-hidden': 'true' }),
+            canClickFileSummary
+              ? jsx('button', {
+                type: 'button',
+                className: 'dab-tool-file-link',
+                title: rawTarget,
+                onClick: onSummaryFileClick,
+                onKeyDown: onSummaryLinkKeyDown,
+                children: jsx(TextShimmer, { children: summaryText }),
+              })
+              : jsx('span', {
+                className: 'dab-tool-summary' + (isError && !hasExitBadge ? ' dab-tool-summary-error' : ''),
+                title: rawTarget || summaryText,
+                children: jsx(TextShimmer, { children: summaryText }),
+              }),
+            hasExitBadge && jsxs(Tag, {
+              tone: 'neutral',
+              className: 'dab-tool-exit-badge',
+              children: [
+                jsx('span', { className: 'dab-tool-exit-dot', 'aria-hidden': 'true' }),
+                t('tool.exit', { code: data.exitCode }),
+              ],
+            }),
+            diffStats && !isError && jsxs(TextShimmer, {
+              className: 'dab-tool-suffix dab-tool-diff-stat',
+              children: [
+                jsx('span', { className: 'dab-tool-diff-added', children: '+' + diffStats.added }),
+                ' ',
+                jsx('span', { className: 'dab-tool-diff-removed', children: '-' + diffStats.removed }),
+              ],
+            }),
+          ],
+        });
+
+        let expandedBody = null;
+        if (open) {
+          if (diffBlocks.length > 0) {
+            expandedBody = jsxs('div', {
+              className: 'dab-tool-body-wrap',
+              children: [
+                jsx(DiffBlock, {
+                  diffs: diffBlocks,
+                  labels: diffLabels,
+                  maxLines: 9,
+                  className: 'dab-tool-body-block',
+                }),
+                diffs.some((diff) => diff.truncated) && jsx('p', {
+                  className: 'dab-diff-note',
+                  children: t('diff.truncated'),
+                }),
+                isError && (data.error || data.output) && jsx('div', {
+                  className: 'dab-tool-io-card',
+                  children: jsxs('div', {
+                    className: 'dab-tool-io-section',
+                    children: [
+                      jsx('span', { className: 'dab-tool-io-label', children: t('tool.sectionError') }),
+                      jsx('span', { className: 'dab-tool-io-text', 'data-error': '', children: data.error || data.output }),
+                    ],
+                  }),
+                }),
+              ],
+            });
+          } else if (category === 'command' && (data.input || rawTarget)) {
+            expandedBody = jsx('div', {
+              className: 'dab-tool-body-wrap',
+              children: jsx(TerminalBlock, {
+                command: data.input || rawTarget,
+                output: data.output || data.error || undefined,
+                exitCode: typeof data.exitCode === 'number' ? data.exitCode : undefined,
+                running: isRunning,
+                runStateDot: false,
+                maxLines: Infinity,
+                labels: terminalLabels,
+                className: 'dab-tool-body-block dab-tool-terminal-body',
+              }),
+            });
+          } else if (readLines.length > 0) {
+            expandedBody = jsx('div', {
+              className: 'dab-tool-body-wrap',
+              children: jsx(ReadBlock, {
+                label: displayTarget || rawTarget,
+                lines: readLines,
+                totalLines: readLines.length,
+                maxLines: 12,
+                lang: languageForPath(rawTarget || ''),
+                labels: readLabels,
+                className: 'dab-tool-body-block',
+              }),
+            });
+          } else {
+            const inputText = data.input || rawTarget || '';
+            const outText = data.output || '';
+            const errText = data.error || '';
+            expandedBody = jsx('div', {
+              className: 'dab-tool-body-wrap',
+              children: jsxs('div', {
+                className: 'dab-tool-io-card',
+                children: [
+                  inputText && jsxs('div', {
+                    className: 'dab-tool-io-section',
+                    children: [
+                      jsx('span', {
+                        className: 'dab-tool-io-label',
+                        children: category === 'command' ? t('tool.sectionCommand') : t('tool.sectionInput'),
+                      }),
+                      jsx('span', { className: 'dab-tool-io-text', children: inputText }),
+                    ],
+                  }),
+                  inputText && (outText || errText) && jsx('span', { className: 'dab-tool-io-divider', 'aria-hidden': 'true' }),
+                  outText && jsxs('div', {
+                    className: 'dab-tool-io-section',
+                    children: [
+                      jsx('span', { className: 'dab-tool-io-label', children: t('tool.sectionOutput') }),
+                      jsx('span', { className: 'dab-tool-io-text', children: outText }),
+                    ],
+                  }),
+                  outText && errText && jsx('span', { className: 'dab-tool-io-divider', 'aria-hidden': 'true' }),
+                  errText && jsxs('div', {
+                    className: 'dab-tool-io-section',
+                    children: [
+                      jsx('span', { className: 'dab-tool-io-label', children: t('tool.sectionError') }),
+                      jsx('span', { className: 'dab-tool-io-text', 'data-error': '', children: errText }),
+                    ],
+                  }),
+                ],
+              }),
+            });
+          }
+        }
+
+        return jsxs('div', {
+          className: 'dab-tool-root',
+          'data-ext-tool-call': data.callId || '',
+          'data-ext-tool-status': data.status || 'running',
+          children: [
+            statusText && jsx('span', { className: 'dab-sr-only', children: statusText }),
+            jsx(DisclosureRow, {
+              rowClassName: 'dab-tool-row',
+              leadingClassName: 'dab-tool-leading',
+              titleClassName: 'dab-tool-title',
+              icon: renderToolCategoryIcon(category),
+              title: labelText,
+              running: isRunning,
+              open,
+              expandable: hasDetails,
+              expandOnRowClick: true,
+              keepContentWhenOpen: true,
+              onToggle: toggleExpand,
+              collapsedContent,
+              children: expandedBody,
+            }),
+          ],
+        });
+      }
+
+      function ExternalChangesReviewTabTitle({ useTabInfo }) {
+        const { t } = useBridgeI18n();
+        const { tab } = useTabInfo();
+        const parsed = parseChangesReviewAddress(tab?.contentId);
+        const label = parsed?.turn ? t('review.title', { turn: String(parsed.turn) }) : (tab?.title || '');
+        return jsx(Fragment, { children: label });
+      }
+
       module.exports = {
         EXT_TOOL_EVENT_TYPE,
-        LEGACY_EXT_TOOL_EVENT_TYPE,
         EXT_TOOL_NODE_KIND,
+        CHANGES_REVIEW_TAB_ID,
+        CHANGES_REVIEW_TAB_KIND,
+        changesReviewAddress,
+        parseChangesReviewAddress,
+        changesReviewTabDefinition,
+        createReviewStore,
+        createTurnChangesRegistry,
         mergeExternalToolState,
+        parseUnifiedDiffToHunks,
+        unifiedDiffToDiffBlocks,
+        diffOpeningLine,
+        groupChangedFiles,
+        selectTurnFileNodes,
+        selectTurnDiffNodes,
+        selectSessionLinkMeta,
+        FileDiff,
+        ExternalTurnTailView,
+        ExternalChangesReviewTab,
+        ExternalChangesReviewTabTitle,
         ExternalToolNodeView,
       };
     };
@@ -5744,6 +7535,14 @@ window.__ModuleLoader__.load({
       const { ExternalAgentsSection } = require('./settings-section.cjs');
       const { UnifiedDirectoryFlow } = require('./directory-modal.cjs');
       const {
+        REMOTE_FILE_TAB_ID,
+        remoteFileAddress,
+        remoteFileTabDefinition,
+        RemoteFileTabTitle,
+        RemoteFileTab,
+        createFileLinkInterceptor,
+      } = require('./file-preview.cjs');
+      const {
         SUBAGENT_CHAT_KIND,
         buildSubagentChatAddress,
         createBtwNodeClient,
@@ -5751,10 +7550,17 @@ window.__ModuleLoader__.load({
       } = require('./btw-dock.cjs');
       const {
         EXT_TOOL_EVENT_TYPE,
-        LEGACY_EXT_TOOL_EVENT_TYPE,
         EXT_TOOL_NODE_KIND,
+        CHANGES_REVIEW_TAB_ID,
+        changesReviewAddress,
+        changesReviewTabDefinition,
+        createReviewStore,
+        createTurnChangesRegistry,
         mergeExternalToolState,
         ExternalToolNodeView,
+        ExternalTurnTailView,
+        ExternalChangesReviewTab,
+        ExternalChangesReviewTabTitle,
       } = require('./tool-rows.cjs');
 
       const PANEL_ID = 'external-agents';
@@ -5827,6 +7633,41 @@ window.__ModuleLoader__.load({
 
       function apply(ctx) {
         ctx.effect(() => acquireStyle(), 'dsh-agent-bridge: styles');
+        let officialSidebarCtrl = null;
+        const turnChanges = createTurnChangesRegistry();
+        ctx.effect(() => () => turnChanges.reset(), 'dsh-agent-bridge: turn changes');
+        if (typeof ctx.on === 'function') {
+          ctx.on('connection/reset', () => turnChanges.reset());
+        }
+
+        const openRemoteFile = (file) => {
+          if (!file?.sessionId || !file?.path || typeof officialSidebarCtrl?.openResource !== 'function') return;
+          officialSidebarCtrl.openResource(
+            remoteFileAddress(file.sessionId, file.path),
+            file.lineStart ? { params: { line: file.lineStart } } : undefined
+          );
+        };
+        const openChangesReview = (coordinates, index = 0) => {
+          if (!coordinates?.sessionId || !coordinates?.turn || typeof officialSidebarCtrl?.openResource !== 'function') return;
+          officialSidebarCtrl.openResource(changesReviewAddress(coordinates), { params: { index } });
+        };
+
+        const fileLinks = createFileLinkInterceptor({ onOpenRemoteFile: openRemoteFile });
+        ctx.effect(() => {
+          if (typeof document === 'undefined') return;
+          document.addEventListener?.('click', fileLinks.onClick, true);
+          return () => document.removeEventListener?.('click', fileLinks.onClick, true);
+        }, 'dsh-agent-bridge: chat file links');
+
+        ctx.slots.inject('conversation.chat.turnTail', () => ctx.slots.register(
+          {
+            name: 'conversation.chat.turnTail',
+            id: 'dsh-multi-agent-turn-tail',
+            order: 20,
+            inject: () => ({ fileLinks, turnChanges, openChangesReview }),
+          },
+          ExternalTurnTailView
+        ));
 
         // Bind to DSH native `ctx.locale` when mounted so language toggles in
         // General Settings immediately switch our plugin's UI between zh & en.
@@ -5919,8 +7760,7 @@ window.__ModuleLoader__.load({
           )
         );
 
-        // Register native monochrome chat rows for external Agent tool calls
-        // (`plugin:agent-bridge/tool` + legacy `agent-bridge/tool`)
+        // Register native monochrome chat rows for external Agent tool calls.
         ctx.inject(['uiConversation'], (convCtx) => {
           const matchExtTool = (event) => {
             const cid = event?.data?.callId;
@@ -5937,7 +7777,6 @@ window.__ModuleLoader__.load({
                 target: 'chat',
                 match: {
                   [EXT_TOOL_EVENT_TYPE]: matchExtTool,
-                  [LEGACY_EXT_TOOL_EVENT_TYPE]: matchExtTool,
                 },
                 start: (_context, match) => mergeExternalToolState(null, match.event),
                 update: (context, match) => mergeExternalToolState(context.state, match.event),
@@ -5961,7 +7800,7 @@ window.__ModuleLoader__.load({
                   ) {
                     return current;
                   }
-                  return {
+                  const viewNode = {
                     key: context.key,
                     kind: EXT_TOOL_NODE_KIND,
                     id: context.id,
@@ -5971,6 +7810,8 @@ window.__ModuleLoader__.load({
                     visibility: 'visible',
                     data: state,
                   };
+                  queueMicrotask(() => turnChanges.recordNode(viewNode));
+                  return viewNode;
                 },
               }),
             'dsh-agent-bridge: ext-tool conversation node'
@@ -5982,6 +7823,7 @@ window.__ModuleLoader__.load({
             {
               name: 'conversation.chat.node',
               key: EXT_TOOL_NODE_KIND,
+              inject: () => ({ fileLinks }),
             },
             ExternalToolNodeView
           )
@@ -6037,8 +7879,7 @@ window.__ModuleLoader__.load({
           registerFlow('workspace.picker.directoryFlow');
         });
 
-        // Native `[BTW]` subagent tab auto-opener (legacy self-built `/btw` sidebar retired in v1.5)
-        let officialSidebarCtrl = null;
+        // Native `[BTW]` subagent tab auto-opener
         let sessionsSvc = null;
 
         const pendingSidebarOpens = new Set();
@@ -6146,12 +7987,66 @@ window.__ModuleLoader__.load({
           }, 'dsh-agent-bridge: sessions binding');
         });
 
-        // Observe right sidebar controller solely to open native `subagentchat` tabs for `/btw`
+        // Observe right sidebar controller to open subagent, changes-review, and remote-file tabs
         ctx.inject(['sidebarRight'], (srCtx) => {
           officialSidebarCtrl = srCtx.sidebarRight;
           srCtx.effect(() => () => {
             if (officialSidebarCtrl === srCtx.sidebarRight) officialSidebarCtrl = null;
           }, 'dsh-agent-bridge: sidebarRight controller');
+        });
+
+        // Register native right-sidebar tab types (changes review + SSH remote file preview)
+        ctx.inject(['sidebarRightTabs'], (tabsCtx) => {
+          tabsCtx.effect(
+            () => tabsCtx.sidebarRightTabs.register(changesReviewTabDefinition(t)),
+            'dsh-agent-bridge: changes-review tab type'
+          );
+          tabsCtx.effect(
+            () => tabsCtx.slots.inject('sidebar.right.pane.tab', () => tabsCtx.slots.register(
+              {
+                name: 'sidebar.right.pane.tab',
+                key: CHANGES_REVIEW_TAB_ID,
+                store: createReviewStore(),
+                inject: () => ({ hooks: { turnChanges: turnChanges.state } }),
+              },
+              ExternalChangesReviewTab
+            )),
+            'dsh-agent-bridge: changes-review tab body'
+          );
+          tabsCtx.effect(
+            () => tabsCtx.slots.inject('sidebar.right.pane.tab.title', () => tabsCtx.slots.register(
+              {
+                name: 'sidebar.right.pane.tab.title',
+                key: CHANGES_REVIEW_TAB_ID,
+              },
+              ExternalChangesReviewTabTitle
+            )),
+            'dsh-agent-bridge: changes-review tab title'
+          );
+          tabsCtx.effect(
+            () => tabsCtx.sidebarRightTabs.register(remoteFileTabDefinition()),
+            'dsh-agent-bridge: remote-file tab type'
+          );
+          tabsCtx.effect(
+            () => tabsCtx.slots.inject('sidebar.right.pane.tab', () => tabsCtx.slots.register(
+              {
+                name: 'sidebar.right.pane.tab',
+                key: REMOTE_FILE_TAB_ID,
+              },
+              RemoteFileTab
+            )),
+            'dsh-agent-bridge: remote-file tab body'
+          );
+          tabsCtx.effect(
+            () => tabsCtx.slots.inject('sidebar.right.pane.tab.title', () => tabsCtx.slots.register(
+              {
+                name: 'sidebar.right.pane.tab.title',
+                key: REMOTE_FILE_TAB_ID,
+              },
+              RemoteFileTabTitle
+            )),
+            'dsh-agent-bridge: remote-file tab title'
+          );
         });
       }
 

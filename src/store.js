@@ -342,6 +342,7 @@ export class BridgeStore {
     this.dataDir = path.resolve(dataDir || resolveDataDir());
     this.configFile = path.join(this.dataDir, 'config.json');
     this.linksFile = path.join(this.dataDir, 'links.json');
+    this.catalogsFile = path.join(this.dataDir, 'catalogs.json');
     this.authRoot = path.join(this.dataDir, 'auth');
     this.anchorsRoot = path.join(this.dataDir, 'anchors');
     this.runtimeRoot = path.join(this.dataDir, 'runtime');
@@ -349,6 +350,17 @@ export class BridgeStore {
     this.presetIdOverride = typeof presetId === 'string' && presetId.trim() ? presetId.trim() : null;
     this.config = this._loadConfig();
     this.links = this._loadLinks();
+    this.catalogs = this._loadCatalogs();
+  }
+
+  _loadCatalogs() {
+    try {
+      if (!fs.existsSync(this.catalogsFile)) return {};
+      const parsed = JSON.parse(fs.readFileSync(this.catalogsFile, 'utf8'));
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+    } catch {
+      return {};
+    }
   }
 
   _loadConfig() {
@@ -1048,6 +1060,31 @@ export class BridgeStore {
       return true;
     }
     return false;
+  }
+
+  getCachedCatalog(engine) {
+    const entry = this.catalogs?.[engine];
+    if (!entry || !Array.isArray(entry.models) || entry.models.length === 0) return null;
+    return {
+      models: entry.models,
+      updatedAt: typeof entry.updatedAt === 'string' ? entry.updatedAt : null,
+    };
+  }
+
+  setCachedCatalog(engine, models) {
+    if (!engine || !Array.isArray(models) || models.length === 0) return null;
+    const nextEntry = {
+      models,
+      updatedAt: new Date().toISOString(),
+    };
+    const prevModels = this.catalogs?.[engine]?.models;
+    const changed = JSON.stringify(prevModels || null) !== JSON.stringify(models);
+    const candidate = { ...(this.catalogs || {}), [engine]: nextEntry };
+    if (changed || !this.catalogs?.[engine]?.updatedAt) {
+      atomicWriteJson(this.catalogsFile, candidate);
+    }
+    this.catalogs = candidate;
+    return nextEntry;
   }
 
   deleteLinksForHost(hostId, engine = null) {

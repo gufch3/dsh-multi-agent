@@ -1,9 +1,19 @@
 "use strict";
 
 const React = require("react");
-const ReactDOM = require("react-dom");
 const jsx = require("react/jsx-runtime");
 const { useState, useEffect, useCallback, useMemo, useRef } = React;
+const {
+  Button,
+  Checkbox,
+  IconCloseOutlineRegular,
+  IconFolderCloseRegular,
+  IconFolderOpenOutlineRegular,
+  IconPlusOutlineRegular,
+  Input,
+  Modal,
+  Pill,
+} = require("@deepseek-ai/dsh-client-ui-primitives");
 const {
   apiCall,
   buildPosixCrumbs,
@@ -11,19 +21,10 @@ const {
   LOCAL_VIRTUAL_ROOT,
   isDirectoryPickerUnavailableError,
 } = require("./api.cjs");
-const {
-  OsIcon,
-  FolderOutlineIcon,
-  DriveOutlineIcon,
-  NativePickerIcon,
-  CloseIcon,
-  PlusIcon,
-} = require("./icons.cjs");
+const { OsIcon, DriveOutlineIcon } = require("./icons.cjs");
 const { SshHostPicker } = require("./hosts-ui.cjs");
 const { useRemoteDirListing, RemoteDirList } = require("./remote-browser.cjs");
 const { useBridgeI18n, localizedError, translateMessage } = require("./i18n.cjs");
-
-const FOCUSABLE_SELECTOR = 'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
 /**
  * Unified Local + Remote SSH directory picker registered into DSH's native
@@ -66,9 +67,6 @@ function UnifiedDirectoryFlow(props) {
   const abortRef = useRef(null);
   const activeTabRef = useRef('local');
   const useBridgeLocalRef = useRef(Boolean(hasNativeDesktopPicker));
-  const dialogRef = useRef(null);
-  const focusOptions = useRef(null);
-  focusOptions.current = { busy, submitting, onCancel };
 
   const remoteBrowser = useRemoteDirListing({
     onPlatformDetected: (hostId, platform) => {
@@ -205,62 +203,6 @@ function UnifiedDirectoryFlow(props) {
       if (platformRefreshTimer) clearTimeout(platformRefreshTimer);
     };
   }, [open, hasNativeDesktopPicker, loadBridgeState, loadLocalDir, remoteBrowser.abort, remoteBrowser.setError]);
-
-  // Focus trap (Tab / Shift+Tab), focus restoration, and Escape close
-  useEffect(() => {
-    if (!open || typeof document === 'undefined') return;
-    const opener = document.activeElement;
-    const visibleControls = (dialog) => Array.from(dialog.querySelectorAll(FOCUSABLE_SELECTOR)).filter((el) => {
-      if (el.disabled) return false;
-      const style = typeof window !== 'undefined' && typeof window.getComputedStyle === 'function'
-        ? window.getComputedStyle(el)
-        : null;
-      if (style && (style.display === 'none' || style.visibility === 'hidden')) return false;
-      if (typeof el.getClientRects === 'function' && el.getClientRects().length === 0) return false;
-      return el.offsetParent !== null || style?.position === 'fixed';
-    });
-    const focusTimer = setTimeout(() => {
-      const dialog = dialogRef.current;
-      if (dialog) (visibleControls(dialog)[0] || dialog).focus();
-    }, 0);
-
-    const onKeyDown = (e) => {
-      const current = focusOptions.current;
-      if (e.key === 'Escape' && !current.busy && !current.submitting) {
-        e.preventDefault?.();
-        e.stopPropagation?.();
-        current.onCancel?.();
-        return;
-      }
-      if (e.key === 'Tab') {
-        const dialog = dialogRef.current;
-        if (!dialog) return;
-        const focusables = visibleControls(dialog);
-        e.preventDefault?.();
-        e.stopPropagation?.();
-        if (focusables.length === 0) {
-          dialog.focus();
-          return;
-        }
-        const curIdx = focusables.indexOf(document.activeElement);
-        let nextIdx;
-        if (curIdx < 0) {
-          nextIdx = e.shiftKey ? focusables.length - 1 : 0;
-        } else {
-          nextIdx = (curIdx + (e.shiftKey ? -1 : 1) + focusables.length) % focusables.length;
-        }
-        focusables[nextIdx].focus();
-      }
-    };
-    window.addEventListener('keydown', onKeyDown, true);
-    return () => {
-      clearTimeout(focusTimer);
-      window.removeEventListener('keydown', onKeyDown, true);
-      if (opener && opener.isConnected && typeof opener.focus === 'function') {
-        try { opener.focus(); } catch {}
-      }
-    };
-  }, [open]);
 
   const switchTab = (nextTab) => {
     abortRef.current?.abort();
@@ -404,7 +346,7 @@ function UnifiedDirectoryFlow(props) {
     }
   };
 
-  if (!open || typeof document === 'undefined') return null;
+  if (!open) return null;
 
   const isLocalTab = activeTab === 'local';
   const isAddSshTab = activeTab === '__add_ssh__';
@@ -426,19 +368,28 @@ function UnifiedDirectoryFlow(props) {
     : '';
   const activeParentPath = isLocalTab ? derivedLocalParent : remoteListing?.parentPath;
 
-  const modal = jsx.jsx('div', {
-    className: 'dab-modal-backdrop',
-    'data-unified-directory-dialog': 'true',
-    onMouseDown: (e) => {
-      if (e.target === e.currentTarget && !isBusy) onCancel?.();
+  return jsx.jsx(Modal, {
+    open,
+    onClose: () => {
+      if (!isBusy) onCancel?.();
     },
+    title: t('dirModal.title'),
+    className: 'dab-dir-modal',
+    headless: true,
     children: jsx.jsxs('div', {
-      ref: dialogRef,
-      tabIndex: -1,
-      className: 'dab-modal',
-      role: 'dialog',
-      'aria-modal': 'true',
-      'aria-labelledby': 'dab-dir-modal-title',
+      className: 'dab-dir-modal-scope',
+      'data-unified-directory-dialog': 'true',
+      onKeyDown: (e) => {
+        if (e.key !== 'Escape') return;
+        if (editingPath) {
+          e.stopPropagation();
+          setEditingPath(false);
+        } else if (creatingFolder) {
+          e.stopPropagation();
+          setCreatingFolder(false);
+          setNewFolderName('');
+        }
+      },
       children: [
         // Modal Header + Host Tabs + Breadcrumbs
         jsx.jsxs('div', {
@@ -447,14 +398,15 @@ function UnifiedDirectoryFlow(props) {
             jsx.jsxs('div', {
               className: 'dab-modal-title-row',
               children: [
-                jsx.jsx('h3', { id: 'dab-dir-modal-title', className: 'dab-modal-title', children: t('dirModal.title') }),
-                jsx.jsx('button', {
-                  type: 'button',
+                jsx.jsx('h2', { id: 'dab-dir-modal-title', className: 'dab-modal-title', children: t('dirModal.title') }),
+                jsx.jsx(Button, {
+                  variant: 'ghost',
+                  size: 'sm',
                   className: 'dab-modal-close',
                   'aria-label': t('common.close'),
                   disabled: isBusy,
                   onClick: () => onCancel?.(),
-                  children: jsx.jsx(CloseIcon, { size: 15 }),
+                  children: jsx.jsx(IconCloseOutlineRegular, { size: 14 }),
                 }),
               ],
             }),
@@ -474,12 +426,13 @@ function UnifiedDirectoryFlow(props) {
                 switchTab(tabIds[nextIdx]);
               },
               children: [
-                jsx.jsxs('button', {
-                  type: 'button',
+                jsx.jsxs(Pill, {
+                  active: isLocalTab,
                   role: 'tab',
                   'aria-selected': isLocalTab,
-                  className: 'dab-host-tab' + (isLocalTab ? ' dab-host-tab-active' : ''),
+                  className: 'dab-host-tab',
                   'data-host-tab': 'local',
+                  'data-modal-autofocus': '',
                   disabled: isBusy,
                   onClick: () => switchTab('local'),
                   children: [
@@ -492,11 +445,11 @@ function UnifiedDirectoryFlow(props) {
                   ],
                 }),
                 sshHosts.map((h) =>
-                  jsx.jsxs('button', {
-                    type: 'button',
+                  jsx.jsxs(Pill, {
+                    active: activeTab === h.id,
                     role: 'tab',
                     'aria-selected': activeTab === h.id,
-                    className: 'dab-host-tab' + (activeTab === h.id ? ' dab-host-tab-active' : ''),
+                    className: 'dab-host-tab',
                     'data-host-tab': h.id,
                     disabled: isBusy,
                     onClick: () => switchTab(h.id),
@@ -510,16 +463,16 @@ function UnifiedDirectoryFlow(props) {
                     ],
                   }, h.id)
                 ),
-                jsx.jsxs('button', {
-                  type: 'button',
+                jsx.jsxs(Pill, {
+                  active: isAddSshTab,
                   role: 'tab',
                   'aria-selected': isAddSshTab,
-                  className: 'dab-host-tab' + (isAddSshTab ? ' dab-host-tab-active' : ''),
+                  className: 'dab-host-tab',
                   'data-host-tab': '__add_ssh__',
                   disabled: isBusy,
                   onClick: () => switchTab('__add_ssh__'),
                   children: [
-                    jsx.jsx(PlusIcon, { size: 12.5 }),
+                    jsx.jsx(IconPlusOutlineRegular, { size: 12.5 }),
                     jsx.jsx('span', { children: t('dirModal.addSsh') }),
                   ],
                 }),
@@ -531,23 +484,23 @@ function UnifiedDirectoryFlow(props) {
                   className: 'dab-crumb-bar',
                   onSubmit: handlePathSubmit,
                   children: [
-                    jsx.jsx('input', {
-                      className: 'dab-input dab-mono',
-                      style: { flex: '1 1 auto' },
+                    jsx.jsx(Input, {
+                      className: 'dab-input-grow dab-mono',
                       autoFocus: true,
                       value: pathDraft,
                       onChange: (e) => setPathDraft(e.target.value),
                       placeholder: isLocalTab ? t('dirModal.localPathPlaceholder') : t('dirModal.remotePathPlaceholder'),
                     }),
-                    jsx.jsx('button', {
+                    jsx.jsx(Button, {
                       type: 'submit',
-                      className: 'dab-btn dab-btn-sm dab-btn-primary',
+                      size: 'sm',
+                      variant: 'primary',
                       disabled: isBusy || isLoading,
                       children: t('common.jump'),
                     }),
-                    jsx.jsx('button', {
-                      type: 'button',
-                      className: 'dab-btn dab-btn-sm',
+                    jsx.jsx(Button, {
+                      size: 'sm',
+                      variant: 'outline',
                       disabled: isBusy,
                       onClick: () => setEditingPath(false),
                       children: t('common.cancel'),
@@ -557,18 +510,18 @@ function UnifiedDirectoryFlow(props) {
               : jsx.jsxs('div', {
                   className: 'dab-crumb-bar',
                   children: [
-                    jsx.jsx('button', {
-                      type: 'button',
-                      className: 'dab-btn dab-btn-sm',
+                    jsx.jsx(Button, {
+                      size: 'sm',
+                      variant: 'outline',
                       disabled: isBusy || isLoading || (!isLocalTab && !activeRemoteHost),
                       onClick: () => isLocalTab
                         ? loadLocalDir(localListing?.home)
                         : (activeRemoteHost && loadRemoteDir(activeRemoteHost.id, '~', showHidden)),
                       children: t('common.home'),
                     }),
-                    activeParentPath && activeParentPath !== currentPath && jsx.jsx('button', {
-                      type: 'button',
-                      className: 'dab-btn dab-btn-sm',
+                    activeParentPath && activeParentPath !== currentPath && jsx.jsx(Button, {
+                      size: 'sm',
+                      variant: 'outline',
                       title: t('common.goUp'),
                       'aria-label': t('common.goUp'),
                       disabled: isBusy || isLoading || (!isLocalTab && !activeRemoteHost),
@@ -597,20 +550,18 @@ function UnifiedDirectoryFlow(props) {
                         }, c.path)
                       ),
                     }),
-                    isLocalTab && hasNativeDesktopPicker && typeof pickNativeDirectory === 'function' && jsx.jsxs('button', {
-                      type: 'button',
-                      className: 'dab-btn dab-btn-sm',
+                    isLocalTab && hasNativeDesktopPicker && typeof pickNativeDirectory === 'function' && jsx.jsx(Button, {
+                      size: 'sm',
+                      variant: 'outline',
+                      icon: jsx.jsx(IconFolderOpenOutlineRegular, { size: 14 }),
                       title: t('common.systemPickerTitle'),
                       disabled: isBusy,
                       onClick: () => void handlePickNativeLocal(),
-                      children: [
-                        jsx.jsx(NativePickerIcon, { size: 13 }),
-                        jsx.jsx('span', { children: t('common.systemPicker') }),
-                      ],
+                      children: t('common.systemPicker'),
                     }),
-                    jsx.jsx('button', {
-                      type: 'button',
-                      className: 'dab-btn dab-btn-sm',
+                    jsx.jsx(Button, {
+                      size: 'sm',
+                      variant: 'outline',
                       disabled: isBusy || isLoading,
                       onClick: () => {
                         setPathDraft(isLocalVirtualRoot ? '' : currentPath);
@@ -654,27 +605,26 @@ function UnifiedDirectoryFlow(props) {
                   ? jsx.jsxs(React.Fragment, {
                       children: [
                         creatingFolder && !isLocalVirtualRoot && jsx.jsxs('form', {
-                          className: 'dab-row',
+                          className: 'dab-row dab-new-folder-form',
                           onSubmit: handleCreateLocalFolder,
-                          style: { paddingBottom: '6px' },
                           children: [
-                            jsx.jsx('input', {
-                              className: 'dab-input',
-                              style: { flex: '1 1 auto' },
+                            jsx.jsx(Input, {
+                              className: 'dab-input-grow',
                               autoFocus: true,
                               value: newFolderName,
                               onChange: (e) => setNewFolderName(e.target.value),
                               placeholder: t('common.newFolderPlaceholder'),
                             }),
-                            jsx.jsx('button', {
+                            jsx.jsx(Button, {
                               type: 'submit',
-                              className: 'dab-btn dab-btn-sm dab-btn-primary',
+                              size: 'sm',
+                              variant: 'primary',
                               disabled: isBusy || !newFolderName.trim(),
                               children: t('common.create'),
                             }),
-                            jsx.jsx('button', {
-                              type: 'button',
-                              className: 'dab-btn dab-btn-sm',
+                            jsx.jsx(Button, {
+                              size: 'sm',
+                              variant: 'outline',
                               onClick: () => {
                                 setCreatingFolder(false);
                                 setNewFolderName('');
@@ -697,13 +647,14 @@ function UnifiedDirectoryFlow(props) {
                                     children: [
                                       ent.isDrive
                                         ? jsx.jsx(DriveOutlineIcon, { size: 15 })
-                                        : jsx.jsx(FolderOutlineIcon, { size: 15 }),
+                                        : jsx.jsx(IconFolderCloseRegular, { size: 15, className: 'dab-dir-icon' }),
                                       jsx.jsx('span', { className: 'dab-dir-name-text', children: ent.name }),
                                     ],
                                   }),
-                                  jsx.jsx('button', {
-                                    type: 'button',
-                                    className: 'dab-btn dab-btn-sm dab-row-open-btn',
+                                  jsx.jsx(Button, {
+                                    size: 'sm',
+                                    variant: 'outline',
+                                    className: 'dab-row-open-btn',
                                     disabled: isBusy,
                                     onClick: () => handleOpenLocal(ent.path),
                                     children: t('common.open'),
@@ -735,10 +686,9 @@ function UnifiedDirectoryFlow(props) {
             !isLocalTab && activeRemoteHost && jsx.jsxs('div', {
               className: 'dab-row',
               children: [
-                jsx.jsx('span', { className: 'dab-label', style: { whiteSpace: 'nowrap' }, children: t('dirModal.workspaceName') }),
-                jsx.jsx('input', {
-                  className: 'dab-input',
-                  style: { flex: '1 1 200px' },
+                jsx.jsx('span', { className: 'dab-label dab-nowrap', children: t('dirModal.workspaceName') }),
+                jsx.jsx(Input, {
+                  className: 'dab-input-grow',
                   value: remoteTitleDraft,
                   onChange: (e) => setRemoteTitleDraft(e.target.value),
                   placeholder: activeRemoteHost.name + ' · ' + (currentBaseName || t('dirModal.root')),
@@ -751,27 +701,20 @@ function UnifiedDirectoryFlow(props) {
                 jsx.jsxs('div', {
                   className: 'dab-actions',
                   children: [
-                    jsx.jsxs('label', {
-                      className: 'dab-muted',
-                      style: { display: 'inline-flex', alignItems: 'center', gap: '5px', cursor: 'pointer' },
-                      children: [
-                        jsx.jsx('input', {
-                          type: 'checkbox',
-                          checked: showHidden,
-                          onChange: (e) => {
-                            const next = e.target.checked;
-                            setShowHidden(next);
-                            if (!isLocalTab && activeRemoteHost && currentPath) {
-                              loadRemoteDir(activeRemoteHost.id, currentPath, next);
-                            }
-                          },
-                        }),
-                        t('common.showHidden'),
-                      ],
+                    jsx.jsx(Checkbox, {
+                      checked: showHidden,
+                      label: t('common.showHidden'),
+                      className: 'dab-compact-checkbox',
+                      onChange: (next) => {
+                        setShowHidden(next);
+                        if (!isLocalTab && activeRemoteHost && currentPath) {
+                          loadRemoteDir(activeRemoteHost.id, currentPath, next);
+                        }
+                      },
                     }),
-                    isLocalTab && !isLocalVirtualRoot && jsx.jsx('button', {
-                      type: 'button',
-                      className: 'dab-btn dab-btn-sm',
+                    isLocalTab && !isLocalVirtualRoot && jsx.jsx(Button, {
+                      size: 'sm',
+                      variant: 'outline',
                       disabled: isBusy || !currentPath,
                       onClick: () => setCreatingFolder((v) => !v),
                       children: t('common.newFolder'),
@@ -781,16 +724,16 @@ function UnifiedDirectoryFlow(props) {
                 jsx.jsxs('div', {
                   className: 'dab-actions',
                   children: [
-                    jsx.jsx('button', {
-                      type: 'button',
-                      className: 'dab-btn dab-btn-sm',
+                    jsx.jsx(Button, {
+                      size: 'sm',
+                      variant: 'outline',
                       disabled: isBusy,
                       onClick: () => onCancel?.(),
                       children: t('common.cancel'),
                     }),
-                    jsx.jsx('button', {
-                      type: 'button',
-                      className: 'dab-btn dab-btn-sm dab-btn-primary',
+                    jsx.jsx(Button, {
+                      size: 'sm',
+                      variant: 'primary',
                       disabled: isBusy || isLoading || !currentPath || isLocalVirtualRoot,
                       onClick: () => isLocalTab
                         ? handleOpenLocal(currentPath)
@@ -810,8 +753,6 @@ function UnifiedDirectoryFlow(props) {
       ],
     }),
   });
-
-  return ReactDOM.createPortal(modal, document.body);
 }
 
 module.exports = { UnifiedDirectoryFlow };

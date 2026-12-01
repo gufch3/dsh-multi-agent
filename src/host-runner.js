@@ -2,11 +2,22 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
+import { StringDecoder } from 'node:string_decoder';
 import { expandHome, sanitizeEnvMap } from './store.js';
 
 export const APP_DATA_DIR_NAME = 'antigravity-acp';
 export const AUTH_MANAGED_MARKER = '.dsh-bridge-auth-managed';
 export const REMOTE_RUNTIME_FILENAME = '.dsh-bridge-runtime.json';
+export const MAX_PREVIEW_BYTES = 131072;
+
+export function decodeFilePreview(bytes, size, maxBytes = MAX_PREVIEW_BYTES) {
+  const truncated = size > maxBytes;
+  if (bytes.subarray(0, 8192).includes(0)) return { binary: true, truncated, size, totalLines: 0 };
+  const decoder = new StringDecoder('utf8');
+  const content = decoder.write(bytes.subarray(0, maxBytes)) + (truncated ? '' : decoder.end());
+  const totalLines = content ? content.split('\n').length - Number(content.endsWith('\n')) : 0;
+  return { binary: false, truncated, size, totalLines, content };
+}
 
 export function isElectronExecutable(binPath, { execPath = process.execPath, versions = process.versions } = {}) {
   const clean = String(binPath || '').trim();
@@ -464,20 +475,23 @@ export function killProcessTree(proc) {
   }
 }
 
-export function runCommandCapture(command, args, { env = process.env, timeoutMs = 15000 } = {}) {
+export function runCommandCapture(command, args, { env = process.env, timeoutMs = 15000, maxStdoutBytes = 32768 } = {}) {
   return new Promise((resolve) => {
-    let stdout = '';
+    const chunks = [];
+    let stdoutBytes = 0;
+    let stdoutOverflow = false;
     let stderr = '';
     let settled = false;
-    let proc;
+    let timer;
 
     const finish = (result) => {
       if (settled) return;
       settled = true;
       if (timer) clearTimeout(timer);
-      resolve(result);
+      resolve({ stdout: Buffer.concat(chunks, stdoutBytes).toString('utf8'), stdoutOverflow, stderr, ...result });
     };
 
+    let proc;
     try {
       proc = spawn(command, args, {
         stdio: ['ignore', 'pipe', 'pipe'],
@@ -485,29 +499,34 @@ export function runCommandCapture(command, args, { env = process.env, timeoutMs 
         windowsHide: true,
       });
     } catch (err) {
-      finish({ code: -1, stdout: '', stderr: err?.message || String(err), timedOut: false, spawnError: err });
+      finish({ code: -1, stderr: err?.message || String(err), timedOut: false, spawnError: err });
       return;
     }
 
     proc.stdout?.on('data', (d) => {
-      if (stdout.length < 32768) stdout += d.toString('utf8');
+      const retained = Math.min(d.length, Math.max(0, maxStdoutBytes - stdoutBytes));
+      if (retained) chunks.push(d.subarray(0, retained));
+      stdoutBytes += retained;
+      if (retained < d.length) stdoutOverflow = true;
     });
     proc.stderr?.on('data', (d) => {
       if (stderr.length < 32768) stderr += d.toString('utf8');
     });
 
-    const timer = timeoutMs > 0
+    timer = timeoutMs > 0
       ? setTimeout(() => {
           killProcessTree(proc);
-          finish({ code: -1, stdout, stderr: `${stderr}\nCommand timed out after ${timeoutMs}ms`.trim(), timedOut: true });
+          finish({ code: -1, stderr: `${stderr}\nCommand timed out after ${timeoutMs}ms`.trim(), timedOut: true });
         }, timeoutMs)
       : null;
 
-    proc.once('error', (err) => {
-      finish({ code: -1, stdout, stderr: err?.message || String(err), timedOut: false, spawnError: err });
-    });
-    proc.once('exit', (code, signal) => {
-      finish({ code: code ?? -1, signal, stdout, stderr, timedOut: false });
+    let spawnError;
+    proc.once('error', (err) => { spawnError = err; });
+    proc.once('close', (code, signal) => {
+      finish({
+        code: code ?? -1, signal, timedOut: false,
+        ...(spawnError ? { stderr: spawnError.message, spawnError } : {}),
+      });
     });
   });
 }
@@ -697,6 +716,67 @@ export function listWindowsDriveRoots() {
 export class HostRunner {
   constructor({ logger = console } = {}) {
     this.logger = logger;
+  }
+
+  async readRemoteFile({ host, rootCwd, remotePath, maxBytes = MAX_PREVIEW_BYTES, timeoutMs = 15000 }) {
+    if (host?.type !== 'ssh') throw new Error('SSH host required');
+    if (typeof remotePath !== 'string' || !remotePath.trim() || /[\0\r\n]/.test(remotePath)
+      || /^[\\/]{2}/.test(remotePath)) throw new Error('Invalid remote path');
+    if (!Number.isSafeInteger(maxBytes) || maxBytes < 1 || maxBytes > MAX_PREVIEW_BYTES) {
+      throw new RangeError('Invalid preview byte limit');
+    }
+    const limit = maxBytes + 1;
+    const script = `
+CDPATH=
+export CDPATH
+ROOT=${posixPathExpr(rootCwd)}
+case "$ROOT" in /*) ;; *) ROOT=./$ROOT ;; esac
+physical_dir() { (cd -P "$1" && pwd -P && printf .); }
+ROOT_REAL=$(physical_dir "$ROOT") || exit 40
+ROOT_REAL=\${ROOT_REAL%??}
+TARGET=${shellQuote(remotePath)}
+case "$TARGET" in /*) ;; *) TARGET=\${ROOT_REAL%/}/$TARGET ;; esac
+DIR=\${TARGET%/*}
+NAME=\${TARGET##*/}
+[ -n "$NAME" ] && [ "$NAME" != . ] && [ "$NAME" != .. ] || exit 42
+DIR_REAL=$(physical_dir "\${DIR:-/}") || exit 42
+DIR_REAL=\${DIR_REAL%??}
+TARGET_REAL=\${DIR_REAL%/}/$NAME
+case "$TARGET_REAL" in "\${ROOT_REAL%/}"/*) ;; *) exit 41 ;; esac
+[ ! -L "$TARGET_REAL" ] && [ -f "$TARGET_REAL" ] || exit 42
+exec 3<"$TARGET_REAL" || exit 42
+FD=/proc/$$/fd/3
+if [ -e "$FD" ]; then
+  OPEN_PATH=$(readlink -- "$FD" && printf .) || exit 41
+  [ -f "$FD" ] && [ "\${OPEN_PATH%??}" = "$TARGET_REAL" ] || exit 41
+  SIZE=$(stat -Lc %s -- "$FD") || exit 43
+else
+  FD=/dev/fd/3
+  [ ! -L "$TARGET_REAL" ] && [ -f "$TARGET_REAL" ] && [ "$TARGET_REAL" -ef "$FD" ] || exit 41
+  OPEN_DIR=$(physical_dir "$DIR_REAL") && [ "\${OPEN_DIR%??}" = "$DIR_REAL" ] || exit 41
+  SIZE=$(stat -Lf %z "$FD") || exit 43
+fi
+printf 'DSH_FILE_V1 %s\\n' "$SIZE"
+head -c ${limit} <&3 | base64
+`;
+    const encodedLimit = 4 * Math.ceil(limit / 3);
+    const result = await runCommandCapture('ssh', [...buildSshBaseArgs(host), 'sh -c ' + shellQuote(script)], {
+      timeoutMs,
+      maxStdoutBytes: encodedLimit + 2 * Math.ceil(encodedLimit / 76) + 64,
+    });
+    const errors = { 40: 'ROOT_NOT_FOUND', 41: 'OUTSIDE_WORKSPACE', 42: 'NOT_FOUND' };
+    const code = errors[result.code];
+    if (code) throw Object.assign(new Error(code), { code });
+    if (result.code !== 0 || result.stdoutOverflow) throw new Error('Remote file read failed');
+
+    const match = result.stdout.match(/^DSH_FILE_V1 (0|[1-9]\d*)\r?\n([A-Za-z0-9+/=\r\n]*)$/);
+    if (!match) throw new Error('Invalid remote preview response');
+    const size = Number(match[1]);
+    const encoded = match[2].replace(/[\r\n]/g, '');
+    const bytes = Buffer.from(encoded, 'base64');
+    if (!Number.isSafeInteger(size) || bytes.length !== Math.min(size, limit)
+      || bytes.toString('base64') !== encoded) throw new Error('Invalid remote preview response');
+    return decodeFilePreview(bytes, size, maxBytes);
   }
 
   buildAcpSpawnSpec(params) {

@@ -345,7 +345,7 @@ export async function prepareMainChatAttachments({
   syncRemoteFile = syncBufferToRemoteSsh,
 } = {}) {
   const { text, imageBlocks, fileBlocks } = extractLatestUserTurnBlocks(messages);
-  const attachments = ctx?.get?.('attachments') ?? ctx?.attachments ?? null;
+  const attachments = (typeof ctx?.get === 'function' ? ctx.get('attachments') : ctx?.attachments) ?? null;
 
   const images = [];
   const notices = [];

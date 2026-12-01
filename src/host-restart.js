@@ -100,10 +100,13 @@ export function parseDshCliArgs(argv = process.argv, env = process.env) {
   let bindHost = '127.0.0.1';
   const trustedAuthorities = new Set();
   const trustedHostnames = new Set();
+  const trustedHosts = new Set();
+  const publicOrigins = new Set();
 
   const addTrustedHost = (raw) => {
     const parsed = parseHostAuthority(raw);
     if (!parsed) return;
+    trustedHosts.add(parsed.authority);
     if (parsed.port) {
       trustedAuthorities.add(parsed.authority);
     } else {
@@ -118,6 +121,7 @@ export function parseDshCliArgs(argv = process.argv, env = process.env) {
       if (u.protocol !== 'http:' && u.protocol !== 'https:') return;
       const parsed = parseHostAuthority(u.host, u.protocol);
       if (!parsed) return;
+      publicOrigins.add(u.origin);
       trustedAuthorities.add(parsed.authority);
       if (!parsed.port) trustedHostnames.add(parsed.hostname);
     } catch {}
@@ -168,6 +172,8 @@ export function parseDshCliArgs(argv = process.argv, env = process.env) {
     bindHost,
     trustedAuthorities,
     trustedHostnames,
+    trustedHosts,
+    publicOrigins,
   };
 }
 
@@ -312,8 +318,14 @@ function extractForwardedHost(request) {
   return '';
 }
 
-function isDeclaredTrustedHost(auth, cliInfo) {
+function isDeclaredTrustedHost(auth, cliInfo, origin) {
   if (!auth || !cliInfo) return false;
+  if (origin) {
+    return cliInfo.publicOrigins.has(origin.origin) || [...cliInfo.trustedHosts].some((entry) => {
+      const declared = parseHostAuthority(entry, origin.protocol);
+      return sameAuthority(auth, declared) || (declared?.hostname === auth.hostname && !parseHostAuthority(entry).port);
+    });
+  }
   if (cliInfo.trustedAuthorities?.has(auth.authority)) return true;
   if (cliInfo.trustedHostnames?.has(auth.hostname)) return true;
   return false;
@@ -322,6 +334,50 @@ function isDeclaredTrustedHost(auth, cliInfo) {
 function sameAuthority(a, b) {
   if (!a || !b) return false;
   return a.hostname === b.hostname && a.port === b.port;
+}
+
+export function isSameOriginOrTrustedProxy(request, { argv = process.argv, env = process.env } = {}) {
+  const has = (name) => request?.headers?.has?.(name)
+    ?? Object.keys(request?.headers || {}).some((key) => key.toLowerCase() === name);
+  const header = (name) => getHeaderCaseInsensitive(request, name);
+  if (has('sec-fetch-site') && !/^(same-origin|none)$/i.test(header('sec-fetch-site'))) return false;
+  if (!has('origin')) return true;
+
+  let origin;
+  let url;
+  try {
+    if (!/^https?:\/\/[^/?#\\]+$/i.test(header('origin'))) return false;
+    origin = new URL(header('origin'));
+    if (origin.username || origin.password || header('origin').includes('@')) return false;
+    url = new URL(request.url);
+  } catch { return false; }
+
+  const synthetic = url.hostname === 'dsh.internal';
+  const originAuth = parseHostAuthority(origin.host, origin.protocol);
+  const host = parseHostAuthority(header('host') || (synthetic ? '' : url.host), origin.protocol);
+  if (!originAuth || !host || host.hostname === 'dsh.internal' || originAuth.hostname === 'dsh.internal') return false;
+  const matchesHost = (raw) => sameAuthority(originAuth, parseHostAuthority(raw, origin.protocol));
+  const matchesProto = (raw) => raw.toLowerCase() + ':' === origin.protocol;
+  if (has('x-forwarded-host') && !matchesHost(header('x-forwarded-host'))) return false;
+  if (has('x-forwarded-proto') && !matchesProto(header('x-forwarded-proto'))) return false;
+  if (has('forwarded')) {
+    const members = new Map();
+    for (const value of header('forwarded').split(';')) {
+      const pair = value.trim().match(/^(by|for|host|proto)=("[^",;\\\s]+"|[^",;\\\s=]+)$/i);
+      if (!pair || members.has(pair[1].toLowerCase())) return false;
+      members.set(pair[1].toLowerCase(), pair[2].replace(/^"|"$/g, ''));
+    }
+    if (members.has('host') && !matchesHost(members.get('host'))) return false;
+    if (members.has('proto') && !matchesProto(members.get('proto'))) return false;
+  }
+
+  const sameHost = sameAuthority(originAuth, host);
+  const loopback = isLoopbackHostname(host.hostname);
+  const hasProxyHeaders = has('x-forwarded-proto') || PROXY_FORWARD_HEADERS.some(has);
+  if (sameHost && loopback && !hasProxyHeaders && (origin.protocol === 'http:' || (!synthetic && url.protocol === 'https:'))) {
+    return true;
+  }
+  return (sameHost || loopback) && isDeclaredTrustedHost(originAuth, parseDshCliArgs(argv, env), origin);
 }
 
 /**

@@ -11,4 +11,4 @@
         order: 20
         plugins: []
     - id: dsh-multi-agent
-      name: 'dsh-multi-agent'
+      name: '@gufch3/dsh-multi-agent'

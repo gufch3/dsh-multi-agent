@@ -21,6 +21,7 @@ import { primeAppendPluginRecord } from './tool-trajectory.js';
 import {
   detectHostRestartCapability,
   isRestartScheduled,
+  isSameOriginOrTrustedProxy,
   scheduleHostRestart,
   validateRestartRequest,
 } from './host-restart.js';
@@ -50,6 +51,10 @@ async function readJsonBody(request) {
   } catch {
     throw new Error('请求体不是合法的 JSON');
   }
+}
+
+function filePreviewError(key, status) {
+  return jsonResponse({ ok: false, errorKey: 'preview.error.' + key }, status);
 }
 
 class MultiDriverLlmAdapter {
@@ -728,11 +733,104 @@ function mountPlugin(ctx, config = {}, { detectRestartCapability, scheduleRestar
     };
   };
 
+  const refreshEngineCatalogs = async ({
+    engines = ['antigravity', 'codex'],
+    hostId = 'local',
+    force = false,
+    maxAgeMs = 5 * 60 * 1000,
+    timeoutMs = 10000,
+  } = {}) => {
+    const drivers = { antigravity, codex };
+    const targets = [...new Set(engines)].map((id) => drivers[id]).filter((d) => typeof d?.refreshCatalog === 'function');
+    if (targets.length === 0) return;
+    let timer = null;
+    try {
+      await Promise.race([
+        Promise.allSettled(targets.map((d) => d.refreshCatalog({ hostId, force, maxAgeMs }))),
+        new Promise((resolve) => {
+          timer = setTimeout(resolve, timeoutMs);
+          timer.unref?.();
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  };
+
+  ctx.effect(() => {
+    const bootTimer = setTimeout(() => {
+      void refreshEngineCatalogs({ force: false, maxAgeMs: 60 * 60 * 1000, timeoutMs: 15000 }).catch(() => {});
+    }, 2500);
+    bootTimer.unref?.();
+    const periodicTimer = setInterval(() => {
+      void refreshEngineCatalogs({ force: false, maxAgeMs: 5 * 60 * 60 * 1000, timeoutMs: 15000 }).catch(() => {});
+    }, 6 * 60 * 60 * 1000);
+    periodicTimer.unref?.();
+    return () => {
+      clearTimeout(bootTimer);
+      clearInterval(periodicTimer);
+    };
+  }, 'dsh-agent-bridge: live model catalog refresh');
+
   const routes = [
+    {
+      path: API_PREFIX + '/files/read',
+      methods: ['POST'],
+      handler: async (request) => {
+        if (!isSameOriginOrTrustedProxy(request)) return filePreviewError('origin', 403);
+        if (!/^application\/json(?:\s*;|$)/i.test(request.headers.get('content-type') || '')) {
+          return filePreviewError('request', 415);
+        }
+        let body;
+        try { body = await readJsonBody(request); } catch { return filePreviewError('request', 400); }
+        const { sessionId, path: remotePath, lineStart, lineEnd } = body;
+        const validLine = (line) => line === undefined || (Number.isSafeInteger(line) && line > 0);
+        if (typeof sessionId !== 'string' || !/^[A-Za-z0-9_-]{1,160}$/.test(sessionId)
+          || typeof remotePath !== 'string' || !remotePath.trim() || /[\0\r\n]/.test(remotePath) || /^[\\/]{2}/.test(remotePath)
+          || !validLine(lineStart) || !validLine(lineEnd) || (lineEnd !== undefined && (!lineStart || lineEnd < lineStart))) {
+          return filePreviewError('request', 400);
+        }
+        let sessionCwd = ctx.agents?.get?.(sessionId)?.session?.header?.cwd;
+        if (!sessionCwd) {
+          const persistence = typeof ctx?.get === 'function' ? ctx.get('sessionPersistence') : ctx?.sessionPersistence;
+          try {
+            const stored = typeof persistence?.inspect === 'function'
+              ? await persistence.inspect(sessionId)
+              : await persistence?.read?.(sessionId);
+            sessionCwd = stored?.header?.cwd;
+          } catch {}
+        }
+        if (!sessionCwd) return filePreviewError('workspace', 404);
+        const route = subagentBridge.resolveRouteForSession(sessionId, sessionCwd);
+        if (!route?.ok || !route.isRemote || route.host?.type !== 'ssh') return filePreviewError('workspace', 403);
+        const link = store.getLink(sessionId);
+        if (!link || link.hostId !== route.hostId || link.cwd !== route.cwd
+          || (link.mountId && link.mountId !== route.mount?.id)) return filePreviewError('workspace', 403);
+        try {
+          const preview = await hostRunner.readRemoteFile({ host: route.host, rootCwd: route.cwd, remotePath });
+          return jsonResponse({
+            ok: true, isRemote: true, hostLabel: route.label, path: remotePath, displayPath: remotePath,
+            ...preview, lineStart: lineStart ?? null, lineEnd: lineEnd ?? null,
+          });
+        } catch (error) {
+          if (error?.code === 'OUTSIDE_WORKSPACE') return filePreviewError('outside', 403);
+          if (error?.code === 'ROOT_NOT_FOUND') return filePreviewError('workspace', 404);
+          if (error?.code === 'NOT_FOUND') return filePreviewError('missing', 404);
+          return filePreviewError('read', 502);
+        }
+      },
+    },
     {
       path: `${API_PREFIX}/state`,
       methods: ['GET'],
-      handler: async () => jsonResponse({ ok: true, state: buildUiState() }),
+      handler: async (request) => {
+        const wantRefresh = request?.headers?.get?.('x-dsh-refresh-models') === '1'
+          || (typeof request?.url === 'string' && new URL(request.url, 'http://dsh.internal').searchParams.get('refreshModels') === '1');
+        if (wantRefresh) {
+          await refreshEngineCatalogs({ force: true, timeoutMs: 10000 });
+        }
+        return jsonResponse({ ok: true, state: buildUiState() });
+      },
     },
     {
       path: `${API_PREFIX}/runtime/reclaim`,
@@ -1205,6 +1303,13 @@ function mountPlugin(ctx, config = {}, { detectRestartCapability, scheduleRestar
         if (probe.reachable && probe.platform && host.type === 'ssh') {
           store.updateHostPlatform(host.id, probe.platform);
         }
+        if (probe.ok && !body.passive) {
+          if (host.type === 'local') {
+            await refreshEngineCatalogs({ engines: [engine], hostId: host.id, force: true, timeoutMs: 8000 });
+          } else {
+            void refreshEngineCatalogs({ engines: [engine], hostId: host.id, force: true, timeoutMs: 10000 }).catch(() => {});
+          }
+        }
         return jsonResponse({ ok: true, probe, state: buildUiState() });
       },
     },
@@ -1298,6 +1403,7 @@ function mountPlugin(ctx, config = {}, { detectRestartCapability, scheduleRestar
           apiKey,
           onAuthChanged: async (hid, eng) => {
             await disposeHostForEngine(hid, eng);
+            void refreshEngineCatalogs({ engines: [eng], hostId: hid, force: true, timeoutMs: 10000 }).catch(() => {});
           },
         });
         return jsonResponse({ ok: true, flow, state: buildUiState() });
@@ -1312,6 +1418,7 @@ function mountPlugin(ctx, config = {}, { detectRestartCapability, scheduleRestar
         const codeOrUrl = String(body.codeOrUrl || '').trim();
         const result = await authManager.submitLogin(flowId, codeOrUrl, async (hostId, engine) => {
           await disposeHostForEngine(hostId, engine);
+          void refreshEngineCatalogs({ engines: [engine], hostId, force: true, timeoutMs: 10000 }).catch(() => {});
         });
         return jsonResponse({ ok: true, result, state: buildUiState() });
       },

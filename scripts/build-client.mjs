@@ -22,6 +22,8 @@ export const CLIENT_MODULES_DIR = path.join(REPO_ROOT, 'src', 'client', 'modules
 export const CLIENT_BUNDLE_PATH = path.join(REPO_ROOT, 'src', 'client', 'settings-ui.js');
 
 export const CLIENT_MODULE_FILES = [
+  'file-paths.cjs',
+  'file-preview.cjs',
   'styles.cjs',
   'api.cjs',
   'i18n.cjs',

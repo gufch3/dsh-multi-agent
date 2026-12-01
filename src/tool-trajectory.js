@@ -1,6 +1,13 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import filePaths from './client/modules/file-paths.cjs';
+
+const { normalizeDisplayPath } = filePaths;
+export const MAX_DIFF_FILES = 8;
+export const MAX_DIFF_FIELD_CHARS = 12000;
+export const MAX_DIFF_TOTAL_CHARS = 40000;
+const MAX_HUNK_EDITS = 200;
 
 /**
  * Shared structured tool-trajectory normalizer for external Agent engines
@@ -14,7 +21,6 @@ import { pathToFileURL } from 'node:url';
  */
 
 export const EXTERNAL_TOOL_EVENT_TYPE = 'plugin:agent-bridge/tool';
-export const LEGACY_EXTERNAL_TOOL_EVENT_TYPE = 'agent-bridge/tool';
 
 let cachedAppendPluginRecord = null;
 let negativeResolvedWithCtx = false;
@@ -351,7 +357,7 @@ function extractAcpToolInput(update) {
   return stringifyBounded(input, 2000);
 }
 
-function extractAcpToolOutput(update) {
+function extractAcpToolOutput(update, hasDiffs) {
   const errRaw = update?.error;
   let error = '';
   if (errRaw) {
@@ -368,7 +374,7 @@ function extractAcpToolOutput(update) {
       if (item.type === 'text' && item.text) parts.push(item.text);
       else if (item.type === 'content' && item.content?.type === 'text' && item.content.text) {
         parts.push(item.content.text);
-      } else if (item.type === 'diff' && item.path) {
+      } else if (item.type === 'diff' && item.path && !hasDiffs) {
         parts.push(`diff ${item.path}`);
       }
     }
@@ -411,18 +417,252 @@ export function normalizeToolStatus(rawStatus, fallback = 'running') {
   return 'running';
 }
 
+// Myers' bidirectional search finds a point on the shortest edit path using
+// two frontiers. Each recursive half needs only its own frontier.
+function bisectLines(oldLines, newLines, a, b, x, y) {
+  const n = b - a;
+  const m = y - x;
+  const limit = Math.ceil((n + m) / 2);
+  const offset = limit + 1;
+  const delta = n - m;
+  const odd = delta % 2 !== 0;
+  const forward = new Int32Array(2 * offset + 1).fill(-1);
+  const backward = forward.slice();
+  forward[offset + 1] = backward[offset + 1] = 0;
+  for (let distance = 0; distance <= limit; distance++) {
+    for (const reverse of [false, true]) {
+      const frontier = reverse ? backward : forward;
+      const opposite = reverse ? forward : backward;
+      for (let diagonal = -distance; diagonal <= distance; diagonal += 2) {
+        const index = offset + diagonal;
+        let i = diagonal === -distance || (diagonal !== distance && frontier[index - 1] < frontier[index + 1])
+          ? frontier[index + 1]
+          : frontier[index - 1] + 1;
+        let j = i - diagonal;
+        while (i < n && j < m && (reverse ? oldLines[b - i - 1] === newLines[y - j - 1]
+          : oldLines[a + i] === newLines[x + j])) {
+          i++;
+          j++;
+        }
+        frontier[index] = i;
+        const other = opposite[offset + delta - diagonal];
+        if (reverse !== odd && other >= 0 && i + other >= n && i <= n && j <= m) {
+          return reverse ? [b - i, y - j] : [a + i, x + j];
+        }
+      }
+    }
+  }
+  return null;
+}
+
+function* textHunks(oldText, newText) {
+  const lines = (text) => (text ?? '').replace(/\r\n/g, '\n').match(/[^\n]*\n|[^\n]+$/g) || [];
+  const oldLines = lines(oldText);
+  const newLines = lines(newText);
+  const edits = [];
+  function collect(a, b, x, y) {
+    while (a < b && x < y && oldLines[a] === newLines[x]) {
+      edits.push([' ', oldLines[a++]]);
+      x++;
+    }
+    let suffix = 0;
+    while (a < b && x < y && oldLines[b - 1] === newLines[y - 1]) {
+      b--;
+      y--;
+      suffix++;
+    }
+    let split = null;
+    if (a < b && x < y) {
+      // Bulk replacements with no shared lines have a trivial shortest path.
+      const prior = new Set(oldLines.slice(a, b));
+      for (let j = x; j < y; j++) {
+        if (prior.has(newLines[j])) {
+          split = bisectLines(oldLines, newLines, a, b, x, y);
+          break;
+        }
+      }
+    }
+    if (split && !(split[0] === a && split[1] === x) && !(split[0] === b && split[1] === y)) {
+      collect(a, split[0], x, split[1]);
+      collect(split[0], b, split[1], y);
+    } else {
+      for (let i = a; i < b; i++) edits.push(['-', oldLines[i]]);
+      for (let j = x; j < y; j++) edits.push(['+', newLines[j]]);
+    }
+    for (let i = b; i < b + suffix; i++) edits.push([' ', oldLines[i]]);
+  }
+  collect(0, oldLines.length, 0, newLines.length);
+
+  let oldStart = 1;
+  let newStart = 1;
+  for (let i = 0; i < edits.length;) {
+    const start = i;
+    while (edits[i]?.[0] === ' ') i++;
+    const unchanged = i - start;
+    if (i === edits.length) break;
+    const skip = Math.max(0, unchanged - 3);
+    oldStart += skip;
+    newStart += skip;
+    const hunkStart = start + skip;
+    let context = 0;
+    while (i < edits.length && context <= 6) {
+      context = edits[i++][0] === ' ' ? context + 1 : 0;
+    }
+    i -= Math.max(0, context - 3);
+    const body = [];
+    const offsets = [oldStart, newStart];
+    for (let j = hunkStart; j < i; j++) {
+      const [prefix, line] = edits[j];
+      if (prefix !== '+') oldStart++;
+      if (prefix !== '-') newStart++;
+      const terminated = line.endsWith('\n');
+      body.push(prefix + (terminated ? line.slice(0, -1) : line));
+      if (!terminated) body.push('\\ No newline at end of file');
+    }
+    yield { offsets, body };
+  }
+}
+
+function* patchHunks(patch) {
+  let hunk;
+  let remaining = null;
+  for (const line of patch.split(/\r?\n/)) {
+    const header = line.match(/^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/);
+    if (header) {
+      if (hunk) yield hunk;
+      remaining = [Number(header[2] ?? 1), Number(header[4] ?? 1)];
+      hunk = {
+        offsets: [Number(header[1]) + Number(remaining[0] === 0), Number(header[3]) + Number(remaining[1] === 0)],
+        body: [],
+      };
+    } else if (hunk && line.startsWith('\\ ')) {
+      hunk.body.push(line);
+    } else if (/^[ +\-]/.test(line) && (remaining?.some((n) => n > 0)
+      || (!remaining && !/^(---|\+\+\+) /.test(line)))) {
+      hunk ??= { offsets: [1, 1], body: [] };
+      hunk.body.push(line);
+      if (remaining) {
+        if (line[0] !== '+') remaining[0]--;
+        if (line[0] !== '-') remaining[1]--;
+      }
+    }
+  }
+  if (hunk) yield hunk;
+}
+
+function boundDiff(hunks, budget) {
+  let added = 0;
+  let removed = 0;
+  let unifiedDiff = '';
+  let truncated = false;
+  for (const { offsets, body } of hunks) {
+    let [oldStart, newStart] = offsets;
+    let oldCount = 0;
+    let newCount = 0;
+    let edits = 0;
+    let visible = '';
+    const save = () => {
+      if (!edits || !visible) return;
+      const oldLine = oldCount ? oldStart : oldStart - 1;
+      const newLine = newCount ? newStart : newStart - 1;
+      const header = '@@ -' + oldLine + ',' + oldCount + ' +' + newLine + ',' + newCount + ' @@\n';
+      if (unifiedDiff.length + header.length + visible.length <= budget) unifiedDiff += header + visible;
+      else truncated = true;
+    };
+    for (const line of body) {
+      const plus = line[0] === '+';
+      const minus = line[0] === '-';
+      const marker = line[0] === '\\';
+      if (edits === MAX_HUNK_EDITS && (plus || minus)) {
+        save();
+        oldStart += oldCount;
+        newStart += newCount;
+        oldCount = newCount = edits = 0;
+        visible = '';
+      }
+      added += Number(plus);
+      removed += Number(minus);
+      if (truncated || unifiedDiff.length + visible.length + line.length + 1 > budget - 80) {
+        // Persist only complete lines and keep totals over the entire hunk.
+        save();
+        visible = '';
+        truncated = true;
+      } else {
+        visible += line + '\n';
+      }
+      if (!marker) {
+        oldCount += Number(!plus);
+        newCount += Number(!minus);
+        edits += Number(plus || minus);
+      }
+    }
+    save();
+  }
+  return { added, removed, unifiedDiff, truncated };
+}
+
+const firstText = (...values) => values.find((value) => typeof value === 'string');
+
+function buildDiffs(changes, isRemote) {
+  const diffs = [];
+  let used = 0;
+  for (const change of changes) {
+    const path = normalizeDisplayPath(change?.path || change?.filePath, isRemote);
+    if (typeof path !== 'string' || !path) continue;
+    const oldPath = normalizeDisplayPath(change.oldPath, isRemote);
+    const patch = firstText(change.unifiedDiff, change.diff, change.patch);
+    const { oldText, newText } = change;
+    if (diffs.length === MAX_DIFF_FILES) {
+      diffs.at(-1).truncated = true;
+      break;
+    }
+    const budget = Math.min(MAX_DIFF_FIELD_CHARS, MAX_DIFF_TOTAL_CHARS - used);
+    const result = boundDiff(patch ? patchHunks(patch) : textHunks(firstText(oldText), firstText(newText)), budget);
+    used += result.unifiedDiff.length;
+    diffs.push({ path, ...(oldPath ? { oldPath } : {}), ...result });
+  }
+  return diffs;
+}
+
+function extractAcpDiffs(update, category, isRemote) {
+  const structured = Array.isArray(update?.content)
+    ? update.content.filter((item) => item?.type === 'diff')
+    : [];
+  if (structured.length) return buildDiffs(structured, isRemote);
+  const input = update?.rawInput ?? update?.args ?? {};
+  const path = firstText(input.AbsolutePath, input.TargetFile, input.file_path, input.filePath, input.path, update?.locations?.[0]?.path);
+  if (category === 'write') {
+    const newText = firstText(input.CodeContent, input.Content, input.content);
+    return newText === undefined ? [] : buildDiffs([{ path, newText }], isRemote);
+  }
+  if (category === 'edit') {
+    const replacements = Array.isArray(input.ReplacementChunks) ? input.ReplacementChunks : [input];
+    const changes = replacements.filter(Boolean).map((chunk) => ({
+      path,
+      oldText: firstText(chunk.TargetContent, chunk.old_str, chunk.old_string),
+      newText: firstText(chunk.ReplacementContent, chunk.new_str, chunk.new_string),
+    })).filter(({ oldText, newText }) => oldText !== undefined || newText !== undefined);
+    return buildDiffs(changes, isRemote);
+  }
+  return [];
+}
+
 export function buildAcpToolEvent(update, meta = {}) {
   const rawName = String(update?.name || update?.kind || 'tool').trim();
   const rawKind = String(update?.kind || '').trim();
   const { category, label } = classifyExternalTool(rawName, rawKind);
   let status = normalizeToolStatus(update?.status, 'running');
-  const rawTarget = extractAcpToolTarget(update);
-  const target = cleanTargetForDisplay(rawName, rawTarget || (category === 'mcp' || category === 'tool' ? rawName : ''));
+  const delta = update?.sessionUpdate === 'tool_call_update' && update?.toolCallId;
+  const hasIdentity = !delta || update.name || update.kind;
+  const diffs = extractAcpDiffs(update, category, meta.isRemote);
+  const rawTarget = extractAcpToolTarget(update) || diffs[0]?.path || '';
+  const target = normalizeDisplayPath(cleanTargetForDisplay(rawName, rawTarget
+    || (!delta && (category === 'mcp' || category === 'tool') ? rawName : '')), meta.isRemote);
   const callId = String(update?.toolCallId || `${rawName}:${rawTarget || label}`);
   const input = extractAcpToolInput(update);
   const { output, error, exitCode } = status === 'running'
     ? { output: '', error: '', exitCode: null }
-    : extractAcpToolOutput(update);
+    : extractAcpToolOutput(update, diffs.length > 0);
   if (status === 'completed' && typeof exitCode === 'number' && exitCode !== 0) {
     status = 'failed';
   }
@@ -432,15 +672,16 @@ export function buildAcpToolEvent(update, meta = {}) {
     engine: meta.engine || 'antigravity',
     hostLabel: meta.hostLabel || '',
     isRemote: Boolean(meta.isRemote),
-    name: rawName,
-    category,
-    label,
+    sessionId: meta.sessionId || '',
+    ...(!delta || update.name ? { name: rawName } : {}),
+    ...(hasIdentity ? { category, label } : {}),
     target,
     status,
     exitCode,
     input,
     output,
     error,
+    ...(diffs.length ? { diffs } : {}),
   };
 }
 
@@ -449,9 +690,16 @@ export function buildCodexToolEvent(item, phase = 'started', meta = {}) {
   const t = item.type;
   const status = normalizeToolStatus(item.status, phase === 'completed' ? 'completed' : 'running');
   const callId = String(item.id || `${t}:${Date.now()}`);
+  const common = {
+    callId,
+    engine: 'codex',
+    hostLabel: meta.hostLabel || '',
+    isRemote: Boolean(meta.isRemote),
+    sessionId: meta.sessionId || '',
+  };
 
   if (t === 'commandExecution') {
-    const cmd = truncateInline(item.command || '', 160);
+    const cmd = normalizeDisplayPath(truncateInline(item.command || '', 160), meta.isRemote);
     const exitCode = typeof item.exitCode === 'number' ? item.exitCode : null;
     const rawOut = item.aggregatedOutput || item.stdout || item.output || '';
     const rawErr = item.stderr || item.error?.message || '';
@@ -465,10 +713,7 @@ export function buildCodexToolEvent(item, phase = 'started', meta = {}) {
       ? 'failed'
       : status;
     return {
-      callId,
-      engine: 'codex',
-      hostLabel: meta.hostLabel || '',
-      isRemote: Boolean(meta.isRemote),
+      ...common,
       name: 'command',
       category: 'command',
       label: '运行命令',
@@ -482,15 +727,12 @@ export function buildCodexToolEvent(item, phase = 'started', meta = {}) {
   }
 
   if (t === 'fileChange') {
-    const paths = Array.isArray(item.changes)
-      ? item.changes.map((c) => c?.path || c?.filePath).filter(Boolean)
-      : [];
+    const changes = Array.isArray(item.changes) ? item.changes : [];
+    const paths = changes.map((c) => normalizeDisplayPath(c?.path || c?.filePath, meta.isRemote)).filter(Boolean);
+    const diffs = buildDiffs(changes, meta.isRemote);
     const preview = paths.slice(0, 3).join(', ') + (paths.length > 3 ? ` +${paths.length - 3}` : '');
     return {
-      callId,
-      engine: 'codex',
-      hostLabel: meta.hostLabel || '',
-      isRemote: Boolean(meta.isRemote),
+      ...common,
       name: 'file_change',
       category: 'edit',
       label: '编辑',
@@ -500,20 +742,18 @@ export function buildCodexToolEvent(item, phase = 'started', meta = {}) {
       input: truncateBlock(paths.join('\n'), 2000),
       output: '',
       error: status === 'failed' ? truncateBlock(item.error?.message || '', 1500) : '',
+      ...(diffs.length ? { diffs } : {}),
     };
   }
 
   if (t === 'mcpToolCall') {
     const rawName = [item.server, item.tool].filter(Boolean).join('/') || 'mcp';
     const { category, label } = classifyExternalTool(item.tool || rawName, 'mcp');
-    const target =
+    const target = normalizeDisplayPath(
       formatDshAutomationTarget(item.tool || rawName, item.arguments) ||
-      cleanTargetForDisplay(item.tool || rawName, item.tool || rawName);
+      cleanTargetForDisplay(item.tool || rawName, item.tool || rawName), meta.isRemote);
     return {
-      callId,
-      engine: 'codex',
-      hostLabel: meta.hostLabel || '',
-      isRemote: Boolean(meta.isRemote),
+      ...common,
       name: rawName,
       category,
       label,
@@ -528,14 +768,11 @@ export function buildCodexToolEvent(item, phase = 'started', meta = {}) {
 
   if (t === 'webSearch') {
     return {
-      callId,
-      engine: 'codex',
-      hostLabel: meta.hostLabel || '',
-      isRemote: Boolean(meta.isRemote),
+      ...common,
       name: 'web_search',
       category: 'web',
       label: '网页搜索',
-      target: truncateInline(item.query || '', 160),
+      target: normalizeDisplayPath(truncateInline(item.query || '', 160), meta.isRemote),
       status,
       exitCode: null,
       input: truncateBlock(item.query || '', 1000),
@@ -546,14 +783,11 @@ export function buildCodexToolEvent(item, phase = 'started', meta = {}) {
 
   if (t === 'imageView') {
     return {
-      callId,
-      engine: 'codex',
-      hostLabel: meta.hostLabel || '',
-      isRemote: Boolean(meta.isRemote),
+      ...common,
       name: 'image_view',
       category: 'read',
       label: '读取图片',
-      target: truncateInline(item.path || '', 160),
+      target: normalizeDisplayPath(truncateInline(item.path || '', 160), meta.isRemote),
       status,
       exitCode: null,
       input: truncateBlock(item.path || '', 1000),
@@ -565,14 +799,11 @@ export function buildCodexToolEvent(item, phase = 'started', meta = {}) {
   if (t === 'collabAgentToolCall') {
     const tool = item.tool || 'subagent';
     return {
-      callId,
-      engine: 'codex',
-      hostLabel: meta.hostLabel || '',
-      isRemote: Boolean(meta.isRemote),
+      ...common,
       name: tool,
       category: 'subagent',
       label: '子代理',
-      target: cleanTargetForDisplay(tool, tool),
+      target: normalizeDisplayPath(cleanTargetForDisplay(tool, tool), meta.isRemote),
       status,
       exitCode: null,
       input: '',
@@ -585,14 +816,11 @@ export function buildCodexToolEvent(item, phase = 'started', meta = {}) {
     const tool = item.tool || 'tool';
     const { category, label } = classifyExternalTool(tool);
     return {
-      callId,
-      engine: 'codex',
-      hostLabel: meta.hostLabel || '',
-      isRemote: Boolean(meta.isRemote),
+      ...common,
       name: tool,
       category,
       label,
-      target: cleanTargetForDisplay(tool, tool),
+      target: normalizeDisplayPath(cleanTargetForDisplay(tool, tool), meta.isRemote),
       status,
       exitCode: null,
       input: '',
@@ -672,6 +900,9 @@ export function createTurnToolTracker(session, meta = {}) {
         payload.input ? payload.input.length : 0,
         payload.output ? payload.output.length : 0,
         payload.error || '',
+        payload.name,
+        payload.category,
+        payload.diffs,
       ]);
       if (prev && prev.sig === sig) {
         return true;

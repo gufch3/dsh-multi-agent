@@ -22,7 +22,7 @@
 - **原生权限、审批卡与提问卡。** 将 DSH 权限预设与 Plan 模式映射到 ACP 和 Codex 策略，通过 DSH 原生审批卡与交互式提问卡响应权限请求和用户提问，并对同会话并发请求做 FIFO 串行排队。
 - **原生子对话与自动化。** 通过 DSH 原生服务跨引擎、跨主机委派任务（`dsh_list_targets`、`dsh_spawn_subagent`、`dsh_send_subagent_message`）。独立的自动化开关默认关闭，可在提供相应服务的 profile 中启用持久化定时任务和后台监控（`dsh_schedule`、`dsh_job`）。
 - **旁问。** `/btw <问题>` 在右侧栏打开原生只读 `[BTW]` 子对话，可继续追问而不唤醒原对话。通过输入栏上方的操作区将结果填入或发回原对话，也可将分支转为独立会话。可用 `/btw @codex <问题>` 等写法指定支持的引擎或主机。
-- **主对话附件。** 两个引擎均支持图片直通。本机文件附件以路径传给引擎，SSH 文件附件则流式同步至远端引擎的登录目录。
+- **主对话附件、原生变更卡片与可点击文件链接。** 两个引擎均支持图片与文件附件透传；回复中的本机 `file://` 链接自动转为 DSH 原生路径链接并在右侧栏精准跳行，SSH 远端文件通过工作区围栏只读接口直接在右侧栏原生 `ReadBlock` 标签页预览；当轮修改文件在回复正下方以 DSH 原生收起态变更卡片展示，悬停预览并在右侧栏原生 `DiffBlock` 标签页审查完整差异。
 
 ## 前置依赖
 
@@ -35,14 +35,18 @@
 使用 DSH Web 或 Desktop 实际运行的 profile，并选择以下一种方式。
 
 1. **DSH Plugin Market。** 在 `dsh-market` 项目提供的市场（发行包名为 `dshmarket`）中，待插件上架后搜索 `dsh-multi-agent`，安装到当前 profile。[DSH Plugin Market](https://github.com/dsh-market/dsh-market)
-2. **CLI / GitHub Release 预构建包。** 直接从 GitHub Release 安装预构建 `.tgz`（无需本地构建步骤），将 `<profile>` 替换为实际使用的 profile（如 `web`）。[DSH CLI 参考](https://github.com/deepseek-ai/deepseek-harness/tree/master/apps/cli/reference)
+2. **CLI 安装（npm 或 GitHub Release 预构建包）。** 将 `<profile>` 替换为实际使用的 profile（如 `web`）。[DSH CLI 参考](https://github.com/deepseek-ai/deepseek-harness/tree/master/apps/cli/reference)
 
    ```sh
-   dsh plugin --profile <profile> add https://github.com/gufch3/dsh-multi-agent/releases/download/v0.1.0/dsh-multi-agent-0.1.0.tgz
+   dsh plugin --profile <profile> add @gufch3/dsh-multi-agent
    ```
 
-   发布至 npm 后，也可按包名直接安装：`dsh plugin --profile <profile> add dsh-multi-agent`。
-3. **本地开发。** 在源码目录运行 `npm run build:client` 和 `npm pack`，然后用 `dsh plugin --profile <profile> add /path/to/dsh-multi-agent-0.1.0.tgz` 安装生成的本地包。该方式使用包内的 [`cordis.patch.yml`](./cordis.patch.yml) 和客户端清单。仅调试后端时，也可将补丁中的两项复制到 profile 补丁中，并将插件项的 `name` 改为源码入口 URL，例如 `file:///path/to/dsh-multi-agent/src/index.js`。需要同时验证浏览器端时，使用打包后的插件。[DSH 插件包文档](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/user/develop/basic/publish.md)
+   也可直接安装 GitHub Release 预构建 `.tgz`（无需本地构建步骤）：
+
+   ```sh
+   dsh plugin --profile <profile> add https://github.com/gufch3/dsh-multi-agent/releases/download/v0.1.1/gufch3-dsh-multi-agent-0.1.1.tgz
+   ```
+3. **本地开发。** 在源码目录运行 `npm run build:client` 和 `npm pack`，然后用 `dsh plugin --profile <profile> add /path/to/gufch3-dsh-multi-agent-0.1.1.tgz` 安装生成的本地包。该方式使用包内的 [`cordis.patch.yml`](./cordis.patch.yml) 和客户端清单。仅调试后端时，也可将补丁中的两项复制到 profile 补丁中，并将插件项的 `name` 改为源码入口 URL，例如 `file:///path/to/dsh-multi-agent/src/index.js`。需要同时验证浏览器端时，使用打包后的插件。[DSH 插件包文档](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/user/develop/basic/publish.md)
 
 插件包注册 **External Agent** 预设，并为工作区目录选择器增加 SSH 浏览能力。profile 的默认预设与默认模型保持不变。左侧导航栏快捷入口默认关闭，可在 **高级设置** 开启。DSH 自重启（`enableHostRestart`）默认关闭。
 
@@ -68,7 +72,7 @@
 完整卸载步骤如下。
 
 1. 备份需要保留的数据。在插件还可使用时，取消或删除通过插件创建的 DSH 定时和后台任务，在相关主机卡片退出登录并移除 SSH 挂载。
-2. 对安装时选用的 profile 执行 `dsh plugin remove dsh-multi-agent`，或通过市场卸载。若通过补丁安装，则从 `cordis.patch.yml` 移除当时加入的两项。
+2. 对安装时选用的 profile 执行 `dsh plugin remove @gufch3/dsh-multi-agent`（若安装自早期 `v0.1.0` 包则包名为 `dsh-multi-agent`），或通过市场卸载。若通过补丁安装，则从 `cordis.patch.yml` 移除当时加入的两项。
 3. 如需清除插件数据，删除配置中的 `dataDir`。默认位置为 `$DSH_HOME/plugins-data/dsh-multi-agent/`，未设置 `DSH_HOME` 时为 `~/.dsh/plugins-data/dsh-multi-agent/`。检查自定义的本机缓存与登录目录，以及迁移保留的副本。在各 SSH 主机上清理本次安装在 `~/.dsh-agent-bridge/auth/clients/<anonymousClientId>/<hostId>/` 下的引擎目录，并检查自定义或已迁移的旧目录。保留其他客户端的数据、CLI 原有配置和工作区文件。
 
 ## 本地开发

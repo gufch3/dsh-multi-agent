@@ -2,15 +2,20 @@
 
 const { useState, useEffect, useRef } = require('react');
 const { jsx, jsxs } = require('react/jsx-runtime');
+const { Button, Checkbox, Input } = require('@deepseek-ai/dsh-client-ui-primitives');
 const { buildPosixCrumbs } = require('./api.cjs');
 const { useBridgeI18n, translateMessage } = require('./i18n.cjs');
 const { useRemoteDirListing, PosixBreadcrumbBar, RemoteDirList } = require('./remote-browser.cjs');
 
 function button(label, onClick, props = {}) {
   const { tone = '', ...attributes } = props;
-  return jsx('button', {
-    type: 'button', className: 'dab-btn dab-btn-sm' + (tone ? ' dab-btn-' + tone : ''),
-    children: label, onClick, ...attributes,
+  return jsx(Button, {
+    size: 'sm',
+    variant: tone === 'primary' ? 'primary' : 'outline',
+    className: tone === 'danger' ? 'dab-btn-danger' : undefined,
+    children: label,
+    onClick,
+    ...attributes,
   });
 }
 
@@ -38,8 +43,8 @@ function MountForm({ host, busy, onAddMount, onCancel }) {
       jsxs('div', {
         className: 'dab-inline-form',
         children: [
-          jsx('input', {
-            className: 'dab-input dab-mono', 'data-mount-path-input': '1', value: path, disabled: busy,
+          jsx(Input, {
+            className: 'dab-input-grow dab-mono', 'data-mount-path-input': '1', value: path, disabled: busy,
             'aria-label': t('mounts.remotePath'), placeholder: t('mounts.pathPlaceholder'),
             onChange: (event) => setPath(event.target.value),
           }),
@@ -61,15 +66,14 @@ function MountForm({ host, busy, onAddMount, onCancel }) {
               jsxs('div', {
                 className: 'dab-actions',
                 children: [
-                  jsxs('label', {
-                    className: 'dab-switch',
-                    children: [jsx('input', {
-                      type: 'checkbox', checked: hidden, disabled: busy || loading,
-                      onChange: (event) => {
-                        setHidden(event.target.checked);
-                        void browse(listing?.currentPath || '~', event.target.checked);
-                      },
-                    }), t('common.hiddenDirs')],
+                  jsx(Checkbox, {
+                    checked: hidden,
+                    disabled: busy || loading,
+                    label: t('common.hiddenDirs'),
+                    onChange: (checked) => {
+                      setHidden(checked);
+                      void browse(listing?.currentPath || '~', checked);
+                    },
                   }),
                   listing?.parentPath && button(t('common.parentDir'), () => browse(listing.parentPath), { disabled: busy || loading }),
                 ],
@@ -89,13 +93,13 @@ function MountForm({ host, busy, onAddMount, onCancel }) {
       jsxs('div', {
         className: 'dab-inline-form',
         children: [
-          jsx('input', {
-            className: 'dab-input', value: title, disabled: busy,
+          jsx(Input, {
+            className: 'dab-input-grow', value: title, disabled: busy,
             'aria-label': t('mounts.displayName'), placeholder: t('mounts.displayName'),
             onChange: (event) => setTitle(event.target.value),
           }),
-          jsx('button', {
-            className: 'dab-btn dab-btn-sm dab-btn-primary', type: 'submit', 'data-mount-submit-btn': '1',
+          jsx(Button, {
+            size: 'sm', variant: 'primary', type: 'submit', 'data-mount-submit-btn': '1',
             disabled: busy || loading || !path.trim(), children: t('mounts.submitBtn'),
           }),
           button(t('common.cancel'), onCancel, { disabled: busy }),

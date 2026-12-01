@@ -1,10 +1,18 @@
 "use strict";
 
-const React = require("react");
-const jsx = require("react/jsx-runtime");
+const React = require('react');
+const jsx = require('react/jsx-runtime');
 const { useState, useMemo } = React;
-const { copyToClipboard, splitProxyAndExtraEnv, mergeProxyAndExtraEnv } = require("./api.cjs");
-const { classifyOsPlatform, OsIcon, CheckCircleIcon, XCircleIcon } = require("./icons.cjs");
+const {
+  Button,
+  Checkbox,
+  IconCheckCircleOutlineRegular,
+  IconCloseCircleFillRegular,
+  Input,
+  Tag,
+} = require('@deepseek-ai/dsh-client-ui-primitives');
+const { copyToClipboard, splitProxyAndExtraEnv, mergeProxyAndExtraEnv } = require('./api.cjs');
+const { classifyOsPlatform, OsIcon } = require('./icons.cjs');
 
 const { HostMountsInline } = require('./mounts-section.cjs');
 const { useBridgeI18n } = require('./i18n.cjs');
@@ -72,16 +80,16 @@ function SshHostPicker({ sshConfig, defaultProxy, busyKey, onQuickAdd, onManualA
           jsx.jsxs('div', {
             className: 'dab-actions',
             children: [
-              jsx.jsx('button', {
-                type: 'button',
-                className: 'dab-btn dab-btn-sm',
+              jsx.jsx(Button, {
+                size: 'sm',
+                variant: 'outline',
                 disabled: Boolean(busyKey),
                 onClick: onRefreshSsh,
                 children: t('host.rescan'),
               }),
-              jsx.jsx('button', {
-                type: 'button',
-                className: 'dab-btn dab-btn-sm',
+              jsx.jsx(Button, {
+                size: 'sm',
+                variant: 'outline',
                 disabled: Boolean(busyKey),
                 onClick: onCancel,
                 children: t('common.close'),
@@ -98,8 +106,7 @@ function SshHostPicker({ sshConfig, defaultProxy, busyKey, onQuickAdd, onManualA
             className: 'dab-field',
             children: [
               jsx.jsx('span', { className: 'dab-label', children: t('host.filter') }),
-              jsx.jsx('input', {
-                className: 'dab-input',
+              jsx.jsx(Input, {
                 value: query,
                 onChange: (e) => setQuery(e.target.value),
                 placeholder: t('host.filterPlaceholder'),
@@ -110,8 +117,8 @@ function SshHostPicker({ sshConfig, defaultProxy, busyKey, onQuickAdd, onManualA
             className: 'dab-field',
             children: [
               jsx.jsx('span', { className: 'dab-label', children: t('host.remoteProxy') }),
-              jsx.jsx('input', {
-                className: 'dab-input dab-mono',
+              jsx.jsx(Input, {
+                className: 'dab-mono',
                 value: proxyUrl,
                 onChange: (e) => setProxyUrl(e.target.value),
                 placeholder: t('host.proxyPlaceholder'),
@@ -145,8 +152,8 @@ function SshHostPicker({ sshConfig, defaultProxy, busyKey, onQuickAdd, onManualA
                           className: 'dab-row-left',
                           children: [
                             jsx.jsx('span', { style: { fontWeight: 600 }, children: h.alias }),
-                            h.proxyJump && jsx.jsx('span', { className: 'dab-badge', children: t('host.jumpHost', { host: h.proxyJump }) }),
-                            h.isGitHost && jsx.jsx('span', { className: 'dab-badge', children: 'Git' }),
+                            h.proxyJump && jsx.jsx(Tag, { tone: 'neutral', children: t('host.jumpHost', { host: h.proxyJump }) }),
+                            h.isGitHost && jsx.jsx(Tag, { tone: 'neutral', children: 'Git' }),
                           ],
                         }),
                         jsx.jsx('span', {
@@ -156,10 +163,10 @@ function SshHostPicker({ sshConfig, defaultProxy, busyKey, onQuickAdd, onManualA
                       ],
                     }),
                     h.alreadyAdded
-                      ? jsx.jsx('span', { className: 'dab-badge dab-badge-ok', children: t('host.added') })
-                      : jsx.jsx('button', {
-                          type: 'button',
-                          className: 'dab-btn dab-btn-sm dab-btn-primary',
+                      ? jsx.jsx(Tag, { tone: 'success', children: t('host.added') })
+                      : jsx.jsx(Button, {
+                          size: 'sm',
+                          variant: 'primary',
                           disabled: Boolean(busyKey),
                           onClick: () => onQuickAdd({
                             type: 'ssh',
@@ -205,8 +212,8 @@ function SshHostPicker({ sshConfig, defaultProxy, busyKey, onQuickAdd, onManualA
                 className: 'dab-field',
                 children: [
                   jsx.jsx('span', { className: 'dab-label', children: t('host.target') }),
-                  jsx.jsx('input', {
-                    className: 'dab-input dab-mono',
+                  jsx.jsx(Input, {
+                    className: 'dab-mono',
                     required: true,
                     value: manualTarget,
                     onChange: (e) => setManualTarget(e.target.value),
@@ -218,8 +225,7 @@ function SshHostPicker({ sshConfig, defaultProxy, busyKey, onQuickAdd, onManualA
                 className: 'dab-field',
                 children: [
                   jsx.jsx('span', { className: 'dab-label', children: t('host.optionalName') }),
-                  jsx.jsx('input', {
-                    className: 'dab-input',
+                  jsx.jsx(Input, {
                     value: manualName,
                     onChange: (e) => setManualName(e.target.value),
                     placeholder: t('host.useTargetName'),
@@ -241,8 +247,8 @@ function SshHostPicker({ sshConfig, defaultProxy, busyKey, onQuickAdd, onManualA
                 className: 'dab-field',
                 children: [
                   jsx.jsx('span', { className: 'dab-label', children: t('host.agCli') }),
-                  jsx.jsx('input', {
-                    className: 'dab-input dab-mono',
+                  jsx.jsx(Input, {
+                    className: 'dab-mono',
                     value: cliPath,
                     onChange: (e) => setCliPath(e.target.value),
                     placeholder: t('host.autoDetect'),
@@ -253,8 +259,8 @@ function SshHostPicker({ sshConfig, defaultProxy, busyKey, onQuickAdd, onManualA
                 className: 'dab-field',
                 children: [
                   jsx.jsx('span', { className: 'dab-label', children: t('host.remoteLoginDir') }),
-                  jsx.jsx('input', {
-                    className: 'dab-input dab-mono',
+                  jsx.jsx(Input, {
+                    className: 'dab-mono',
                     value: remoteAuthDir,
                     onChange: (e) => setRemoteAuthDir(e.target.value),
                     placeholder: t('host.useSeparateDir'),
@@ -265,9 +271,10 @@ function SshHostPicker({ sshConfig, defaultProxy, busyKey, onQuickAdd, onManualA
           }),
           jsx.jsx('div', {
             className: 'dab-actions',
-            children: jsx.jsx('button', {
+            children: jsx.jsx(Button, {
               type: 'submit',
-              className: 'dab-btn dab-btn-primary',
+              size: 'sm',
+              variant: 'primary',
               disabled: Boolean(busyKey) || !manualTarget.trim(),
               children: t('host.addAndProbe'),
             }),
@@ -356,8 +363,7 @@ function HostEditorForm({ initialHost, busy, onSave, onCancel }) {
             className: 'dab-field',
             children: [
               jsx.jsx('span', { className: 'dab-label', children: t('host.name') }),
-              jsx.jsx('input', {
-                className: 'dab-input',
+              jsx.jsx(Input, {
                 value: name,
                 onChange: (e) => setName(e.target.value),
                 placeholder: isLocal ? t('common.local') : t('host.namePlaceholder'),
@@ -368,8 +374,8 @@ function HostEditorForm({ initialHost, busy, onSave, onCancel }) {
             className: 'dab-field',
             children: [
               jsx.jsx('span', { className: 'dab-label', children: t('host.target') }),
-              jsx.jsx('input', {
-                className: 'dab-input dab-mono',
+              jsx.jsx(Input, {
+                className: 'dab-mono',
                 required: true,
                 value: sshTarget,
                 onChange: (e) => setSshTarget(e.target.value),
@@ -396,8 +402,8 @@ function HostEditorForm({ initialHost, busy, onSave, onCancel }) {
             className: 'dab-field',
             children: [
               jsx.jsx('span', { className: 'dab-label', children: t('host.proxy') }),
-              jsx.jsx('input', {
-                className: 'dab-input dab-mono',
+              jsx.jsx(Input, {
+                className: 'dab-mono',
                 value: proxyUrl,
                 onChange: (e) => setProxyUrl(e.target.value),
                 placeholder: t('host.proxyPlaceholder'),
@@ -426,8 +432,8 @@ function HostEditorForm({ initialHost, busy, onSave, onCancel }) {
                 className: 'dab-field',
                 children: [
                   jsx.jsx('span', { className: 'dab-label', children: t('host.localAgCli') }),
-                  jsx.jsx('input', {
-                    className: 'dab-input dab-mono',
+                  jsx.jsx(Input, {
+                    className: 'dab-mono',
                     value: cliPath,
                     onChange: (e) => setCliPath(e.target.value),
                     placeholder: t('host.autoDetect'),
@@ -438,8 +444,8 @@ function HostEditorForm({ initialHost, busy, onSave, onCancel }) {
                 className: 'dab-field',
                 children: [
                   jsx.jsx('span', { className: 'dab-label', children: t('host.cxCli') }),
-                  jsx.jsx('input', {
-                    className: 'dab-input dab-mono',
+                  jsx.jsx(Input, {
+                    className: 'dab-mono',
                     value: codexCliPath,
                     onChange: (e) => setCodexCliPath(e.target.value),
                     placeholder: t('host.autoDetect'),
@@ -450,8 +456,8 @@ function HostEditorForm({ initialHost, busy, onSave, onCancel }) {
                 className: 'dab-field',
                 children: [
                   jsx.jsx('span', { className: 'dab-label', children: t('host.noProxy') }),
-                  jsx.jsx('input', {
-                    className: 'dab-input dab-mono',
+                  jsx.jsx(Input, {
+                    className: 'dab-mono',
                     value: noProxy,
                     onChange: (e) => setNoProxy(e.target.value),
                     placeholder: 'localhost,127.0.0.1,::1',
@@ -465,8 +471,8 @@ function HostEditorForm({ initialHost, busy, onSave, onCancel }) {
                     className: 'dab-label',
                     children: t('host.agLoginDir'),
                   }),
-                  jsx.jsx('input', {
-                    className: 'dab-input dab-mono',
+                  jsx.jsx(Input, {
+                    className: 'dab-mono',
                     value: agAuthDir,
                     onChange: (e) => setAgAuthDir(e.target.value),
                     placeholder: isLocal
@@ -482,8 +488,8 @@ function HostEditorForm({ initialHost, busy, onSave, onCancel }) {
                     className: 'dab-label',
                     children: t('host.cxLoginDir'),
                   }),
-                  jsx.jsx('input', {
-                    className: 'dab-input dab-mono',
+                  jsx.jsx(Input, {
+                    className: 'dab-mono',
                     value: cxAuthDir,
                     onChange: (e) => setCxAuthDir(e.target.value),
                     placeholder: isLocal
@@ -494,17 +500,10 @@ function HostEditorForm({ initialHost, busy, onSave, onCancel }) {
               }),
             ],
           }),
-          isLocal && authDirsChanged && jsx.jsxs('label', {
-            className: 'dab-switch',
-            style: { fontSize: '12px' },
-            children: [
-              jsx.jsx('input', {
-                type: 'checkbox',
-                checked: migrateDirs,
-                onChange: (e) => setMigrateDirs(e.target.checked),
-              }),
-              jsx.jsx('span', { children: t('settings.copyStorage') }),
-            ],
+          isLocal && authDirsChanged && jsx.jsx(Checkbox, {
+            checked: migrateDirs,
+            label: t('settings.copyStorage'),
+            onChange: setMigrateDirs,
           }),
           jsx.jsxs('label', {
             className: 'dab-field',
@@ -524,15 +523,16 @@ function HostEditorForm({ initialHost, busy, onSave, onCancel }) {
       jsx.jsxs('div', {
         className: 'dab-actions',
         children: [
-          jsx.jsx('button', {
+          jsx.jsx(Button, {
             type: 'submit',
-            className: 'dab-btn dab-btn-primary',
+            size: 'sm',
+            variant: 'primary',
             disabled: busy,
             children: t('common.save'),
           }),
-          jsx.jsx('button', {
-            type: 'button',
-            className: 'dab-btn',
+          jsx.jsx(Button, {
+            size: 'sm',
+            variant: 'outline',
             disabled: busy,
             onClick: onCancel,
             children: t('common.cancel'),
@@ -547,9 +547,14 @@ const { jsx: h, jsxs: hs } = jsx;
 const ENGINES = { antigravity: 'Antigravity', codex: 'Codex' };
 
 function hostButton(label, onClick, { tone = '', ...props } = {}) {
-  return h('button', {
-    type: 'button', className: 'dab-btn dab-btn-sm' + (tone ? ' dab-btn-' + tone : ''),
-    children: label, onClick, ...props,
+  return h(Button, {
+    type: 'button',
+    size: 'sm',
+    variant: tone === 'primary' ? 'primary' : 'outline',
+    className: tone === 'danger' ? 'dab-btn-danger' : undefined,
+    children: label,
+    onClick,
+    ...props,
   });
 }
 
@@ -578,7 +583,7 @@ function AuthFlow({ flow, id, host, busy, onSubmitLogin, onCancelLogin, onNotify
         children: [
           device && h('code', { className: 'dab-device-code', 'data-codex-user-code': '1', children: flow.userCode }),
           h('a', {
-            className: 'dab-btn dab-btn-sm', href: url, target: '_blank', rel: 'noopener noreferrer',
+            className: 'dab-oauth-open-link', href: url, target: '_blank', rel: 'noopener noreferrer',
             children: t('auth.openPage'),
           }),
           hostButton(t(device ? 'auth.copyCode' : 'auth.copyLink'), copy),
@@ -600,8 +605,8 @@ function AuthFlow({ flow, id, host, busy, onSubmitLogin, onCancelLogin, onNotify
           if (!busy && code.trim()) return onSubmitLogin(host.id, id, flow.flowId, code.trim());
         },
         children: [
-          h('input', {
-            className: 'dab-input dab-mono', value: code, disabled: busy,
+          h(Input, {
+            className: 'dab-input-grow dab-mono', value: code, disabled: busy,
             placeholder: callbackLabel, 'aria-label': callbackLabel, onChange: (e) => setCode(e.target.value),
           }),
           hostButton(t('auth.submit'), undefined, {
@@ -660,7 +665,7 @@ function HostEngine({ id, host, busyKey, onTest, onStartLogin, onSubmitLogin, on
               probe?.ok && h('span', {
                 className: 'dab-probe-ok', role: 'img', 'aria-label': t('host.probeOk'),
                 title: [probe.cliPath, probe.cliVersion].filter(Boolean).join(' · ') || t('host.probeOk'),
-                children: h(CheckCircleIcon, { size: 14 }),
+                children: h(IconCheckCircleOutlineRegular, { size: 14 }),
               }),
               h('span', {
                 className: 'dab-muted dab-account-label',
@@ -700,7 +705,7 @@ function HostEngine({ id, host, busyKey, onTest, onStartLogin, onSubmitLogin, on
             })
           : hs('div', {
               className: 'dab-probe-error', role: 'status',
-              children: [h(XCircleIcon, { size: 14 }), [t('host.probeFailed'), probe.error, probe.cliPath].filter(Boolean).join(' · ')],
+              children: [h(IconCloseCircleFillRegular, { size: 14 }), [t('host.probeFailed'), probe.error, probe.cliPath].filter(Boolean).join(' · ')],
             })
       ),
       isCodex && showLogin && !flow && hs('div', {
@@ -722,8 +727,8 @@ function HostEngine({ id, host, busyKey, onTest, onStartLogin, onSubmitLogin, on
           if (!busy && keyDraft.trim()) return start({ method: 'apiKey', apiKey: keyDraft.trim() });
         },
         children: [
-          h('input', {
-            type: 'password', className: 'dab-input dab-mono', value: keyDraft, disabled: busy,
+          h(Input, {
+            type: 'password', className: 'dab-input-grow dab-mono', value: keyDraft, disabled: busy,
             'aria-label': 'OpenAI API Key', placeholder: 'sk-…', onChange: (e) => setKeyDraft(e.target.value),
           }),
           hostButton(t('auth.login'), undefined, {
@@ -779,7 +784,7 @@ function HostCard({
               h('strong', { children: name }),
               !open && healthy && engines.map((id) => hs('span', {
                 className: 'dab-row-left dab-muted',
-                children: [ENGINES[id], h(CheckCircleIcon, { size: 13 })],
+                children: [ENGINES[id], h(IconCheckCircleOutlineRegular, { size: 13 })],
               }, id)),
               !open && h('span', { className: 'dab-muted', children: t('mounts.count', { count: mounts.length }) }),
             ],

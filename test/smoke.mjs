@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import childProcess, { execFileSync } from 'node:child_process';
 import { once } from 'node:events';
+import { syncBuiltinESMExports } from 'node:module';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import * as zlib from 'node:zlib';
 
 import {
   BridgeStore,
@@ -18,6 +18,9 @@ import {
 } from '../src/store.js';
 import {
   HostRunner,
+  MAX_PREVIEW_BYTES,
+  decodeFilePreview,
+  runCommandCapture,
   WINDOWS_DRIVES_VIRTUAL_ROOT,
   buildLocalCrumbs,
   shellQuote,
@@ -59,19 +62,13 @@ import {
   parseDshCliArgs,
   detectHostRestartCapability,
   validateRestartRequest,
+  isSameOriginOrTrustedProxy,
   buildRespawnInvocation,
   buildRestartHelperSource,
 } from '../src/host-restart.js';
 import { parseSshConfigText, listSshConfigHosts } from '../src/ssh-config.js';
 import { CommandsBridge } from '../src/commands-bridge.js';
 import { CLIENT_MODULE_FILES, runBuildClient } from '../scripts/build-client.mjs';
-import {
-  compressZstdChecksummedFrame,
-  scanZstdFrames,
-  transformSessionLine,
-  migrateSessionLogFile,
-  runMigration,
-} from '../scripts/migrate-legacy-tool-logs.mjs';
 import {
   SubagentBridge,
   LOCAL_MCP_BRIDGE_SCRIPT,
@@ -91,6 +88,9 @@ import {
 } from '../src/permission-bridge.js';
 import {
   EXTERNAL_TOOL_EVENT_TYPE,
+  MAX_DIFF_FILES,
+  MAX_DIFF_FIELD_CHARS,
+  MAX_DIFF_TOTAL_CHARS,
   buildAcpToolEvent,
   buildCodexToolEvent,
   createTurnToolTracker,
@@ -102,6 +102,8 @@ import {
   buildGroupedCatalog,
   inferAntigravityContextWindow,
   normalizeAntigravityTurnUsage,
+  createContextWindowReporter,
+  uncachedPromptTokens,
   formatToolTrajectoryEntry,
   extractLatestUserPrompt,
   extractPurposeTitle,
@@ -125,6 +127,8 @@ import {
 } from '../src/drivers/codex.js';
 import { apply as applyPlugin, createApply } from '../src/index.js';
 import { PLUGIN_VERSION } from '../src/version.js';
+import { createFileLinkStreamFilter, parseFileLinkUrl } from '../src/file-links.js';
+import filePaths from '../src/client/modules/file-paths.cjs';
 import http from 'node:http';
 import { mock } from 'node:test';
 
@@ -249,6 +253,943 @@ try {
   console.log('Running dsh-multi-agent smoke tests...\n');
 
   await test('Repository files pass privacy checks', checkRepositoryPrivacy);
+
+  await test('Client source keeps all Han and emoji copy in the locale module', () => {
+    const modules = path.join(REPO_ROOT, 'src', 'client', 'modules');
+    for (const file of fs.readdirSync(modules)) {
+      if (!file.endsWith('.cjs') || file === 'i18n.cjs') continue;
+      assert.doesNotMatch(fs.readFileSync(path.join(modules, file), 'utf8'),
+        /[\p{Script=Han}\p{Emoji_Presentation}\p{Extended_Pictographic}]/u, file);
+    }
+    const bundle = fs.readFileSync(path.join(REPO_ROOT, 'src', 'client', 'settings-ui.js'), 'utf8');
+    assert.doesNotMatch(bundle, /plugin:agent-bridge\/file-refs|dab-file-ref|diff-snapshot/);
+  });
+
+  await test('Request context learns changed windows immediately for the selected provider and model', async () => {
+    const resolved = { provider: 'codex', id: 'model-a', context: { contextWindow: 200000 } };
+    const previous = { provider: 'codex', model: 'model-a', contextWindow: '240000', systemPromptUpdate: 'in-history', reasoningEffort: 'high' };
+    const records = [];
+    const report = createContextWindowReporter({
+      requestContext: () => previous,
+      append(...args) {
+        records.push(args);
+        return Promise.reject(new Error('test append failure'));
+      },
+    }, resolved, 'low');
+    for (const size of [240000, '0', '-1', Infinity, NaN, 'invalid', '260000.4', 260000, 270000]) report(size);
+    assert.deepEqual(records, [
+      ['request/context', { ...previous, contextWindow: 260000 }],
+      ['request/context', { ...previous, contextWindow: 270000 }],
+    ]);
+    await new Promise(setImmediate);
+    for (const [fallback, context] of [[' medium ', { reasoningEffort: 'medium' }], [' ', {}]]) {
+      const fresh = createContextWindowReporter({
+        append(...args) { records.push(args); },
+      }, { ...resolved, context: { contextWindow: '200000' } }, fallback);
+      const before = records.length;
+      for (const size of ['200000', 0, -1, '250000.6', 250001]) fresh(size);
+      assert.deepEqual(records.splice(before), [
+        ['request/context', { provider: 'codex', model: 'model-a', contextWindow: 250001, ...context }],
+      ]);
+    }
+    for (const mismatch of [{ provider: 'antigravity' }, { model: 'model-b' }]) {
+      const other = createContextWindowReporter({
+        requestContext: () => ({ ...previous, ...mismatch }),
+        append(...args) { records.push(args); throw new Error('test synchronous failure'); },
+      }, resolved);
+      other(200000);
+      other(240000);
+      assert.deepEqual(records.pop(), ['request/context', { provider: 'codex', model: 'model-a', contextWindow: 240000 }]);
+    }
+    assert.doesNotThrow(() => createContextWindowReporter(null, resolved)(240000));
+    assert.equal(uncachedPromptTokens(300, 600, 100, 120, 1170, 50), 300);
+    assert.equal(uncachedPromptTokens(1000, 600, 100, 120, 1170, 50), 300);
+    assert.equal(uncachedPromptTokens(300, 600, 100, 120, 1120, 50), 300);
+    assert.deepEqual(normalizeCodexTokenUsage({ last: {
+      inputTokens: 300, cachedInputTokens: 600, cacheWriteInputTokens: 100,
+      outputTokens: 120, reasoningOutputTokens: 50, totalTokens: 1170,
+    } }), { inputTokens: 300, cacheReadTokens: 600, cacheWriteTokens: 100, outputTokens: 120, reasoningTokens: 50, totalTokens: 1170 });
+  });
+
+  await test('File URL parser normalizes paths and validates safe line ranges', () => {
+    assert.equal(filePaths.normalizeDisplayPath('/d:\\demo\\a.txt'), 'd:/demo/a.txt');
+    assert.equal(filePaths.normalizeDisplayPath('/d:\\demo\\a.txt', true), '/d:\\demo\\a.txt');
+    assert.deepEqual(parseFileLinkUrl('FILE://localhost/d:%5Cdemo%5Csub%5C..%5C%2Ea.txt#L10C5-L20C8'),
+      { path: 'D:/demo/.a.txt', lineStart: 10, lineEnd: 20 });
+    assert.deepEqual(parseFileLinkUrl('file:///workspace/./demo/sub/../a%20%23.txt#L3C4'),
+      { path: '/workspace/demo/a #.txt', lineStart: 3, lineEnd: null });
+    assert.deepEqual(parseFileLinkUrl('file:///../../a'), { path: '/a', lineStart: null, lineEnd: null });
+    for (const url of [
+      'file://example.test/workspace/demo', 'https://example.test/', 'file:////example.test/share',
+      'file:///%5Cexample.test/share', 'file:///C:/demo/a:stream', 'file:///demo/a?query',
+      'file:///demo/%00', 'file:///demo/%0A', 'file:///demo/%0D', 'file:///demo/%FF', 'file:///demo/%',
+      'file:///demo/a\r\n', 'file:///demo/a#abc', 'file:///demo/a#', 'file:///demo/a#L0',
+      'file:///demo/a#L2C0', 'file:///demo/a#L10-L9', 'file:///demo/a#L9007199254740992',
+      'file:///demo/a#L1C9007199254740992', 'file:///demo/a#L1-L2C9007199254740992',
+    ]) assert.equal(parseFileLinkUrl(url), null, url);
+  });
+
+  await test('Streamed file links rewrite across chunk boundaries and preserve Markdown code and images', () => {
+    const link = '[doc](file:///C:/demo/a (1).txt#L10C5-L20C8)';
+    const local = '[doc](./a%20%281%29.txt#L10-L20)';
+    const span = String.fromCharCode(96);
+    const fence = span.repeat(3);
+    const safe = [
+      [link, local],
+      ['[nested [title]](file:///c:/demo/sub/../a%20(b(c)).txt#L1C2)', '[nested [title]](./a%20%28b%28c%29%29.txt#L1)'],
+      ['[](file:///C:/demo/a%5Bb%5D.txt)', '[a\\[b\\].txt](./a%5Bb%5D.txt)'],
+      ['[doc](file:///C:/demo2/a (1).txt#L2)', '[doc](C:/demo2/a%20%281%29.txt#L2)'],
+      ['[doc](file:///D:/demo/a.txt#L7C8)', '[doc](D:/demo/a.txt#L7)'],
+      ['[doc](file:///tmp/a%20b.txt#L2C1)', '[doc](/tmp/a%20b.txt#L2)'],
+      ['[doc](file:///tmp/a%5Cb#L3)', span + 'doc:L3' + span],
+      ['[doc](file:///tmp/\ud800#L3)', span + 'doc:L3' + span],
+      ['[doc](https://example.test/a)', '[doc](https://example.test/a)'],
+      ['[doc](file:///bad%zz)', '[doc](file:///bad%zz)'],
+      ['\\' + link + ' !' + link + ' ' + link, '\\' + link + ' !' + link + ' ' + local],
+      [span + link + span + ' ' + link, span + link + span + ' ' + local],
+      [fence + link + fence + ' ' + link, fence + link + fence + ' ' + local],
+      [span.repeat(2) + ' ' + span + link + span.repeat(2) + '\n' + link,
+        span.repeat(2) + ' ' + span + link + span.repeat(2) + '\n' + local],
+      ['  ' + fence + 'md\n' + link + '\n' + fence + ' word\n' + link + '\n' + fence + '\n' + link,
+        '  ' + fence + 'md\n' + link + '\n' + fence + ' word\n' + link + '\n' + fence + '\n' + local],
+      ['~~~md\r\n' + link + '\r\n~~~~\r\n' + link, '~~~md\r\n' + link + '\r\n~~~~\r\n' + local],
+      ['[' + 'x'.repeat(520) + '](file:///C:/demo/over.txt) ' + link,
+        '[' + 'x'.repeat(520) + '](file:///C:/demo/over.txt) ' + local],
+      ['[unfinished](file:///C:/demo', '[unfinished](file:///C:/demo'],
+    ];
+    for (const [source, expected] of safe) {
+      for (let i = 0; i <= source.length; i++) {
+        const filter = createFileLinkStreamFilter({ rootCwd: '/c:\\DEMO' });
+        assert.equal(filter.push(source.slice(0, i)) + filter.push(source.slice(i)) + filter.flush(), expected);
+        assert.equal(filter.flush(), '');
+      }
+      const filter = createFileLinkStreamFilter({ rootCwd: 'c:/demo' });
+      assert.equal([...source].map(filter.push).join('') + filter.flush(), expected);
+    }
+    const posix = createFileLinkStreamFilter({ rootCwd: '/workspace/demo' });
+    assert.equal(posix.push('[x](file:///workspace/demo/code.js#L2)'), '[x](./code.js#L2)');
+    const inside = '[source](file:///srv/project/src/main.js#L2)';
+    const outside = '[passwd](file:///etc/passwd#L10-L20)';
+    const sibling = '[sibling](file:///srv/project-old/file.txt)';
+    const remoteSource = [inside, outside, sibling, span + outside + span, '!' + outside].join(' ');
+    const remoteExpected = [inside, span + 'passwd:L10-L20' + span, span + 'sibling' + span, span + outside + span, '!' + outside].join(' ');
+    for (let i = 0; i <= remoteSource.length; i++) {
+      const remote = createFileLinkStreamFilter({ rootCwd: '/srv/project', isRemote: true });
+      assert.equal(remote.push(remoteSource.slice(0, i)) + remote.push(remoteSource.slice(i)) + remote.flush(), remoteExpected);
+    }
+    assert.equal(createFileLinkStreamFilter({ isRemote: true }).push(outside), outside);
+  });
+
+  await test('Structured tool diffs keep exact counts, hunk anchors and bounded payloads', () => {
+    const meta = { sessionId: 'session-demo', hostLabel: 'Example SSH', isRemote: false };
+    const acp = buildAcpToolEvent({
+      sessionUpdate: 'tool_call_update', toolCallId: 'change-a', status: 'completed',
+      content: [
+        { type: 'diff', path: '/D:\\demo\\a.txt', oldPath: '/D:/demo/was.txt', oldText: 'one\nsame\n', newText: 'same\ntwo\n' },
+        { type: 'content', content: { type: 'text', text: 'Applied' } },
+      ],
+    }, meta);
+    assert.equal(acp.sessionId, 'session-demo');
+    assert.equal(acp.hostLabel, 'Example SSH');
+    assert.equal(acp.isRemote, false);
+    assert.equal(acp.name, undefined);
+    assert.equal(acp.category, undefined);
+    assert.equal(acp.target, 'D:/demo/a.txt');
+    assert.equal(acp.output, 'Applied');
+    assert.deepEqual(acp.diffs, [{
+      path: 'D:/demo/a.txt', oldPath: 'D:/demo/was.txt', added: 1, removed: 1,
+      unifiedDiff: '@@ -1,2 +1,2 @@\n-one\n same\n+two\n', truncated: false,
+    }]);
+    for (const key of ['CodeContent', 'Content', 'content']) {
+      const write = buildAcpToolEvent({ kind: 'write', rawInput: { AbsolutePath: '/D:/demo/a.txt', [key]: 'one\n\n' } }, meta);
+      assert.equal(write.target, 'D:/demo/a.txt');
+      assert.equal(write.diffs[0].added, 2);
+      assert.match(write.diffs[0].unifiedDiff, /^@@ -0,0 \+1,2 @@\n\+one\n\+\n$/);
+    }
+    const chunks = buildAcpToolEvent({ name: 'multi_replace_file_content', rawInput: {
+      TargetFile: '/workspace/demo/a.txt', ReplacementChunks: [
+        { TargetContent: 'a', ReplacementContent: 'b' }, { old_str: 'c', new_str: 'd' },
+        { old_string: 'e', new_string: '' },
+      ],
+    } }, { ...meta, isRemote: true });
+    assert.equal(chunks.isRemote, true);
+    assert.deepEqual(chunks.diffs.map(({ added, removed }) => [added, removed]), [[1, 1], [1, 1], [0, 1]]);
+    assert.equal(buildAcpToolEvent({ kind: 'edit', args: {
+      path: '/workspace/demo/a.txt', old_string: '', new_string: 'a',
+    } }).diffs[0].added, 1);
+
+    const left = Array.from({ length: 8000 }, (_, i) => 'line ' + i);
+    const right = [...left];
+    right[10] = 'first change';
+    right[7000] = 'second change';
+    const patch = 'diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -9,2 +11,2 @@\n---- literal\n++++ literal\n same\n';
+    const codex = buildCodexToolEvent({ type: 'fileChange', changes: [
+      { path: '/D:/demo/b.txt', oldText: left.join('\n'), newText: right.join('\n') },
+      { filePath: '/D:/demo/c.txt', oldPath: '/D:/demo/old.txt', patch },
+      { path: 'd.txt', diff: '@@ -4 +5 @@\n-before\n+after\n' },
+      { path: 'e.txt', unifiedDiff: '@@ -1 +0,0 @@\n-old\n' },
+    ] }, 'completed', meta);
+    assert.equal(codex.target, 'D:/demo/b.txt, D:/demo/c.txt, d.txt +1');
+    assert.equal(codex.sessionId, 'session-demo');
+    assert.deepEqual(codex.diffs.map(({ added, removed }) => [added, removed]), [[2, 2], [1, 1], [1, 1], [0, 1]]);
+    assert.equal(codex.diffs[1].oldPath, 'D:/demo/old.txt');
+    assert.match(codex.diffs[0].unifiedDiff, /@@ -8,7 \+8,7 @@/);
+    assert.match(codex.diffs[0].unifiedDiff, /@@ -6998,7 \+6998,7 @@/);
+    assert.match(codex.diffs[1].unifiedDiff, /---- literal\n\+\+\+\+ literal/);
+    assert.equal(buildCodexToolEvent({ type: 'imageView', path: '/D:/demo/img.png' }, 'started', meta).target, 'D:/demo/img.png');
+    assert.equal(buildCodexToolEvent({ type: 'imageView', path: '/D:/demo/img.png' }, 'started', { isRemote: true }).target, '/D:/demo/img.png');
+
+    const longChange = '+ok\n+' + 'x'.repeat(MAX_DIFF_FIELD_CHARS) + '\n+last\n';
+    const input = [
+      { path: 'long.txt', diff: '@@ -0,0 +1,3 @@\n' + longChange },
+      ...Array.from({ length: MAX_DIFF_FILES + 2 }, (_, i) => ({
+        path: 'file-' + i, newText: ('line '.repeat(15) + '\n').repeat(500),
+      })),
+    ];
+    const bounded = buildCodexToolEvent({ type: 'fileChange', changes: input }).diffs;
+    assert.equal(bounded.length, MAX_DIFF_FILES);
+    assert.equal(bounded[0].added, 3);
+    assert.equal(bounded[0].unifiedDiff, '@@ -0,0 +1,1 @@\n+ok\n');
+    assert.equal(bounded[0].truncated, true);
+    assert.equal(bounded[1].added, 500);
+    assert.ok(bounded.every((diff) => diff.unifiedDiff.length <= MAX_DIFF_FIELD_CHARS));
+    assert.ok(bounded.reduce((sum, diff) => sum + diff.unifiedDiff.length, 0) <= MAX_DIFF_TOTAL_CHARS);
+    assert.equal(bounded.at(-1).truncated, true);
+    const split = buildCodexToolEvent({
+      type: 'fileChange', changes: [{ path: 'mass.txt', oldText: 'a\n'.repeat(320), newText: 'b\n'.repeat(320) }],
+    }).diffs[0];
+    assert.deepEqual([split.added, split.removed, split.truncated], [320, 320, false]);
+    assert.ok(split.unifiedDiff.match(/^@@/gm).length > 1);
+    for (const hunk of split.unifiedDiff.split(/^@@.*\n/m)) {
+      assert.ok((hunk.match(/^[+\-]/gm) || []).length < 256);
+    }
+    const events = [];
+    const tracker = createTurnToolTracker({}, { appendPluginRecord: (_session, _type, event) => events.push(event) });
+    tracker.emit(acp);
+    tracker.emit(acp);
+    tracker.emit({ ...acp, diffs: chunks.diffs });
+    assert.equal(events.length, 2);
+  });
+
+  await test('Native ChangedFiles card, Right Sidebar ReviewTab & RemoteFileTab, and DisclosureRow ToolRow follow DSH 0.2.2-rc.5 contracts', async () => {
+    const jsx = (type, props, key) => ({ type, props, key });
+    const slots = { Fragment: Symbol('Fragment') };
+    const t = (key, params = {}) => [key, ...Object.values(params)].join(':');
+    let state;
+    let cursor;
+    let effects;
+    let idCounter = 0;
+    const react = {
+      ...slots,
+      useState(initial) {
+        const i = cursor++;
+        if (!(i in state)) state[i] = typeof initial === 'function' ? initial() : initial;
+        const store = state;
+        return [store[i], (value) => { store[i] = typeof value === 'function' ? value(store[i]) : value; }];
+      },
+      useEffect(effect) { effects.push(effect); },
+      useRef(initial) {
+        const i = cursor++;
+        if (!(i in state)) state[i] = { current: initial };
+        return state[i];
+      },
+      useMemo(fn) { return fn(); },
+      useCallback(fn) { return fn; },
+      useId() {
+        const i = cursor++;
+        if (!(i in state)) state[i] = 'id-' + (++idCounter);
+        return state[i];
+      },
+    };
+    const render = (Component, props, store = []) => {
+      state = store;
+      cursor = 0;
+      effects = [];
+      return { view: Component(props), effects };
+    };
+    function flatten(node) {
+      if (Array.isArray(node)) return node.flatMap(flatten);
+      if (!node || typeof node !== 'object') return [];
+      return [
+        node,
+        ...flatten(node.props?.children),
+        ...flatten(node.props?.collapsedContent),
+        ...flatten(node.props?.anchor),
+        ...flatten(node.props?.content),
+      ];
+    }
+    const find = (node, type) => flatten(node).find((child) => child.type === type || child.type?.name === type);
+    const copied = [];
+    const primitives = {
+      Button: Symbol('Button'),
+      DiffBlock: Symbol('DiffBlock'),
+      DisclosureRow: Symbol('DisclosureRow'),
+      FileTypeIcon: Symbol('FileTypeIcon'),
+      HoverCard: Symbol('HoverCard'),
+      Menu: Symbol('Menu'),
+      PathLabel: Symbol('PathLabel'),
+      ReadBlock: Symbol('ReadBlock'),
+      Tag: Symbol('Tag'),
+      TerminalBlock: Symbol('TerminalBlock'),
+      TextShimmer: Symbol('TextShimmer'),
+      Tooltip: Symbol('Tooltip'),
+      IconApiOutlineRegular: Symbol('IconApi'),
+      IconBranchOutlineRegular: Symbol('IconBranch'),
+      IconBrowseOutlineRegular: Symbol('IconBrowse'),
+      IconCheckOutlineRegular: Symbol('IconCheck'),
+      IconChecklistOutlineRegular: Symbol('IconChecklist'),
+      IconChevronDownOutlineRegular: Symbol('IconChevronDown'),
+      IconChevronUpOutlineRegular: Symbol('IconChevronUp'),
+      IconClockOutlineRegular: Symbol('IconClock'),
+      IconCodeOutlineRegular: Symbol('IconCode'),
+      IconCompareSplitOutlineRegular: Symbol('IconCompareSplit'),
+      IconCopyOutlineRegular: Symbol('IconCopy'),
+      IconCordisPluginOutlineRegular: Symbol('IconCordisPlugin'),
+      IconEditOutlineRegular: Symbol('IconEdit'),
+      IconFolderCloseRegular: Symbol('IconFolderClose'),
+      IconGlobeOutlineRegular: Symbol('IconGlobe'),
+      IconInspectOutlineRegular: Symbol('IconInspect'),
+      IconNowrapFillRegular: Symbol('IconNowrap'),
+      IconQuestionOutlineRegular: Symbol('IconQuestion'),
+      IconRefreshOutlineRegular: Symbol('IconRefresh'),
+      IconSearchOutlineRegular: Symbol('IconSearch'),
+      IconSparkleRegular: Symbol('IconSparkle'),
+      IconWrapFillRegular: Symbol('IconWrap'),
+      languageForPath: () => 'typescript',
+      useCodeHighlighter: () => () => undefined,
+      useClipboardCopy: (text) => ({ copied: false, onCopy: () => { copied.push(text); } }),
+      writeClipboard: async (text) => { copied.push(text); return true; },
+    };
+    const clientStore = {
+      createSnapshotStore(init) {
+        let value = init;
+        const listeners = new Set();
+        return {
+          getSnapshot: () => value,
+          subscribe: (fn) => { listeners.add(fn); return () => listeners.delete(fn); },
+          set: (next) => { value = next; for (const fn of listeners) fn(); },
+          update: (mutator) => {
+            const draft = structuredClone(value);
+            mutator(draft);
+            value = draft;
+            for (const fn of listeners) fn();
+          },
+        };
+      },
+      defineStore(spec) { return spec; },
+    };
+    const requests = [];
+    let reply;
+    let failure;
+    const modules = new Map([
+      ['react', react], ['react/jsx-runtime', { jsx, jsxs: jsx }],
+      ['@deepseek-ai/dsh-client-ui-primitives', primitives],
+      ['@deepseek-ai/dsh-client-store', clientStore],
+      ['./file-paths.cjs', filePaths],
+      ['./i18n.cjs', { useBridgeI18n: () => ({ t }), isBuiltinDefaultToolLabel: () => false, translateLegacyToolTarget: (v) => v }],
+      ['./api.cjs', {
+        basenameOfPath(p) {
+          const clean = String(p || '').replace(/[\\/]+$/, '');
+          const parts = clean.split(/[\\/]/);
+          return parts[parts.length - 1] || clean;
+        },
+        async apiCall(endpoint, body, options) {
+          requests.push({ endpoint, body, signal: options.signal });
+          if (failure) throw new Error(failure);
+          return reply;
+        },
+      }],
+    ]);
+    function loadClientModule(name) {
+      const id = './' + name;
+      const module = { exports: {} };
+      const require = (key) => {
+        assert.ok(modules.has(key), key);
+        return modules.get(key);
+      };
+      const code = fs.readFileSync(path.join(REPO_ROOT, 'src', 'client', 'modules', name), 'utf8');
+      new Function('require', 'module', code)(require, module);
+      modules.set(id, module.exports);
+      return module.exports;
+    }
+    const preview = loadClientModule('file-preview.cjs');
+    const tools = loadClientModule('tool-rows.cjs');
+
+    // 1. Labels & URI address helpers
+    const labels = preview.buildDiffLabels(t);
+    assert.deepEqual(Object.keys(labels), [
+      'codeLabel', 'wrapLabel', 'unwrapLabel', 'copy', 'copied', 'collapse', 'collapseAria', 'expand', 'expandAria',
+    ]);
+    assert.equal(labels.expand(10), 'code.expand:10');
+    assert.equal(preview.buildReadLabels(t).window(5, 20), 'code.window:5:20');
+    assert.equal(preview.buildTerminalLabels(t).exitCode(2), 'tool.exit:2');
+    for (const samplePath of ['/home/alice/my dir/a.ts', 'src/sub/file.js', 'D:/demo/a.ts']) {
+      const addr = preview.remoteFileAddress('sess-1', samplePath);
+      assert.deepEqual(preview.parseRemoteFileAddress(addr), { sessionId: 'sess-1', path: samplePath });
+    }
+    assert.equal(preview.localFileAddress('sess-1', 'D:\\demo', 'D:/demo/src/a.ts'), 'dsh-resource://file/session/sess-1/src/a.ts');
+    assert.equal(preview.relativizeToCwd('D:/demo/src/a.ts', 'D:\\demo'), 'src/a.ts');
+    assert.deepEqual(
+      tools.parseChangesReviewAddress(tools.changesReviewAddress({ sessionId: 'sess-1', turn: 3 })),
+      { sessionId: 'sess-1', turn: 3 }
+    );
+    assert.equal(tools.changesReviewTabDefinition(t).title(tools.changesReviewAddress({ sessionId: 'sess-1', turn: 3 })), 'review.title:3');
+    assert.equal(preview.remoteFileTabDefinition().title(preview.remoteFileAddress('sess-1', '/home/alice/demo.ts')), 'demo.ts');
+
+    // 2. Unified diff parsing & hunk extraction
+    const diff = {
+      path: '/D:\\demo\\a.ts', added: 3, removed: 1, truncated: true,
+      unifiedDiff:
+        'diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -6,2 +10,2 @@\n same\n---- body\n++++ body\n' +
+        '--- a/a\n+++ b/a\n@@ -15,0 +20,2 @@\n+next\n+\n',
+    };
+    const hunks = tools.parseUnifiedDiffToHunks(diff);
+    assert.equal(hunks.length, 2);
+    assert.deepEqual(hunks[0], { oldStart: 6, oldLines: 2, newStart: 10, newLines: 2, lines: [' same', '---- body', '++++ body'] });
+    assert.deepEqual(tools.unifiedDiffToDiffBlocks(diff), [
+      { path: diff.path, oldText: 'same\n--- body\n', newText: 'same\n+++ body\n' },
+      { path: diff.path, oldText: '', newText: 'next\n\n' },
+    ]);
+    assert.equal(tools.diffOpeningLine(diff), 10);
+    assert.equal(tools.diffOpeningLine({ unifiedDiff: '@@ -1 +0,0 @@\n-old' }), null);
+
+    // 3. Turn-tail compact 60px ChangedFiles card (NEVER auto-expanded DiffBlock!)
+    const node = {
+      kind: tools.EXT_TOOL_NODE_KIND,
+      data: tools.mergeExternalToolState({
+        name: 'edit_file', label: 'Edit', category: 'edit', target: diff.path, status: 'running', diffs: [diff],
+      }, { data: { callId: 'call-demo', status: 'completed', sessionId: 'session-demo', isRemote: false } }),
+    };
+    const localOpened = [];
+    const remoteOpened = [];
+    const reviewOpened = [];
+    const fileLinks = preview.createFileLinkInterceptor({ onOpenRemoteFile: (f) => remoteOpened.push(f) });
+    const turnChanges = tools.createTurnChangesRegistry();
+    const openFile = (...args) => localOpened.push(args);
+    const openChangesReview = (coords, index) => reviewOpened.push({ coords, index });
+    let current = new Map([['old', { ...node, data: { ...node.data, isRemote: true } }], ['change', node]]);
+    let currentTurn = 5;
+    const snapshot = {
+      nodes: { values: () => [...current.values()], get: (id) => current.get(id) },
+      locations: { getTurn(turn) { assert.equal(turn, currentTurn); return [...current.keys()].filter((id) => id !== 'old'); } },
+    };
+    const useSessions = (sel) => sel({ byId: { 'session-demo': { cwd: 'D:\\demo' } } });
+    const tailProps = {
+      turn: { turn: currentTurn }, sessionId: 'session-demo', openFile,
+      useChat: (select) => select(snapshot), useSessions, fileLinks, turnChanges, openChangesReview,
+    };
+    const scroll = { closest: (selector) => selector === '[data-conversation-scroll]' ? scroll : null };
+    const flow = { parentElement: scroll, closest: (selector) => selector === '[data-chat-flow]' ? flow : null };
+    const marker = { closest: (selector) => selector === '[data-conversation-scroll]' ? scroll : null };
+    const tail = render(tools.ExternalTurnTailView, { ...tailProps, sessionId: undefined });
+    assert.equal(find(tail.view, 'span').props.hidden, true);
+    find(tail.view, 'span').props.ref.current = marker;
+    const release = tail.effects[0]();
+    tail.effects[1](); // recordTurn
+
+    // Single-file card: collapsed 60px card with HoverCard preview, ZERO inline DiffBlock!
+    assert.equal(find(tail.view, primitives.DiffBlock), undefined, 'turnTail must NOT auto-expand inline DiffBlock');
+    const card = flatten(tail.view).find((el) => el?.props?.className === 'dab-cf-card');
+    assert.equal(card.props['data-single'], 'true');
+    const hoverCard = find(tail.view, primitives.HoverCard);
+    assert.equal(hoverCard.props.variant, 'preview');
+    assert.equal(hoverCard.props.openDelayMs, 500);
+    assert.equal(find(hoverCard.props.anchor, primitives.FileTypeIcon).props.path, 'D:/demo/a.ts');
+    hoverCard.props.anchor.props.onClick();
+    assert.deepEqual(reviewOpened, [{ coords: { sessionId: 'session-demo', turn: 5 }, index: 0 }]);
+
+    // Multi-file card (> 4 files): shows 4 rows collapsed + toggle expands to all 5
+    for (let i = 1; i <= 4; i++) {
+      current.set('f' + i, { ...node, data: { ...node.data, callId: 'c' + i, diffs: [{ ...diff, path: `D:/demo/f${i}.ts` }] } });
+    }
+    const multiState = [];
+    const multiView = render(tools.ExternalTurnTailView, tailProps, multiState).view;
+    assert.equal(flatten(multiView).filter((el) => el?.props?.className === 'dab-cf-row').length, 4);
+    const foldBtn = flatten(multiView).find((el) => el?.props?.className === 'dab-cf-toggle');
+    assert.equal(foldBtn.props['aria-expanded'], false);
+    foldBtn.props.onClick();
+    const expandedMulti = render(tools.ExternalTurnTailView, tailProps, multiState).view;
+    assert.equal(flatten(expandedMulti).filter((el) => el?.props?.className === 'dab-cf-row').length, 5);
+    flatten(expandedMulti).filter((el) => el?.props?.className === 'dab-cf-row')[2].props.onClick();
+    assert.deepEqual(reviewOpened.at(-1), { coords: { sessionId: 'session-demo', turn: 5 }, index: 2 });
+
+    // Hidden when native deliverables.changes exists
+    const hidden = render(tools.ExternalTurnTailView, {
+      ...tailProps, turn: { turn: currentTurn, data: new Map([['deliverables', { changes: { seq: 1 } }]]) },
+    }).view;
+    assert.equal(hidden.type, 'span');
+    assert.equal(hidden.props.hidden, true);
+
+    // 4. Right Sidebar ExternalChangesReviewTab (Menu + Split/Unified + Wrap + Open whole file)
+    const reviewStoreSpec = tools.createReviewStore();
+    const reviewStoreState = reviewStoreSpec.init();
+    const reviewActions = Object.fromEntries(
+      Object.entries(reviewStoreSpec.actions).map(([name, fn]) => [name, (...args) => fn(reviewStoreState, ...args)])
+    );
+    const openedResources = [];
+    const reviewTabProps = {
+      sessionId: 'session-demo',
+      useSessions,
+      useStore: (sel) => sel(reviewStoreState),
+      actions: reviewActions,
+      useTurnChanges: (sel) => sel(turnChanges.state.getSnapshot()),
+      useTabInfo: () => ({
+        tab: {
+          id: 'tab-review-1',
+          title: 'Review',
+          contentId: tools.changesReviewAddress({ sessionId: 'session-demo', turn: 5 }),
+          navigation: { revision: 1, params: { index: 0 } },
+          signal: new AbortController().signal,
+          actions: { openResource: (addr, opts) => openedResources.push({ addr, opts }) },
+        },
+      }),
+    };
+    const revState = [];
+    const revFirst = render(tools.ExternalChangesReviewTab, reviewTabProps, revState);
+    for (const eff of revFirst.effects) eff?.();
+    const revRendered = render(tools.ExternalChangesReviewTab, reviewTabProps, revState).view;
+    assert.ok(find(revRendered, primitives.Menu), 'ReviewTab uses native Menu for file switcher');
+    const splitBtn = flatten(revRendered).find((el) => el?.props?.['data-review-tool'] === 'split');
+    const wrapBtn = flatten(revRendered).find((el) => el?.props?.['data-review-tool'] === 'wrap');
+    const openWholeBtn = flatten(revRendered).find((el) => el?.props?.['data-review-tool'] === 'open-file');
+    assert.equal(splitBtn.props['aria-pressed'], true);
+    splitBtn.props.onClick();
+    assert.equal(reviewStoreState.byTab['tab-review-1'].split, false);
+    wrapBtn.props.onClick();
+    assert.equal(reviewStoreState.byTab['tab-review-1'].wrap, true);
+    openWholeBtn.props.onClick();
+    assert.deepEqual(openedResources[0], {
+      addr: 'dsh-resource://file/session/session-demo/a.ts',
+      opts: { params: { line: 10 } },
+    });
+
+    // 5. Unapplied edits excluded from turnTail; DisclosureRow ExternalToolNodeView renders DiffBlock/TerminalBlock/ReadBlock cleanly
+    currentTurn = 6;
+    current = new Map();
+    const unapplied = [
+      { status: 'running', exitCode: null },
+      { status: 'failed', exitCode: null },
+      { status: 'completed', exitCode: 1 },
+    ].map((st, i) => ({
+      ...node, data: { ...node.data, ...st, callId: 'unapplied-' + i, diffs: [{ ...diff, added: 8, removed: 5 }] },
+    }));
+    for (const edit of unapplied) {
+      current.set(edit.data.callId, edit);
+      const row = render(tools.ExternalToolNodeView, {
+        node: edit, cwd: 'D:\\demo', openFile, fileLinks, useDisclosure: () => ({ expanded: true, toggle() {} }),
+      }).view;
+      assert.equal(find(row, primitives.DisclosureRow).props.open, true);
+      assert.equal(find(row, primitives.DiffBlock).props.maxLines, 9);
+      assert.equal(find(row, 'DiffFileHeader'), undefined, 'ToolRow must NOT stack duplicate DiffFileHeader above DiffBlock');
+    }
+    assert.equal(render(tools.ExternalTurnTailView, { ...tailProps, turn: 6 }).view.type, 'span');
+    current.set('retry', { ...node, data: { ...node.data, exitCode: 0 } });
+    assert.ok(flatten(render(tools.ExternalTurnTailView, { ...tailProps, turn: 6 }).view).some((el) => el?.props?.className === 'dab-cf-card'));
+
+    // Command row renders TerminalBlock + Tag exit badge; Read row renders ReadBlock
+    const cmdRow = render(tools.ExternalToolNodeView, {
+      node: { kind: tools.EXT_TOOL_NODE_KIND, data: { callId: 'cmd-1', category: 'command', name: 'run_command', target: 'npm test', input: 'npm test', output: 'fail', status: 'failed', exitCode: 2 } },
+      openFile, fileLinks, useDisclosure: () => ({ expanded: true, toggle() {} }),
+    }).view;
+    assert.equal(find(cmdRow, primitives.TerminalBlock).props.exitCode, 2);
+    assert.ok(find(cmdRow, primitives.Tag));
+    const readRow = render(tools.ExternalToolNodeView, {
+      node: { kind: tools.EXT_TOOL_NODE_KIND, data: { callId: 'read-1', category: 'read', name: 'read_file', target: 'D:/demo/a.ts', output: '1: hello\n2: world', status: 'completed' } },
+      cwd: 'D:\\demo', openFile, fileLinks, useDisclosure: () => ({ expanded: true, toggle() {} }),
+    }).view;
+    assert.deepEqual(find(readRow, primitives.ReadBlock).props.lines, [{ number: 1, text: 'hello' }, { number: 2, text: 'world' }]);
+
+    // 6. Scoped file:// click interceptor routes SSH -> Right Sidebar RemoteFileTab, Local -> native openFile
+    function click(href, anchorScope, { textTarget, ...modifiers } = {}) {
+      let prevented = 0;
+      let stopped = 0;
+      const anchor = {
+        nodeType: 1,
+        getAttribute: () => href,
+        closest: (selector) => (selector === 'a[href]' ? anchor : (selector === '[data-chat-flow]' ? anchorScope : null)),
+      };
+      const target = textTarget ? { nodeType: 3, parentElement: anchor } : anchor;
+      fileLinks.onClick({ button: 0, ...modifiers, target, preventDefault: () => prevented++, stopPropagation: () => stopped++ });
+      return [prevented, stopped];
+    }
+    assert.deepEqual(click('file:///workspace/demo/a.ts#L10C2-L12C1', flow, { textTarget: true }), [1, 1]);
+    assert.deepEqual(click('https://example.test', flow), [0, 0]);
+    assert.deepEqual(remoteOpened[0], {
+      path: '/workspace/demo/a.ts', lineStart: 10, lineEnd: 12, sessionId: 'session-demo', isRemote: true,
+    });
+    release();
+    const releaseLocal = fileLinks.track(marker, { sessionId: 'session-demo', isRemote: false, openFile });
+    assert.deepEqual(click('file:///d:/demo/historical.ts#L2C1', flow), [1, 1]);
+    assert.deepEqual(localOpened.at(-1), ['D:/demo/historical.ts', { line: 2 }]);
+    for (const modifier of [{ button: 1 }, { metaKey: true }, { ctrlKey: true }, { altKey: true }]) {
+      assert.deepEqual(click('file:///d:/demo/historical.ts#L10', flow, modifier), [0, 0]);
+    }
+    assert.deepEqual(click('file:///D:/demo/outside-chat.ts', null), [0, 0]);
+    releaseLocal();
+
+    // 7. Right Sidebar RemoteFileTab & RemoteFileTabTitle
+    const remoteTitle = render(preview.RemoteFileTabTitle, {
+      useTabInfo: () => ({ tab: { title: 'a.ts' } }),
+    }).view;
+    assert.equal(find(remoteTitle, primitives.FileTypeIcon).props.path, 'a.ts');
+
+    const remoteTabCtrl = new AbortController();
+    let boundRefresh = null;
+    const remoteTabProps = {
+      useTabInfo: () => ({
+        tab: {
+          id: 'tab-rf-1',
+          title: 'a.ts',
+          contentId: preview.remoteFileAddress('session-demo', '/workspace/demo/a.ts'),
+          navigation: { revision: 1, params: { line: 10 } },
+          signal: remoteTabCtrl.signal,
+          actions: { bindCommands: (cmds) => { boundRefresh = cmds.refresh; return () => {}; } },
+        },
+      }),
+    };
+    const fileContent = Array.from({ length: 20 }, (_, i) => 'Line ' + (i + 1)).join('\n') + '\n';
+    reply = { ok: true, content: fileContent, firstLine: 1, totalLines: 20, path: '/workspace/demo/a.ts', hostLabel: 'remote-box', truncated: true };
+    const rfileState = [];
+    const rfileLoading = render(preview.RemoteFileTab, remoteTabProps, rfileState);
+    assert.ok(flatten(rfileLoading.view).some(({ props }) => props?.children === 'preview.loading'));
+    const rfileCleanups = rfileLoading.effects.map((eff) => eff?.());
+    assert.equal(typeof boundRefresh, 'function');
+    await new Promise(setImmediate);
+    const rfileReady = render(preview.RemoteFileTab, remoteTabProps, rfileState).view;
+    assert.equal(find(rfileReady, primitives.PathLabel).props.path, '/workspace/demo/a.ts');
+    assert.equal(flatten(rfileReady).filter((el) => el?.props?.['data-line-number']).length, 20);
+    assert.ok(flatten(rfileReady).some(({ props }) => props?.children === 'preview.truncated'));
+    assert.deepEqual(requests.at(-1).body, { sessionId: 'session-demo', path: '/workspace/demo/a.ts', lineStart: 10 });
+    assert.equal(requests.at(-1).endpoint, 'files/read');
+    for (const c of rfileCleanups) c?.();
+    assert.equal(requests.at(-1).signal.aborted, true);
+
+    for (const [next, error, notice] of [
+      [{ ok: true, binary: true }, null, 'preview.binary'],
+      [{ ok: true, content: '' }, null, 'preview.empty'],
+      [{ ok: true, content: 'line one', firstLine: 1, totalLines: 1 }, null, 'preview.lineUnavailable:10'],
+      [null, 'fixture error', 'fixture error'],
+    ]) {
+      reply = next;
+      failure = error;
+      const store = [];
+      const cleanups = render(preview.RemoteFileTab, remoteTabProps, store).effects.map((eff) => eff?.());
+      await new Promise(setImmediate);
+      assert.ok(flatten(render(preview.RemoteFileTab, remoteTabProps, store).view).some(({ props }) => props?.children === notice));
+      for (const c of cleanups) c?.();
+    }
+  });
+
+  await test('Both drivers learn context on Turn 1 and stream links according to the execution route', async () => {
+    for (const engine of ['antigravity', 'codex']) {
+      const isAcp = engine === 'antigravity';
+      const store = new BridgeStore({ dataDir: path.join(tmpRoot, 'preview-driver-' + engine) });
+      const model = isAcp ? 'gemini-4-neon' : 'gpt-6.2-sol';
+      const cwd = '/workspace/demo';
+      for (const isRemote of [false, true]) {
+        const sessionId = 'driver-' + engine + (isRemote ? '-remote' : '-local');
+        const records = [];
+        const selection = { provider: engine, model };
+        const reasoningEffort = 'medium';
+        const previous = isRemote ? undefined : {
+          ...selection, contextWindow: 200000, systemPromptUpdate: 'in-history', reasoningEffort: 'high',
+        };
+        const session = {
+          header: { cwd },
+          requestContext: () => previous,
+          append: (type, data) => records.push({ type, data }),
+          appendPluginRecord: (type, data) => records.push({ type, data }),
+        };
+        const route = { ok: true, host: store.getLocalHost(), hostId: 'local', cwd, label: 'Demo', isRemote };
+        const Driver = isAcp ? AntigravityDriver : CodexDriver;
+        const driver = new Driver({
+          ctx: { agents: new Map([[sessionId, { session }]]),
+            agentPresets: { presetForSession: () => store.getPresetId() } },
+          logger: { warn() {} },
+          store,
+          authManager: { isAuthorizedForRun: () => true },
+          mountManager: { resolveRouteForCwd: () => route },
+        });
+        const record = () => records.filter((item) => item.type === 'request/context');
+        const learned = { type: 'request/context', data: {
+          ...(previous ?? { ...selection, reasoningEffort }), contextWindow: 220000,
+        } };
+        const parts = ['[source](file:///workspace/', 'demo/a.ts#L1C3)', ' [outside](file:///elsewhere/b.ts) [unfinished'];
+        const full = parts.join('');
+        const usage = { inputTokens: 2, outputTokens: 5, totalTokens: 7 };
+        let listen;
+        if (isAcp) {
+          driver._ensureAcpSession = async () => ({
+            acpSessionId: 'engine-session', sel: { baseModel: model },
+            client: {
+              setUpdateListener(_id, handler) { listen = handler; },
+              async prompt() {
+                listen({ sessionUpdate: 'usage_update', size: 220000 });
+                listen({ sessionUpdate: 'usage_update', size: 220000 });
+                assert.deepEqual(record(), [learned]);
+                listen({ sessionUpdate: 'tool_call', toolCallId: 'tool-demo', name: 'write_file', status: 'completed',
+                  rawInput: { path: cwd + '/a.ts', content: 'new\n' } });
+                for (const text of parts) listen({ sessionUpdate: 'agent_message_chunk', content: { text } });
+                return { stopReason: 'end_turn', usage: {
+                  ...usage, cachedReadTokens: 4, thoughtTokens: 1, totalTokens: 12,
+                } };
+              },
+            },
+          });
+        } else {
+          driver._ensureCodexThread = async () => ({
+            threadId: 'engine-session', sel: { model }, threadState: { model: 'old-model', usageModel: 'old-model' },
+            client: {
+              setThreadListener(_id, handler) {
+                listen = handler;
+                handler?.('thread/tokenUsage/updated', { tokenUsage: { modelContextWindow: 230000, last: usage } });
+              },
+              async startTurn() {
+                listen('thread/tokenUsage/updated', { tokenUsage: { modelContextWindow: 230000 } });
+                assert.deepEqual(record(), []);
+                listen('thread/tokenUsage/updated', { tokenUsage: { modelContextWindow: 220000, last: usage } });
+                assert.deepEqual(record(), [learned]);
+                listen('item/completed', { item: { type: 'fileChange', id: 'tool-demo', changes: [{ path: cwd + '/a.ts', newText: 'new\n' }] } });
+                for (const delta of parts) listen('item/agentMessage/delta', { delta });
+                listen('item/completed', { item: { type: 'agentMessage', text: full } });
+                listen('turn/completed', { turn: { status: 'completed' } });
+                return { turn: { id: 'turn-1' } };
+              },
+            },
+          });
+        }
+        const chunks = [];
+        for await (const chunk of driver.stream({ sessionId, model, reasoningEffort, messages: [{ role: 'user', content: 'Run fixtures' }] })) chunks.push(chunk);
+        assert.equal(chunks.at(-1).reason.kind, 'stop', chunks.at(-1).reason.failure?.message);
+        const text = isRemote
+          ? '[source](file:///workspace/demo/a.ts#L1C3) `outside` [unfinished'
+          : '[source](./a.ts#L1) [outside](/elsewhere/b.ts) [unfinished';
+        assert.equal(chunks.filter((chunk) => chunk.type === 'text-delta').map((chunk) => chunk.text).join(''), text);
+        assert.equal(chunks.find((chunk) => chunk.type === 'block-end' && chunk.block.type === 'text').block.text, text);
+        assert.equal(chunks.find((chunk) => chunk.type === 'usage').usage.inputTokens, 2);
+        assert.deepEqual(records.map((item) => item.type), ['request/context', EXTERNAL_TOOL_EVENT_TYPE]);
+        const payload = records.at(-1).data;
+        assert.deepEqual([payload.sessionId, payload.isRemote, payload.hostLabel], [sessionId, isRemote, route.label]);
+        assert.equal(payload.diffs[0].added, 1);
+      }
+    }
+  });
+
+  await test('The preview origin guard handles DSH synthetic requests and declared reverse proxies', () => {
+    const request = (headers, url = 'http://dsh.internal/api/agent-bridge/files/read') => new Request(url, { headers });
+    const options = { argv: ['node', 'dsh', '--trusted-host=files.example.test:9443',
+      '--public-url', 'https://dsh.example.test'], env: {} };
+    const local = { origin: 'http://localhost:3080', host: 'localhost:3080', 'sec-fetch-site': 'same-origin' };
+    const direct = (headers) => isSameOriginOrTrustedProxy(request(headers), options);
+    assert.equal(direct(local), true);
+    assert.equal(direct({ origin: 'http://[::1]:3080', host: '[::1]:3080' }), true);
+    assert.equal(direct({ 'sec-fetch-site': 'none' }), true);
+    assert.equal(direct({}), true);
+    for (const site of ['same-site', 'cross-site', 'invalid', '']) assert.equal(direct({ ...local, 'sec-fetch-site': site }), false);
+    assert.equal(direct({ 'sec-fetch-site': 'cross-site' }), false);
+    for (const origin of ['null', '', 'file:///demo', 'http://localhost:3081', 'http://localhost:3080/path', 'https://example.test']) {
+      assert.equal(direct({ ...local, origin }), false, origin);
+    }
+    assert.equal(direct({ origin: 'http://dsh.internal', host: 'dsh.internal' }), false);
+    assert.equal(direct({ origin: local.origin }), false);
+    assert.equal(direct({ ...local, forwarded: 'proto=http' }), false);
+    assert.equal(direct({ ...local, 'x-forwarded-for': '127.0.0.1' }), false);
+    assert.equal(direct({ ...local, 'x-forwarded-proto': 'http' }), false);
+    assert.equal(isSameOriginOrTrustedProxy(request({ origin: local.origin }, local.origin + '/api'), options), true);
+    assert.equal(isSameOriginOrTrustedProxy(request({ origin: 'https://localhost:3080' }, local.origin + '/api'), options), false);
+
+    const proxy = { origin: 'https://dsh.example.test', host: '127.0.0.1:3080',
+      'x-forwarded-host': 'dsh.example.test:443', 'x-forwarded-proto': 'https',
+      forwarded: 'for=192.0.2.1;host="dsh.example.test:443";proto=https' };
+    assert.equal(direct(proxy), true);
+    assert.equal(direct({ origin: proxy.origin, host: 'dsh.example.test' }), true);
+    assert.equal(direct({ origin: 'https://files.example.test:9443', host: 'files.example.test:9443' }), true);
+    assert.equal(direct({ origin: 'http://dsh.example.test', host: 'dsh.example.test' }), false);
+    for (const bad of [
+      { host: 'example.test' }, { host: 'dsh.internal' }, { origin: 'https://dsh.example.test:8443' },
+      { 'x-forwarded-host': 'example.test' }, { 'x-forwarded-host': 'dsh.example.test, example.test' },
+      { 'x-forwarded-host': '' }, { 'x-forwarded-proto': 'http' },
+      { forwarded: 'host=dsh.example.test;proto=http' }, { forwarded: 'host=example.test;proto=https' },
+      { forwarded: 'host=dsh.example.test;host=dsh.example.test;proto=https' },
+      { forwarded: 'for=192.0.2.1, for=192.0.2.2' }, { forwarded: '' },
+    ]) assert.equal(direct({ ...proxy, ...bad }), false, JSON.stringify(bad));
+  });
+
+  await test('Preview decoding preserves UTF-8 boundaries and command capture drains bounded stdout', async () => {
+    assert.equal(MAX_PREVIEW_BYTES, 131072);
+    const bytes = Buffer.from('a\u00e9\nb');
+    assert.deepEqual(decodeFilePreview(bytes, bytes.length), {
+      content: 'a\u00e9\nb', size: 5, binary: false, truncated: false, totalLines: 2,
+    });
+    assert.deepEqual(decodeFilePreview(bytes, bytes.length, 2), {
+      content: 'a', size: 5, binary: false, truncated: true, totalLines: 1,
+    });
+    assert.deepEqual(decodeFilePreview(Buffer.from('a\0b'), 3), { size: 3, binary: true, truncated: false, totalLines: 0 });
+    assert.equal(decodeFilePreview(Buffer.alloc(0), 0).totalLines, 0);
+    assert.equal(decodeFilePreview(Buffer.from('\n\n'), 2).totalLines, 2);
+    assert.equal(decodeFilePreview(Buffer.concat([Buffer.alloc(8192, 65), Buffer.from([0])]), 8193).binary, false);
+    const command = "process.stdout.write(Buffer.from([0xc3])); setTimeout(() => process.stdout.write(Buffer.from([0xa9, 65, 66])), 5);";
+    const result = await runCommandCapture(process.execPath, ['-e', command]);
+    assert.equal(result.code, 0);
+    assert.equal(result.stdout, '\u00e9AB');
+    assert.equal(result.stdoutOverflow, false);
+    const bounded = await runCommandCapture(process.execPath, ['-e', command], { maxStdoutBytes: 3 });
+    assert.equal(bounded.stdout, '\u00e9A');
+    assert.equal(bounded.stdoutOverflow, true);
+    const missing = await runCommandCapture(path.join(tmpRoot, 'missing-executable'), []);
+    assert.equal(missing.spawnError.code, 'ENOENT');
+  });
+
+  await test('SSH preview runs the POSIX reader against sealed file fixtures and checks the wire format', async () => {
+    const root = path.join(tmpRoot, 'preview-workspace');
+    const outside = path.join(tmpRoot, 'preview-outside');
+    fs.mkdirSync(root);
+    fs.mkdirSync(outside);
+    const filename = "a file ' (1).txt";
+    fs.writeFileSync(path.join(root, filename), 'one\ntwo\n');
+    fs.writeFileSync(path.join(root, 'binary'), Buffer.from([65, 0, 66]));
+    fs.writeFileSync(path.join(root, 'large'), 'a'.repeat(MAX_PREVIEW_BYTES - 1) + '\u00e9\n');
+    fs.writeFileSync(path.join(root, 'empty'), '');
+    fs.writeFileSync(path.join(outside, 'private.txt'), 'synthetic outside data');
+    fs.symlinkSync(outside, path.join(root, 'escape'), process.platform === 'win32' ? 'junction' : 'dir');
+    if (process.platform !== 'win32') fs.symlinkSync(filename, path.join(root, 'alias'));
+    const gitExec = process.platform === 'win32' ? execFileSync('git', ['--exec-path'], { encoding: 'utf8' }).trim() : '';
+    const shell = gitExec ? path.resolve(gitExec, '../../..', 'bin/sh.exe') : 'sh';
+    const toPosix = (value) => process.platform === 'win32'
+      ? value.replace(/^([a-z]):\\/i, (_, drive) => '/' + drive.toLowerCase() + '/').replaceAll('\\', '/')
+      : value;
+    const spawn = childProcess.spawn;
+    let wire;
+    const replacement = mock.method(childProcess, 'spawn', (command, args, options) => {
+      assert.equal(command, 'ssh');
+      assert.ok(args.includes('example.test'));
+      assert.match(args.at(-1), /^sh -c /);
+      assert.match(args.at(-1), /\/proc\/\$\$\/fd\/3/);
+      return wire === undefined
+        ? spawn(shell, ['-c', args.at(-1)], options)
+        : spawn(process.execPath, ['-e', 'process.stdout.write(process.argv[1])', wire], options);
+    });
+    syncBuiltinESMExports();
+    try {
+      const runner = new HostRunner();
+      const params = { host: { type: 'ssh', sshTarget: 'example.test' }, rootCwd: toPosix(root) };
+      const read = (remotePath, rest) => runner.readRemoteFile({ ...params, remotePath, ...rest });
+      assert.deepEqual(await read(filename), { content: 'one\ntwo\n', totalLines: 2, truncated: false, binary: false, size: 8 });
+      assert.equal((await read(toPosix(path.join(root, filename)))).content, 'one\ntwo\n');
+      assert.equal((await read('empty')).totalLines, 0);
+      assert.equal((await read('binary')).binary, true);
+      assert.deepEqual(await read('large'), {
+        content: 'a'.repeat(MAX_PREVIEW_BYTES - 1), size: MAX_PREVIEW_BYTES + 2,
+        binary: false, truncated: true, totalLines: 1,
+      });
+      await assert.rejects(read('escape/private.txt'), { code: 'OUTSIDE_WORKSPACE' });
+      await assert.rejects(read(toPosix(path.join(outside, 'private.txt'))), { code: 'OUTSIDE_WORKSPACE' });
+      await assert.rejects(read('missing'), { code: 'NOT_FOUND' });
+      await assert.rejects(read(filename, { rootCwd: toPosix(path.join(root, 'absent')) }), { code: 'ROOT_NOT_FOUND' });
+      if (process.platform !== 'win32') await assert.rejects(read('alias'), { code: 'NOT_FOUND' });
+      const sshCalls = replacement.mock.callCount();
+      await assert.rejects(read(filename, { host: { type: 'local' } }), /SSH host required/);
+      await assert.rejects(read('//example.test/share'), /Invalid remote path/);
+      assert.equal(replacement.mock.callCount(), sshCalls);
+      for (wire of ['banner\nDSH_FILE_V1 1\nYQ==\n', 'DSH_FILE_V1 1\nYR==\n', 'DSH_FILE_V1 2\nYQ==\n',
+        'DSH_FILE_V1 1\nYQ===\n', 'DSH_FILE_V1 1\nY Q==\n', 'DSH_FILE_V1 1\nYQ==\nextra', 'DSH_FILE_V1 9007199254740992\nYQ==']) {
+        await assert.rejects(read(filename), /Invalid remote preview response/);
+      }
+      wire = 'DSH_FILE_V1 500\n' + 'AA=='.repeat(100);
+      await assert.rejects(read(filename, { maxBytes: 1 }), /Remote file read failed/);
+    } finally {
+      replacement.mock.restore();
+      syncBuiltinESMExports();
+    }
+  });
+
+  await test('The file-read route authorizes only the linked SSH workspace and maps preview results', async () => {
+    const dataDir = path.join(tmpRoot, 'preview-api');
+    const seed = new BridgeStore({ dataDir });
+    const host = seed.upsertHost({ type: 'ssh', name: 'Example SSH', sshTarget: 'example.test', platform: 'linux/x64' });
+    const cwd = '/workspace/demo';
+    const localAnchor = path.join(dataDir, 'demo-anchor');
+    fs.mkdirSync(localAnchor);
+    const mount = seed.addMountRecord({ id: 'mount-demo', hostId: host.id, remotePath: cwd, localAnchor });
+    for (const id of ['session-live', 'session-stored']) seed.setLink(id, { engine: 'codex', hostId: host.id, cwd, mountId: mount.id });
+    seed.setLink('session-stale', { engine: 'codex', hostId: host.id, cwd: '/workspace/other' });
+    const agents = new Map(['session-live', 'session-stale', 'session-unlinked', 'session-local'].map((id) => [
+      id, { session: { header: { cwd: id === 'session-local' ? tmpRoot : localAnchor } } },
+    ]));
+    let fetchPreview;
+    const sessionPersistence = { inspect: async (id) => id === 'session-stored' ? { header: { cwd: localAnchor } } : null };
+    const plugin = mountTestPlugin(dataDir, { overrides: {
+      agents,
+      sessionPersistence,
+      connection: { fetch: { register(route) {
+        if (route.path.endsWith('/files/read')) {
+          assert.deepEqual(route.methods, ['POST']);
+          fetchPreview = route.fetch;
+        }
+        return () => {};
+      } } },
+    } });
+    const reader = mock.method(HostRunner.prototype, 'readRemoteFile', async ({ host: remote, rootCwd, remotePath }) => {
+      assert.equal(remote.id, host.id);
+      assert.equal(rootCwd, cwd);
+      const failures = { outside: 'OUTSIDE_WORKSPACE', root: 'ROOT_NOT_FOUND', missing: 'NOT_FOUND', error: 'ERROR' };
+      if (failures[remotePath]) throw Object.assign(new Error('internal test failure'), { code: failures[remotePath] });
+      if (remotePath === 'binary') return { binary: true, size: 3, totalLines: 0, truncated: false };
+      return { content: 'ok\n', binary: false, size: 3, totalLines: 1, truncated: false };
+    });
+    try {
+      const headers = { host: 'localhost:3080', origin: 'http://localhost:3080', 'content-type': 'application/json' };
+      const request = (body, extra = {}, base = 'http://dsh.internal') => fetchPreview(new Request(base + '/api/agent-bridge/files/read', {
+        method: 'POST', headers: { ...headers, ...extra },
+        body: typeof body === 'string' ? body : JSON.stringify(body),
+      }));
+      const params = { sessionId: 'session-live', path: './code.txt', lineStart: 1, lineEnd: 3 };
+      const originCases = [
+        ['http://127.0.0.1:3080', { host: '127.0.0.1:3080', 'x-forwarded-for': '203.0.113.9' }],
+        ['http://attacker.example:3080', { host: 'attacker.example:3080' }],
+      ];
+      for (const [origin, headers] of originCases) {
+        const forbidden = await request(params, { ...headers, origin, 'sec-fetch-site': 'same-origin' }, origin);
+        assert.equal(forbidden.status, 403, origin);
+        assert.deepEqual(await forbidden.json(), { ok: false, errorKey: 'preview.error.origin' });
+      }
+      for (const [response, status] of [
+        [await request(params, { 'sec-fetch-site': 'same-site' }), 403],
+        [await request(params, { 'content-type': 'text/plain' }), 415],
+        [await request('{ bad JSON'), 400],
+        ...await Promise.all(['session-local', 'session-stale', 'session-unlinked', 'session-unknown'].map(async (id, i) =>
+          [await request({ ...params, sessionId: id }), i === 3 ? 404 : 403])),
+      ]) assert.equal(response.status, status);
+      for (const invalid of [
+        { sessionId: '../session-live' }, { path: '' }, { path: 123 }, { path: '\\\\example.test\\share' },
+        { path: '/abc\n' }, { path: '/abc\r' }, { path: '/abc\0' }, { lineStart: 0 }, { lineStart: 1.5 },
+        { lineStart: 5, lineEnd: 2 }, { lineStart: undefined }, { lineEnd: 9007199254740992 },
+      ]) assert.equal((await request({ ...params, ...invalid })).status, 400);
+      assert.equal(reader.mock.callCount(), 0);
+      const response = await request(params);
+      assert.equal(response.status, 200);
+      assert.equal(response.headers.get('cache-control'), 'no-store');
+      assert.deepEqual(await response.json(), {
+        ok: true, isRemote: true, hostLabel: host.name, path: './code.txt', displayPath: './code.txt',
+        binary: false, truncated: false, size: 3, totalLines: 1, content: 'ok\n', lineStart: 1, lineEnd: 3,
+      });
+      const binary = await (await request({ sessionId: 'session-stored', path: 'binary' })).json();
+      assert.equal(binary.binary, true);
+      assert.equal(Object.hasOwn(binary, 'content'), false);
+      assert.equal(binary.lineStart, null);
+      sessionPersistence.read = sessionPersistence.inspect;
+      delete sessionPersistence.inspect;
+      assert.equal((await request({ sessionId: 'session-stored', path: 'binary' })).status, 200);
+      for (const [path, status, key] of [['outside', 403, 'outside'], ['root', 404, 'workspace'], ['missing', 404, 'missing'], ['error', 502, 'read']]) {
+        const failure = await request({ ...params, path });
+        assert.equal(failure.status, status);
+        assert.deepEqual(await failure.json(), { ok: false, errorKey: 'preview.error.' + key });
+      }
+    } finally {
+      reader.mock.restore();
+      await plugin.cleanup();
+    }
+  });
 
   await test('Store resolves $DSH_HOME and persists hosts/settings/links atomically', () => {
     const fakeHome = path.join(tmpRoot, 'dsh-home');
@@ -599,9 +1540,10 @@ try {
     assert.equal(cordisPerm.mode, 'auto');
   });
 
-  await test('AntigravityDriver 11-family catalog aggregation, reasoning efforts, and deterministic tool trajectory', async () => {
+  await test('AntigravityDriver catalog aggregation, reasoning efforts, and deterministic tool trajectory', async () => {
     const groups = buildGroupedCatalog(DEFAULT_ANTIGRAVITY_MODELS);
-    assert.equal(groups.length, 11);
+    assert.equal(groups.length, 8);
+    assert.equal(groups.some((g) => g.id === 'gemini-4-argon'), false);
 
     const neon = groups.find((g) => g.id === 'gemini-4-neon');
     assert.ok(neon);
@@ -609,9 +1551,10 @@ try {
     assert.deepEqual(neon.efforts.map((e) => e.name), ['Low', 'Medium', 'High', 'XHigh']);
     assert.equal(neon.defaultEffort, 'high');
 
-    const gpt = groups.find((g) => g.id === 'gpt-oss-120b-medium');
-    assert.ok(gpt);
-    assert.equal(gpt.efforts, null);
+    const singleEffort = buildGroupedCatalog([{ modelId: 'gpt-oss-120b-medium', name: 'GPT-OSS 120B (Medium)' }]);
+    assert.equal(singleEffort.length, 1);
+    assert.equal(singleEffort[0].id, 'gpt-oss-120b-medium');
+    assert.equal(singleEffort[0].efforts, null);
 
     // Deterministic tool trajectory formatting (clean, emoji-free)
     const lineRun = formatToolTrajectoryEntry({
@@ -648,7 +1591,7 @@ try {
     );
   });
 
-  await test('Host plugin apply() registers adapter, all 12 API routes, and blank-session bidirectional sync', async () => {
+  await test('Host plugin apply() registers the adapter and API routes and syncs blank sessions', async () => {
     const dataDir = path.join(tmpRoot, 'host-plugin-test');
     const registeredRoutes = new Map();
     const eventListeners = new Map();
@@ -711,7 +1654,8 @@ try {
 
     assert.deepEqual(registeredProviders, ['antigravity', 'codex']);
     assert.ok(registeredAdapter);
-    assert.equal(registeredRoutes.size, 25);
+    assert.equal(registeredRoutes.size, 26);
+    assert.ok(registeredRoutes.has('/api/agent-bridge/files/read'));
     assert.ok(registeredRoutes.has('/api/agent-bridge/state'));
     assert.ok(registeredRoutes.has('/api/agent-bridge/runtime/reclaim'));
     assert.ok(registeredRoutes.has('/api/agent-bridge/runtime/restart'));
@@ -760,7 +1704,7 @@ try {
     assert.equal(stateRes.status, 200);
     const stateJson = await stateRes.json();
     assert.equal(stateJson.ok, true);
-    assert.equal(stateJson.state.engines.antigravity.models.length, 11);
+    assert.equal(stateJson.state.engines.antigravity.models.length, buildGroupedCatalog(DEFAULT_ANTIGRAVITY_MODELS).length);
     assert.equal(stateJson.state.engines.codex.implemented, true);
     assert.equal(stateJson.state.engines.codex.models.length, DEFAULT_CODEX_MODELS.length);
     assert.equal(stateJson.state.hosts[0].id, 'local');
@@ -2912,11 +3856,15 @@ try {
     assert.equal(disposedAgBusy, false);
     await ag.disposeAll();
 
-    // 3. P0-5 & P0-9: Frontend CSS dark-mode tokens & directory picker race guards
+    // 3. P0-5 & P0-9: Frontend CSS dark-mode tokens (zero hardcoded colors) & directory picker race guards
     const uiSrc = fs.readFileSync(path.join(REPO_ROOT, 'src', 'client', 'settings-ui.js'), 'utf8');
+    const stylesSrc = fs.readFileSync(path.join(REPO_ROOT, 'src', 'client', 'modules', 'styles.cjs'), 'utf8');
     assert.equal(uiSrc.includes('--dsw-alias-brand-primary-new-colorprimary-new-color'), false);
-    assert.match(uiSrc, /\.dab-btw-dock-btn-primary\s*\{[\s\S]*?--dsw-alias-label-primary-foreground/);
-    assert.match(uiSrc, /\.dab-host-tab-active\s*\{[\s\S]*?--dsw-alias-label-primary-foreground/);
+    assert.doesNotMatch(stylesSrc, /#[0-9a-fA-F]{3,8}\b/, 'styles.cjs must not hardcode hex colors');
+    assert.doesNotMatch(stylesSrc, /\brgba?\s*\(/i, 'styles.cjs must not hardcode rgb()/rgba() colors');
+    assert.doesNotMatch(stylesSrc, /(?:color|background|border[^:]*)\s*:[^;]*\b(?:white|black)\b/i, 'styles.cjs must not hardcode white/black color literals');
+    assert.match(stylesSrc, /--dsw-alias-settings-card-fill/);
+    assert.match(stylesSrc, /--dsw-alias-label-primary-foreground/);
     assert.match(uiSrc, /useRemoteDirListing/);
     assert.match(uiSrc, /seqRef/);
     assert.match(uiSrc, /activeTabRef/);
@@ -3292,14 +4240,14 @@ try {
       }));
       assert.equal(allHiddenResp.status, 400);
 
-      // Hide current default Antigravity model (`gemini-4-neon`) + `gpt-oss-120b-medium`, and 2 Codex models
+      // Hide current default Antigravity model (`gemini-4-neon`) + `gemini-pro-orchestrator-argon`, and 2 Codex models
       emittedEvents.length = 0;
       const hideResp = await postSettings(new Request('http://local/api/agent-bridge/settings', {
         method: 'POST',
         body: JSON.stringify({
           engines: {
-            antigravity: { hiddenModels: ['gemini-4-neon', 'gpt-oss-120b-medium'] },
-            codex: { hiddenModels: ['gpt-5.5', 'gpt-5.6-luna'] },
+            antigravity: { hiddenModels: ['gemini-4-neon', 'gemini-pro-orchestrator-argon'] },
+            codex: { hiddenModels: ['gpt-5.6-sol', 'gpt-5.6-luna'] },
           },
         }),
       }));
@@ -3310,8 +4258,8 @@ try {
       assert.notEqual(hideJson.state.engines.antigravity.defaultModel, 'gemini-4-neon');
       // Full catalog still returned to Settings UI so user can re-enable hidden models!
       assert.equal(hideJson.state.engines.antigravity.models.length, initialAg.length);
-      assert.deepEqual(hideJson.state.engines.antigravity.hiddenModels, ['gemini-4-neon', 'gpt-oss-120b-medium']);
-      assert.deepEqual(hideJson.state.engines.codex.hiddenModels, ['gpt-5.5', 'gpt-5.6-luna']);
+      assert.deepEqual(hideJson.state.engines.antigravity.hiddenModels, ['gemini-4-neon', 'gemini-pro-orchestrator-argon']);
+      assert.deepEqual(hideJson.state.engines.codex.hiddenModels, ['gpt-5.6-sol', 'gpt-5.6-luna']);
 
       // Immediate llm/models-updated emitted for both providers
       assert.ok(emittedEvents.some((e) => e.ev === 'llm/models-updated' && e.payload === 'antigravity'));
@@ -3321,16 +4269,16 @@ try {
       const visibleAg = await registeredAdapter.listModels('antigravity');
       const visibleCx = await registeredAdapter.listModels('codex');
       assert.equal(visibleAg.length, initialAg.length - 2);
-      assert.equal(visibleAg.some((m) => m.id === 'gemini-4-neon' || m.id === 'gpt-oss-120b-medium'), false);
+      assert.equal(visibleAg.some((m) => m.id === 'gemini-4-neon' || m.id === 'gemini-pro-orchestrator-argon'), false);
       assert.equal(visibleCx.length, initialCx.length - 2);
-      assert.equal(visibleCx.some((m) => m.id === 'gpt-5.5' || m.id === 'gpt-5.6-luna'), false);
+      assert.equal(visibleCx.some((m) => m.id === 'gpt-5.6-sol' || m.id === 'gpt-5.6-luna'), false);
 
       // Historical sessions using hidden models still resolve cleanly via resolveModel()
       const resolvedHiddenAg = await registeredAdapter.resolveModel('antigravity', 'gemini-4-neon');
       assert.equal(resolvedHiddenAg.id, 'gemini-4-neon');
       assert.ok(resolvedHiddenAg.reasoning?.efforts?.length >= 3);
-      const resolvedHiddenCx = await registeredAdapter.resolveModel('codex', 'gpt-5.5');
-      assert.equal(resolvedHiddenCx.id, 'gpt-5.5');
+      const resolvedHiddenCx = await registeredAdapter.resolveModel('codex', 'gpt-5.6-sol');
+      assert.equal(resolvedHiddenCx.id, 'gpt-5.6-sol');
       assert.ok(resolvedHiddenCx.reasoning?.efforts?.length >= 3);
 
       // UI bundle exposes storage card, model visibility chips, and zero colored emojis
@@ -3737,8 +4685,21 @@ try {
         },
       },
     };
-    const runner = new Function('window', bundleCode);
-    runner(mockWindow);
+    const captureListeners = new Set();
+    const mockDocument = {
+      addEventListener(type, listener, capture) {
+        assert.equal(type, 'click');
+        assert.equal(capture, true);
+        captureListeners.add(listener);
+      },
+      removeEventListener(type, listener, capture) {
+        assert.equal(type, 'click');
+        assert.equal(capture, true);
+        captureListeners.delete(listener);
+      },
+    };
+    const runner = new Function('window', 'document', bundleCode);
+    runner(mockWindow, mockDocument);
     assert.equal(loadedMod?.id, 'dsh-multi-agent');
     assert.equal(typeof loadedMod?.factory, 'function');
 
@@ -3754,10 +4715,41 @@ try {
       jsx: (type, props, key) => ({ type, props: props || {}, key }),
       jsxs: (type, props, key) => ({ type, props: props || {}, key }),
     };
+    const mockPrimitives = new Proxy({
+      languageForPath: () => 'typescript',
+      useCodeHighlighter: () => () => undefined,
+      useClipboardCopy: () => ({ copied: false, onCopy() {} }),
+      writeClipboard: async () => true,
+    }, {
+      get(target, prop) {
+        if (prop in target) return target[prop];
+        return Symbol.for('mock-primitive:' + String(prop));
+      },
+    });
+    const mockClientStore = {
+      createSnapshotStore(init) {
+        let value = init;
+        const listeners = new Set();
+        return {
+          getSnapshot: () => value,
+          subscribe: (fn) => { listeners.add(fn); return () => listeners.delete(fn); },
+          set: (next) => { value = next; for (const fn of listeners) fn(); },
+          update: (mutator) => {
+            const draft = structuredClone(value);
+            mutator(draft);
+            value = draft;
+            for (const fn of listeners) fn();
+          },
+        };
+      },
+      defineStore(spec) { return spec; },
+    };
     const mockRequire = (id) => {
       if (id === 'react') return mockReact;
       if (id === 'react-dom') return { createPortal: (el) => el };
       if (id === 'react/jsx-runtime') return mockJsx;
+      if (id === '@deepseek-ai/dsh-client-ui-primitives') return mockPrimitives;
+      if (id === '@deepseek-ai/dsh-client-store') return mockClientStore;
       throw new Error(`Unexpected host require: ${id}`);
     };
 
@@ -3766,8 +4758,10 @@ try {
     assert.equal(typeof exported.apply, 'function');
 
     const registeredSlots = [];
+    const registeredTabs = [];
     const injectedDeps = [];
     const registeredConvEvents = [];
+    let disposeCapture;
     const mockCtx = {
       slots: {
         inject(_name, cb) { return cb(); },
@@ -3804,31 +4798,60 @@ try {
             sidebarRight: { openResource() {}, isExpanded: () => true },
             effect(fn) { return fn(); },
           });
+        } else if (deps.includes('sidebarRightTabs')) {
+          cb({
+            sidebarRightTabs: { register(def) { registeredTabs.push(def); return () => {}; } },
+            slots: mockCtx.slots,
+            effect(fn) { return fn(); },
+          });
         }
       },
-      effect() {},
+      effect(callback, label) {
+        if (label === 'dsh-agent-bridge: chat file links') disposeCapture = callback();
+      },
     };
 
     exported.apply(mockCtx);
     const slotNames = registeredSlots.map((s) => s.meta.name);
     assert.equal(slotNames.includes('main'), false);
     assert.equal(slotNames.includes('sidebar.panellist'), false);
+    assert.equal(slotNames.includes('shell.overlay'), false, 'SSH remote preview uses right-sidebar tab, not shell.overlay modal');
     assert.ok(slotNames.includes('settings.section'));
     assert.ok(slotNames.includes('settings.section.icon'));
     assert.ok(slotNames.includes('conversation.chat.node'));
+    const tail = registeredSlots.find(({ meta }) => meta.name === 'conversation.chat.turnTail');
+    const toolRow = registeredSlots.find(({ meta }) => meta.name === 'conversation.chat.node');
+    assert.equal(tail.meta.id, 'dsh-multi-agent-turn-tail');
+    assert.equal(tail.meta.order, 20);
+    assert.equal(toolRow.meta.inject().fileLinks, tail.meta.inject().fileLinks);
     assert.ok(slotNames.includes('sidebar.workspaces.directoryFlow'));
     assert.ok(slotNames.includes('conversation.hero.workspace.directoryFlow'));
     assert.ok(slotNames.includes('workspace.picker.directoryFlow'));
     assert.ok(slotNames.includes('conversation.input.dock'));
     assert.equal(registeredConvEvents.length, 1);
+    assert.deepEqual(Object.keys(registeredConvEvents[0].match), [EXTERNAL_TOOL_EVENT_TYPE]);
+    assert.deepEqual([...captureListeners], [tail.meta.inject().fileLinks.onClick]);
+    disposeCapture();
+    assert.equal(captureListeners.size, 0);
 
-    // Legacy self-built `/btw` sidebar slots/services MUST NOT be registered
-    assert.equal(slotNames.includes('sidebar.right.pane.tab'), false);
-    assert.equal(slotNames.includes('sidebar.right.pane.tab.title'), false);
+    // Native right-sidebar tabs registered via public sidebarRightTabs + sidebar.right.pane.tab
+    assert.deepEqual(
+      registeredTabs.map((tab) => tab.id).sort(),
+      ['dsh-multi-agent:changes-review', 'dsh-multi-agent:remote-file']
+    );
+    assert.deepEqual(
+      registeredSlots.filter(({ meta }) => meta.name === 'sidebar.right.pane.tab').map(({ meta }) => meta.key).sort(),
+      ['dsh-multi-agent:changes-review', 'dsh-multi-agent:remote-file']
+    );
+    assert.deepEqual(
+      registeredSlots.filter(({ meta }) => meta.name === 'sidebar.right.pane.tab.title').map(({ meta }) => meta.key).sort(),
+      ['dsh-multi-agent:changes-review', 'dsh-multi-agent:remote-file']
+    );
+    // Legacy self-built `/btw` sidebar & unused remote.workspaceFiles MUST NOT be registered
     assert.equal(injectedDeps.some((d) => d.includes('betterSidebar')), false);
-    assert.equal(injectedDeps.some((d) => d.includes('sidebarRightTabs')), false);
-    // Right sidebar controller is still observed solely to open native `subagentchat` tabs
+    assert.equal(injectedDeps.some((d) => d.includes('remote.workspaceFiles')), false);
     assert.equal(injectedDeps.some((d) => d.length === 1 && d[0] === 'sidebarRight'), true);
+    assert.equal(injectedDeps.some((d) => d.length === 1 && d[0] === 'sidebarRightTabs'), true);
 
     assert.doesNotMatch(bundleCode, /data-mounts-section/);
     assert.match(bundleCode, /open && ssh && h\(HostMountsInline/);
@@ -4110,140 +5133,6 @@ try {
         try { await d(); } catch {}
       }
     }
-  });
-
-  await test('Offline log migration upgrades legacy plain JSONL and preserves backups', () => {
-    const logRoot = path.join(tmpRoot, 'dsh-log-mig');
-
-    // Unit-check transformSessionLine
-    assert.equal(transformSessionLine(JSON.stringify({ type: 'message', seq: 0 })).changed, false);
-    const tLegacy = transformSessionLine(JSON.stringify({ type: 'agent-bridge/tool', seq: 2, time: 100, data: { callId: 'c1' } }));
-    assert.equal(tLegacy.changed, true);
-    assert.equal(tLegacy.reason, 'upgraded_legacy_type');
-    assert.deepEqual(JSON.parse(tLegacy.line), { type: 'plugin:agent-bridge/tool', seq: 2, time: 100, data: { callId: 'c1' }, ignorable: true });
-    const tMissingFlag = transformSessionLine(JSON.stringify({ type: 'plugin:agent-bridge/tool', seq: 3, time: 101, data: { callId: 'c2' } }));
-    assert.equal(tMissingFlag.changed, true);
-    assert.equal(tMissingFlag.reason, 'added_ignorable_flag');
-    assert.equal(JSON.parse(tMissingFlag.line).ignorable, true);
-    assert.equal(transformSessionLine(JSON.stringify({ type: 'plugin:agent-bridge/tool', seq: 4, ignorable: true, data: {} })).changed, false);
-
-    // Add a plain uncompressed `.jsonl` log
-    const plainPath = path.join(logRoot, 'profiles', 'dev', 'sessions', '--ws--', 'sess-plain', 'session.v3.jsonl');
-    fs.mkdirSync(path.dirname(plainPath), { recursive: true });
-    fs.writeFileSync(
-      plainPath,
-      [
-        JSON.stringify({ type: 'session', version: 3, id: 'sess-plain' }),
-        JSON.stringify({ type: 'agent-bridge/tool', seq: 0, time: 20, data: { callId: 'p1' } }),
-      ].join('\n') + '\n',
-      'utf8'
-    );
-
-    const original = fs.readFileSync(plainPath);
-    const dry = runMigration({ dshHome: logRoot });
-    assert.equal(dry.scannedFiles, 1);
-    assert.equal(dry.filesNeedingMigration, 1);
-    assert.equal(dry.totalMigratedRecords, 1);
-    assert.deepEqual(fs.readFileSync(plainPath), original);
-
-    const applied = runMigration({ dshHome: logRoot, apply: true });
-    assert.equal(applied.migratedFiles, 1);
-    assert.deepEqual(fs.readFileSync(applied.results[0].backupPath), original);
-
-    // Plain JSONL upgraded cleanly with seq preserved
-    const plainAfter = fs.readFileSync(plainPath, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
-    assert.equal(plainAfter[1].type, 'plugin:agent-bridge/tool');
-    assert.equal(plainAfter[1].ignorable, true);
-    assert.equal(plainAfter[1].seq, 0);
-
-    const rerun = runMigration({ dshHome: logRoot });
-    assert.equal(rerun.scannedFiles, 1);
-    assert.equal(rerun.filesNeedingMigration, 0);
-    assert.equal(rerun.results[0].status, 'clean');
-  });
-
-  await test('Offline log migration handles Zstd frames or reports the Node.js requirement', () => {
-    const logRoot = path.join(tmpRoot, 'dsh-log-mig-zstd');
-    const sessDir = path.join(logRoot, 'sessions', '--proj--', 'sess-001');
-    fs.mkdirSync(sessDir, { recursive: true });
-    const zstdPath = path.join(sessDir, 'session.v4.jsonl.zstd');
-
-    if (typeof zlib.zstdCompressSync !== 'function' || typeof zlib.zstdDecompressSync !== 'function') {
-      // Include a plain log in the same CLI invocation to exercise mixed batches.
-      const plainPath = path.join(sessDir, 'session.v3.jsonl');
-      fs.writeFileSync(plainPath, JSON.stringify({ type: 'session', version: 3 }) + '\n' +
-        JSON.stringify({ type: 'agent-bridge/tool', seq: 0 }) + '\n');
-      const frameHeader = Buffer.from([0x28, 0xb5, 0x2f, 0xfd]);
-      fs.writeFileSync(zstdPath, frameHeader);
-      const script = path.join(REPO_ROOT, 'scripts', 'migrate-legacy-tool-logs.mjs');
-      const output = execFileSync(process.execPath, [script, '--dsh-home', logRoot, '--apply'], { encoding: 'utf8' });
-      assert.match(output, /scanned=2 affected=1 records=1 skipped=1/);
-      assert.match(output, /Zstandard log migration requires Node\.js >=22\.15/);
-      assert.equal(migrateSessionLogFile(plainPath).status, 'clean');
-      assert.deepEqual(fs.readFileSync(zstdPath), frameHeader);
-      assert.equal(fs.readdirSync(sessDir).filter((name) => name.startsWith('session.v4.jsonl.zstd.bak')).length, 0);
-      console.log('  SKIP  Zstd frame migration fixtures (requires Node.js >=22.15 with Zstd support)');
-      return;
-    }
-
-    // Build realistic multi-frame DSH v4 checksummed Zstd session log:
-    // Frame 0: strictly 1 header line; Frame 1: clean; Frame 2: 2 legacy records; Frame 3: already-modern
-    const frame0 = compressZstdChecksummedFrame(JSON.stringify({ type: 'session', version: 4, id: 'sess-001' }) + '\n');
-    const frame1 = compressZstdChecksummedFrame(JSON.stringify({ type: 'turn/start', seq: 0, time: 10 }) + '\n' + JSON.stringify({ type: 'message/user', seq: 1, time: 11 }) + '\n');
-    const frame2 = compressZstdChecksummedFrame(
-      JSON.stringify({ type: 'agent-bridge/tool', seq: 2, time: 12, data: { callId: 'tc-old', name: 'read_file', status: 'completed' } }) + '\n' +
-      JSON.stringify({ type: 'plugin:agent-bridge/tool', seq: 3, time: 13, data: { callId: 'tc-noflag', name: 'grep', status: 'completed' } }) + '\n'
-    );
-    const frame3 = compressZstdChecksummedFrame(
-      JSON.stringify({ type: 'plugin:agent-bridge/tool', seq: 4, time: 14, ignorable: true, data: { callId: 'tc-ok' } }) + '\n'
-    );
-
-    const origZstdBuf = Buffer.concat([frame0, frame1, frame2, frame3]);
-    fs.writeFileSync(zstdPath, origZstdBuf);
-
-    // Also add a torn-frame Zstd log that MUST be skipped untouched
-    const tornPath = path.join(logRoot, 'sessions', '--proj--', 'sess-torn', 'session.v4.jsonl.zstd');
-    fs.mkdirSync(path.dirname(tornPath), { recursive: true });
-    const tornBuf = Buffer.concat([frame0, frame2.subarray(0, Math.max(6, frame2.length - 5))]);
-    fs.writeFileSync(tornPath, tornBuf);
-
-    // Dry-run reports the affected file and preserves the original bytes.
-    const dry = runMigration({ dshHome: logRoot, apply: false });
-    assert.equal(dry.scannedFiles, 2);
-    assert.equal(dry.filesNeedingMigration, 1);
-    assert.equal(dry.skippedFiles, 1);
-    assert.equal(dry.totalMigratedRecords, 2);
-    assert.equal(Buffer.compare(fs.readFileSync(zstdPath), origZstdBuf), 0);
-
-    // Apply mode preserves untouched Zstd frames and creates a backup.
-    const applied = runMigration({ dshHome: logRoot, apply: true, backup: true });
-    assert.equal(applied.migratedFiles, 1);
-    assert.equal(applied.skippedFiles, 1);
-    assert.equal(applied.totalMigratedRecords, 2);
-
-    const zstdRes = applied.results.find((r) => r.filePath === zstdPath);
-    assert.equal(zstdRes.status, 'migrated');
-    assert.equal(zstdRes.modifiedFrames, 1);
-    assert.deepEqual(fs.readFileSync(zstdRes.backupPath), origZstdBuf);
-
-    const migratedBuf = fs.readFileSync(zstdPath);
-    const rescanned = scanZstdFrames(migratedBuf);
-    assert.equal(rescanned.tornStart, undefined);
-    assert.equal(rescanned.frames.length, 4);
-    // Untouched frames (0, 1, 3) MUST remain byte-identical!
-    assert.equal(Buffer.compare(migratedBuf.subarray(rescanned.frames[0].start, rescanned.frames[0].end), frame0), 0);
-    assert.equal(Buffer.compare(migratedBuf.subarray(rescanned.frames[1].start, rescanned.frames[1].end), frame1), 0);
-    assert.equal(Buffer.compare(migratedBuf.subarray(rescanned.frames[3].start, rescanned.frames[3].end), frame3), 0);
-
-    // Torn log MUST remain completely untouched
-    assert.equal(Buffer.compare(fs.readFileSync(tornPath), tornBuf), 0);
-
-    // 3. Re-running migration is 100% idempotent (0 records needing migration; .bak files ignored)
-    const rerun = runMigration({ dshHome: logRoot, apply: false });
-    assert.equal(rerun.scannedFiles, 2);
-    assert.equal(rerun.filesNeedingMigration, 0);
-    assert.equal(rerun.totalMigratedRecords, 0);
-    assert.equal(migrateSessionLogFile(zstdPath, { apply: false }).status, 'clean');
   });
 
   await test('Native DSH userQuestions.ask bridge for Antigravity ask_question & Codex requestUserInput', async () => {
@@ -5142,15 +6031,17 @@ try {
     assert.equal(registered.size, 0, 'Locale disposer must unregister both dictionaries cleanly');
     assert.equal(listeners.size, 0, 'Locale disposer must unsubscribe cleanly');
 
-    // Bundle a11y + focus trap + focus-visible + zero emoji checks
+    // Bundle a11y + native Modal/DisclosureRow + focus-visible + zero emoji checks
     const uiSrc = fs.readFileSync(path.join(REPO_ROOT, 'src', 'client', 'settings-ui.js'), 'utf8');
-    assert.match(uiSrc, /FOCUSABLE_SELECTOR/);
+    assert.match(uiSrc, /data-modal-autofocus/);
     assert.match(uiSrc, /role:\s*['"]tablist['"]/);
     assert.match(uiSrc, /role:\s*['"]tab['"]/);
     assert.match(uiSrc, /'aria-selected'/);
     assert.match(uiSrc, /'aria-expanded'/);
-    assert.match(uiSrc, /'aria-controls'/);
-    assert.match(uiSrc, /'aria-labelledby'/);
+    assert.match(uiSrc, /'aria-describedby'/);
+    assert.match(uiSrc, /'aria-pressed'/);
+    assert.match(uiSrc, /DisclosureRow/);
+    assert.match(uiSrc, /Modal/);
     assert.match(uiSrc, /'aria-live':\s*'polite'/);
     assert.match(uiSrc, /:focus-visible/);
     assert.equal(/[💻🖥️📁✅❌📋🔧⏳]/u.test(uiSrc), false);
@@ -5294,10 +6185,41 @@ try {
       },
     };
     const js = (type, props) => ({ type, props });
+    const mockPrimitives = new Proxy({
+      languageForPath: () => 'typescript',
+      useCodeHighlighter: () => () => undefined,
+      useClipboardCopy: () => ({ copied: false, onCopy() {} }),
+      writeClipboard: async () => true,
+    }, {
+      get(target, prop) {
+        if (prop in target) return target[prop];
+        return Symbol.for('mock-primitive:' + String(prop));
+      },
+    });
+    const mockClientStore = {
+      createSnapshotStore(init) {
+        let value = init;
+        const listeners = new Set();
+        return {
+          getSnapshot: () => value,
+          subscribe: (fn) => { listeners.add(fn); return () => listeners.delete(fn); },
+          set: (next) => { value = next; for (const fn of listeners) fn(); },
+          update: (mutator) => {
+            const draft = structuredClone(value);
+            mutator(draft);
+            value = draft;
+            for (const fn of listeners) fn();
+          },
+        };
+      },
+      defineStore(spec) { return spec; },
+    };
     const client = plugin.factory((name) => {
       if (name === 'react') return react;
       if (name === 'react-dom') return { createPortal: (node) => node };
       if (name === 'react/jsx-runtime') return { jsx: js, jsxs: js };
+      if (name === '@deepseek-ai/dsh-client-ui-primitives') return mockPrimitives;
+      if (name === '@deepseek-ai/dsh-client-store') return mockClientStore;
       throw new Error('Unexpected host module ' + name);
     });
     const find = (node, match) => {
@@ -5376,6 +6298,7 @@ try {
             refreshProjections: async () => {},
           },
           sidebarRight: { openResource: (address) => opened.push(address) },
+          sidebarRightTabs: { register: () => () => {} },
           uiWorkspace: { listDirectory: async () => ({ path: '/workspace', entries: [] }) },
         };
         if (services[name]) fn({ ...mockCtx, [name]: services[name] });
@@ -5396,7 +6319,7 @@ try {
     const view = settings.render(modal.props);
     assert.equal(find(view, ({ type }) => type === 'h2'), undefined);
     stateReadError = 'Test network failure';
-    const refresh = find(view, ({ type, props }) => type === 'button' && props.children === 'Refresh');
+    const refresh = find(view, ({ type, props }) => type === mockPrimitives.Button && props.children === 'Refresh');
     await refresh.props.onClick();
     assert.equal(find(settings.render(modal.props), ({ props }) => props.role === 'alert').props.children[0],
       'Refresh failed: Test network failure');
@@ -5431,10 +6354,9 @@ try {
     assert.equal(sidebarSwitch(enabled).props.checked, true);
     assert.equal(headerStatus(enabled), 'Saving…');
     const toggle = mount(sidebarSwitch(enabled).type);
-    const input = find(toggle.render(sidebarSwitch(enabled).props), ({ type }) => type === 'input');
-    assert.equal(input.props.disabled, undefined);
-    assert.equal(input.props['aria-disabled'], undefined);
-    input.props.onChange({ target: { checked: false } });
+    const sw = find(toggle.render(sidebarSwitch(enabled).props), ({ type }) => type === mockPrimitives.Switch);
+    assert.equal(Boolean(sw.props.disabled), false);
+    sw.props.onChange(false);
     toggle.dispose();
 
     const codexSettings = () => find(settings.render(modal.props), ({ props }) => props.id === 'codex');
@@ -5442,7 +6364,7 @@ try {
     const renderEngine = () => codex.render(codexSettings().props);
     find(renderEngine(), ({ props }) => props['aria-expanded'] === false).props.onClick();
     const expanded = renderEngine();
-    const chip = (tree, id) => find(tree, ({ props }) => props.className?.startsWith('dab-model-chip') &&
+    const chip = (tree, id) => find(tree, ({ type, props }) => type === mockPrimitives.Pill &&
       props['aria-pressed'] !== undefined && props.children[1] === id);
     assert.equal(chip(expanded, 'b').props.disabled, false);
     chip(expanded, 'b').props.onClick();
@@ -5522,7 +6444,7 @@ try {
     assert.equal(stateReads, readsBefore + 1);
     assert.equal(sidebarPresent(), true);
     state.ui.showSidebarEntry = false;
-    await find(settings.render(modal.props), ({ type, props }) => type === 'button' && props.children === 'Refresh').props.onClick();
+    await find(settings.render(modal.props), ({ type, props }) => type === mockPrimitives.Button && props.children === 'Refresh').props.onClick();
     assert.equal(sidebarPresent(), false);
     reclaimView.dispose();
 
@@ -5558,11 +6480,11 @@ try {
     const loginRequests = [];
     const loginProps = { ...engineNode.props, onStartLogin: (...args) => loginRequests.push(args) };
     const loginTree = () => hostEngine.render(loginProps);
-    const byButtonText = (label) => ({ type, props }) => type === 'button' && props.children === label;
+    const byButtonText = (label) => ({ type, props }) => type === mockPrimitives.Button && props.children === label;
     find(loginTree(), byButtonText('Sign in ▾')).props.onClick();
     find(loginTree(), byButtonText('API Key')).props.onClick();
     const formNode = ({ type }) => type === 'form';
-    const inputNode = ({ type }) => type === 'input';
+    const inputNode = ({ type }) => type === mockPrimitives.Input;
     let prevented = 0;
     const submit = { preventDefault: () => { prevented++; } };
     find(find(loginTree(), formNode), inputNode).props.onChange({ target: { value: ' example-key ' } });
@@ -5604,11 +6526,12 @@ try {
     ]) {
       const row = mount(toolRow);
       const props = { node: { data: { label: '工具调用', ...data } } };
-      const getTitle = (tree) => find(tree, ({ props }) => props.className === 'dab-ext-tool-title').props.children;
+      const getTitle = (tree) => find(tree, ({ type }) => type === mockPrimitives.DisclosureRow).props.title;
       const rendered = row.render(props);
       assert.equal(getTitle(rendered), label);
       if (data.target) {
-        assert.equal(find(rendered, ({ props }) => props.className === 'dab-ext-tool-summary').props.children, 'Create schedule · Morning review');
+        const collapsed = find(rendered, ({ type }) => type === mockPrimitives.DisclosureRow).props.collapsedContent;
+        assert.equal(find(collapsed, ({ type }) => type === mockPrimitives.TextShimmer).props.children, 'Create schedule · Morning review');
       }
       if (data.category === 'command' && !data.name) {
         locale = 'zh';
@@ -5620,35 +6543,20 @@ try {
       row.dispose();
     }
 
-    const opener = { isConnected: true, focus: () => { fakeDocument.activeElement = opener; } };
-    const control = { offsetParent: {}, focus: () => { fakeDocument.activeElement = control; } };
-    const dialog = { querySelectorAll: () => [control] };
-    fakeDocument.activeElement = opener;
     const picker = mount(registered.get('workspace.picker.directoryFlow'));
     let cancelled = 0;
     const pickerProps = { open: true, listDirectory: async () => ({ path: '/workspace' }) };
-    const pickerTree = picker.render({ ...pickerProps, onCancel: () => { throw new Error('Stale callback'); } });
-    find(pickerTree, ({ props }) => props.role === 'dialog').props.ref.current = dialog;
-    assert.equal(keyHandlers.size, 1);
-    for (const [id, callback] of schedules) {
-      schedules.delete(id);
-      callback();
-    }
-    assert.equal(fakeDocument.activeElement, control);
-    const keyHandler = [...keyHandlers][0];
-    const escape = { key: 'Escape', preventDefault() {} };
     const onCancel = () => { cancelled += 1; };
-    picker.render({ ...pickerProps, busy: true, onCancel });
-    assert.equal([...keyHandlers][0], keyHandler);
-    assert.equal(fakeDocument.activeElement, control);
-    keyHandler(escape);
+    const busyTree = picker.render({ ...pickerProps, busy: true, onCancel });
+    assert.equal(busyTree.type, mockPrimitives.Modal);
+    assert.equal(busyTree.props.headless, true);
+    assert.equal(busyTree.props.open, true);
+    busyTree.props.onClose();
     assert.equal(cancelled, 0);
-    picker.render({ ...pickerProps, busy: false, onCancel });
-    keyHandler(escape);
+    const readyTree = picker.render({ ...pickerProps, busy: false, onCancel });
+    readyTree.props.onClose();
     assert.equal(cancelled, 1);
-    picker.render({ ...pickerProps, open: false, onCancel });
-    assert.equal(fakeDocument.activeElement, opener);
-    assert.equal(keyHandlers.size, 0);
+    assert.equal(picker.render({ ...pickerProps, open: false, onCancel }), null);
     picker.dispose();
     await flush();
 
@@ -5671,17 +6579,17 @@ try {
         onManualAdd: (host) => submissions.push(host.env),
       });
       const proxyInput = (tree) => find(tree, ({ type, props }) =>
-        type === 'input' && props.className === 'dab-input dab-mono');
+        type === mockPrimitives.Input && props.className === 'dab-mono');
       const quickAdd = () => find(
         find(renderSsh(), ({ props }) => props['data-ssh-candidate'] === 'test-host'),
-        ({ type }) => type === 'button',
+        ({ type }) => type === mockPrimitives.Button,
       ).props.onClick();
       assert.equal(proxyInput(renderSsh()).props.value, expectedDefault);
       quickAdd();
       proxyInput(renderSsh()).props.onChange({ target: { value: '  [redacted]  ' } });
       quickAdd();
       find(renderSsh(), ({ type, props }) => type === 'button' && props.className === 'dab-link-btn').props.onClick();
-      find(renderSsh(), ({ type, props }) => type === 'input' && props.required).props.onChange({ target: { value: 'manual-host' } });
+      find(renderSsh(), ({ type, props }) => type === mockPrimitives.Input && props.required).props.onChange({ target: { value: 'manual-host' } });
       find(renderSsh(), ({ type }) => type === 'form').props.onSubmit({ preventDefault() {} });
       assert.deepEqual(submissions, [
         expectedDefault ? { HTTP_PROXY: proxy, HTTPS_PROXY: proxy, NO_PROXY: 'localhost,127.0.0.1,::1' } : {},
@@ -7375,6 +8283,24 @@ try {
           }
           if (name === 'react-dom') return { createPortal: (node) => node };
           if (name === 'react/jsx-runtime') return { jsx: (type, props) => ({ type, props }), jsxs: (type, props) => ({ type, props }) };
+          if (name === '@deepseek-ai/dsh-client-ui-primitives') {
+            return new Proxy({
+              languageForPath: () => 'typescript',
+              useCodeHighlighter: () => () => undefined,
+              useClipboardCopy: () => ({ copied: false, onCopy() {} }),
+              writeClipboard: async () => true,
+            }, {
+              get(target, prop) {
+                return prop in target ? target[prop] : Symbol.for('mock-primitive:' + String(prop));
+              },
+            });
+          }
+          if (name === '@deepseek-ai/dsh-client-store') {
+            return {
+              createSnapshotStore: (init) => ({ getSnapshot: () => init, subscribe: () => () => {}, set() {}, update() {} }),
+              defineStore: (spec) => spec,
+            };
+          }
           throw new Error('Unexpected module: ' + name);
         });
 
@@ -7472,6 +8398,170 @@ try {
         globalThis.document = origDocument;
       }
     });
+
+  await test('L2 audit: strict Cordis Proxy safety, live model catalog persistence/refresh, and font-weight <= 500', async () => {
+    // 1. Strict Cordis Proxy that throws on any un-injected direct property access
+    const makeStrictCtx = (services = {}) => new Proxy({
+      get: (name) => services[name],
+      emit: () => {},
+      logger: { info() {}, warn() {}, error() {} },
+    }, {
+      get(target, prop) {
+        if (prop in target) return target[prop];
+        throw new Error(`cannot get property "${String(prop)}" without inject`);
+      },
+    });
+    const strictCtx = makeStrictCtx({});
+
+    // prepareMainChatAttachments must not throw when optional `attachments` service is absent
+    const prep = await prepareMainChatAttachments({
+      ctx: strictCtx,
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'hello' }] }],
+    });
+    assert.equal(prep.promptText, 'hello');
+
+    // SubagentBridge helper methods must not throw on strict Cordis Proxy when optional services are absent
+    const catDir = path.join(tmpRoot, 'catalog-and-cordis');
+    const store = new BridgeStore({ dataDir: catDir });
+    const runner = new HostRunner({ store });
+    const auth = new AuthManager({ store, hostRunner: runner });
+    const mounts = new MountManager({ store, hostRunner: runner });
+    const subBridge = new SubagentBridge({ ctx: strictCtx, store, hostRunner: runner, mountManager: mounts });
+    assert.equal(subBridge._getSubagentsService(), null);
+    assert.deepEqual((await subBridge._listStandardPresets()).all, []);
+    assert.deepEqual(await subBridge._listNativeDshModels(), []);
+
+    // 2. Live model catalog persistence & refreshCatalog() for both Antigravity and Codex
+    const emitted = [];
+    const driverCtx = { emit: (ev, p) => emitted.push([ev, p]) };
+    const authYes = { isAuthorizedForRun: () => true };
+
+    const agDriver = new AntigravityDriver({
+      ctx: driverCtx, store, hostRunner: runner, authManager: authYes, mountManager: mounts,
+    });
+    let closedProbeId = null;
+    agDriver._getClient = async () => ({
+      newSession: async () => ({
+        sessionId: 'probe-sess-1',
+        models: {
+          availableModels: [
+            { modelId: 'gemini-5-alpha-high', name: 'Gemini 5 Alpha (High)' },
+            { modelId: 'gemini-5-alpha-low', name: 'Gemini 5 Alpha (Low)' },
+          ],
+        },
+      }),
+      closeSession: async (sid) => { closedProbeId = sid; },
+    });
+    const agRef = await agDriver.refreshCatalog({ force: true });
+    assert.equal(agRef.refreshed, true);
+    assert.equal(agRef.count, 1);
+    assert.equal(closedProbeId, 'probe-sess-1', 'Antigravity probe must close its ephemeral ACP session');
+    assert.ok(emitted.some(([ev, p]) => ev === 'llm/models-updated' && p === 'antigravity'));
+
+    const cxDriver = new CodexDriver({
+      ctx: driverCtx, store, hostRunner: runner, authManager: authYes, mountManager: mounts,
+    });
+    cxDriver._getClient = async () => ({
+      listModels: async () => ({
+        data: [
+          { id: 'gpt-7-test', displayName: 'GPT-7-Test', supportedReasoningEfforts: ['low', 'high'], defaultReasoningEffort: 'high' },
+        ],
+      }),
+    });
+    const cxRef = await cxDriver.refreshCatalog({ force: true });
+    assert.equal(cxRef.refreshed, true);
+    assert.equal(cxRef.count, 1);
+    assert.ok(emitted.some(([ev, p]) => ev === 'llm/models-updated' && p === 'codex'));
+
+    // Fresh store & drivers after cold restart must load persisted live catalogs immediately
+    const reloadedStore = new BridgeStore({ dataDir: catDir });
+    const reloadedAg = new AntigravityDriver({
+      ctx: driverCtx, store: reloadedStore, hostRunner: runner, authManager: authYes, mountManager: mounts,
+    });
+    const reloadedCx = new CodexDriver({
+      ctx: driverCtx, store: reloadedStore, hostRunner: runner, authManager: authYes, mountManager: mounts,
+    });
+    assert.deepEqual(reloadedAg.getGroupedCatalog().map((g) => g.id), ['gemini-5-alpha']);
+    assert.deepEqual(reloadedCx.getGroupedCatalog().map((g) => g.id), ['gpt-7-test']);
+
+    // 3. Stylesheet font-weight <= 500 guard
+    const stylesSrc = fs.readFileSync(path.join(REPO_ROOT, 'src', 'client', 'modules', 'styles.cjs'), 'utf8');
+    assert.doesNotMatch(stylesSrc, /font-weight:\s*(?:600|700|800|900|bold)\b/i, 'styles.cjs font-weight must be <= 500');
+
+    // 4. Regression test for ExternalChangesReviewTabTitle (must destructure `{ tab } = useTabInfo()` and parse `tab.contentId`)
+    const toolRowsSrc = fs.readFileSync(path.join(REPO_ROOT, 'src', 'client', 'modules', 'tool-rows.cjs'), 'utf8');
+    assert.match(toolRowsSrc, /function ExternalChangesReviewTabTitle[\s\S]*?const\s*\{\s*tab\s*\}\s*=\s*useTabInfo\(\)/);
+    assert.match(toolRowsSrc, /function ExternalChangesReviewTabTitle[\s\S]*?parseChangesReviewAddress\(tab\?\.contentId\)/);
+    let activeLoc = 'zh';
+    const locListeners = new Set();
+    const bundle = fs.readFileSync(path.join(REPO_ROOT, 'src', 'client', 'settings-ui.js'), 'utf8');
+    let spec;
+    new Function('window', 'document', bundle)({ __ModuleLoader__: { load: (s) => { spec = s; } } }, undefined);
+    const reactStub = {
+      Fragment: Symbol('Fragment'),
+      useState: (init) => [typeof init === 'function' ? init() : init, () => {}],
+      useEffect: () => {},
+      useLayoutEffect: () => {},
+      useMemo: (fn) => fn(),
+      useCallback: (fn) => fn,
+      useRef: (init) => ({ current: init }),
+      useId: () => 'id-1',
+      useSyncExternalStore: (sub, getSnap) => getSnap(),
+    };
+    const js = (type, props) => ({ type, props });
+    const primStub = new Proxy({ languageForPath: () => 'js', useCodeHighlighter: () => () => undefined, useClipboardCopy: () => ({ copied: false, onCopy() {} }), writeClipboard: async () => true }, {
+      get: (t, p) => (p in t ? t[p] : Symbol.for('p:' + String(p))),
+    });
+    const storeStub = { createSnapshotStore: (v) => ({ getSnapshot: () => v, subscribe: () => () => {}, set() {}, update() {} }), defineStore: (s) => s };
+    const clientMod = spec.factory((id) => {
+      if (id === 'react') return reactStub;
+      if (id === 'react/jsx-runtime') return { jsx: js, jsxs: js };
+      if (id === '@deepseek-ai/dsh-client-ui-primitives') return primStub;
+      if (id === '@deepseek-ai/dsh-client-store') return storeStub;
+      throw new Error('unexpected ' + id);
+    });
+    let titleComp = null;
+    const cleanups = [];
+    const tabCtx = {
+      effect: (fn) => { const d = fn(); if (typeof d === 'function') cleanups.push(d); },
+      on: () => {},
+      slots: {
+        inject: (_name, fn) => fn(),
+        register: (meta, comp) => {
+          if (meta.name === 'sidebar.right.pane.tab.title' && meta.key === 'dsh-multi-agent:changes-review') titleComp = comp;
+          return () => {};
+        },
+      },
+      inject: (deps, fn) => {
+        if (deps.includes('sidebarRightTabs')) {
+          fn({ ...tabCtx, sidebarRightTabs: { register: () => () => {} } });
+        } else if (deps.includes('locale')) {
+          fn({
+            ...tabCtx,
+            locale: {
+              getSnapshot: () => ({ active: activeLoc }),
+              subscribe: (l) => { locListeners.add(l); return () => locListeners.delete(l); },
+              register: () => () => {},
+              bind: () => (k) => k,
+            },
+          });
+        }
+      },
+    };
+    try {
+      clientMod.apply(tabCtx);
+      assert.ok(titleComp, 'changes-review tab title component must register');
+      const useTabInfo = () => ({ tab: { contentId: 'dsh-resource://agent-bridge-changes/session/s1/3', title: 'fallback' } });
+      const zhOut = titleComp({ useTabInfo });
+      assert.equal(zhOut.props.children, '第 3 轮改动');
+      activeLoc = 'en';
+      for (const l of locListeners) l();
+      const enOut = titleComp({ useTabInfo });
+      assert.equal(enOut.props.children, 'Review · turn 3');
+    } finally {
+      for (const fn of cleanups) fn();
+    }
+  });
 
   console.log(`\nAll ${passed} smoke tests passed!`);
 } finally {

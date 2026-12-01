@@ -1414,8 +1414,12 @@ export class SubagentBridge {
     }
   }
 
+  _getCtxService(name) {
+    return typeof this.ctx?.get === 'function' ? this.ctx.get(name) : this.ctx?.[name];
+  }
+
   _getSubagentsService() {
-    return this.ctx?.get?.('subagents') ?? this.ctx?.subagents ?? null;
+    return this._getCtxService('subagents') ?? null;
   }
 
   _getExternalProviders() {
@@ -1424,7 +1428,7 @@ export class SubagentBridge {
 
   async _listStandardPresets() {
     const extId = this.store.getPresetId();
-    const presetsSvc = this.ctx?.get?.('agentPresets') ?? this.ctx?.agentPresets;
+    const presetsSvc = this._getCtxService('agentPresets');
     let list = [];
     if (typeof presetsSvc?.list === 'function') {
       try {
@@ -1440,7 +1444,7 @@ export class SubagentBridge {
 
   async _listNativeDshModels() {
     const ext = this._getExternalProviders();
-    const llm = this.ctx?.get?.('llm') ?? this.ctx?.llm;
+    const llm = this._getCtxService('llm');
     if (!llm || typeof llm.listModels !== 'function') return [];
     const out = [];
 
@@ -2545,7 +2549,7 @@ export class SubagentBridge {
       return { turns, header: liveAgent.session?.header || null, running };
     }
 
-    const persistence = this.ctx?.get?.('sessionPersistence') ?? this.ctx?.sessionPersistence;
+    const persistence = this._getCtxService('sessionPersistence');
     if (persistence) {
       try {
         if (typeof persistence.inspect === 'function') {
@@ -2670,7 +2674,7 @@ export class SubagentBridge {
 
     let parentAgent = this.ctx?.agents?.get?.(pid) || null;
     if (!parentAgent) {
-      const controller = this.ctx?.get?.('sessionController') ?? this.ctx?.sessionController;
+      const controller = this._getCtxService('sessionController');
       if (typeof controller?.resolveAgent === 'function') {
         try {
           const resolved = await controller.resolveAgent(pid);

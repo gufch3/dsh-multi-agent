@@ -1,6 +1,6 @@
 {
-  "name": "dsh-multi-agent",
-  "version": "0.1.0",
+  "name": "@gufch3/dsh-multi-agent",
+  "version": "0.1.1",
   "description": "Run Antigravity and Codex inside DeepSeek Harness with SSH remote workspaces, cross-engine subagents, and read-only /btw threads.",
   "author": {
     "name": "gufch3",
@@ -46,7 +46,6 @@
   "scripts": {
     "build:client": "node scripts/build-client.mjs",
     "check:client": "node scripts/build-client.mjs --check",
-    "migrate:tool-logs": "node scripts/migrate-legacy-tool-logs.mjs",
     "test": "node test/smoke.mjs"
   },
   "dsh": {
