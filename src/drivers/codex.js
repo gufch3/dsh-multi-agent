@@ -217,6 +217,7 @@ export class CodexDriver {
     this.catalogUpdatedAt = cachedCatalog?.updatedAt ? (Date.parse(cachedCatalog.updatedAt) || 0) : 0;
     this._catalogRefreshPromise = null;
     this.learnedContextWindows = new Map();
+    this.onRateLimitsUpdate = null;
   }
 
   _touchActivity(hostId, threadId = '') {
@@ -447,8 +448,27 @@ export class CodexDriver {
         logger: this.logger,
       });
       client.requestHandler = (method, params) => this._handleServerRequest(currentHost.name, method, params);
+      client.notificationListener = (method, params) => {
+        if (method === 'account/rateLimits/updated') {
+          try {
+            this.onRateLimitsUpdate?.(currentHost.id, params);
+          } catch {}
+        }
+      };
       return client;
     });
+  }
+
+  async readHostRateLimits(host) {
+    const currentHost = this.store?.getHost?.(host?.id || 'local') || host;
+    if (!currentHost || !this.authManager?.isAuthorizedForRun?.(currentHost, 'codex')) {
+      return null;
+    }
+    const client = await this._getClient(currentHost);
+    if (typeof client?.readRateLimits !== 'function') return null;
+    const res = await client.readRateLimits();
+    this._touchActivity(currentHost.id);
+    return res;
   }
 
   setLocalPlanMode(agent, active) {

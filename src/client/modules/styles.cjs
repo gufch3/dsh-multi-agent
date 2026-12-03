@@ -1359,6 +1359,124 @@ const CSS = `
   .dab-warning {
     color: var(--dsw-alias-state-warn-label);
   }
+  .dab-quota-box {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    margin-top: 8px;
+    padding: 8px 10px;
+    border-radius: var(--dsw-radius-md);
+    background: var(--dsw-alias-bg-layer-1);
+    border: 0.5px solid var(--dsw-alias-border-l2);
+  }
+  .dab-quota-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .dab-quota-meta {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    min-width: 0;
+  }
+  .dab-quota-refresh-btn {
+    min-width: 24px;
+    width: 24px;
+    height: 24px;
+    padding: 0;
+  }
+  .dab-quota-groups {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .dab-quota-group {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+  .dab-quota-group-label {
+    font-size: 11.5px;
+    font-weight: 500;
+    color: var(--dsw-alias-label-secondary);
+  }
+  .dab-quota-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(168px, 1fr));
+    gap: 8px 14px;
+  }
+  .dab-quota-item {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    min-width: 0;
+  }
+  .dab-quota-item-top {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 12px;
+    line-height: 16px;
+  }
+  .dab-quota-window-label {
+    color: var(--dsw-alias-label-secondary);
+    white-space: nowrap;
+  }
+  .dab-quota-pct {
+    font-size: 12px;
+    font-weight: 500;
+    font-variant-numeric: tabular-nums;
+    color: var(--dsw-alias-label-primary);
+    white-space: nowrap;
+  }
+  .dab-quota-pct[data-level='warn'] {
+    color: var(--dsw-alias-state-warn-label);
+  }
+  .dab-quota-pct[data-level='low'] {
+    color: var(--dsw-alias-state-error-primary);
+  }
+  .dab-quota-track {
+    position: relative;
+    width: 100%;
+    height: 4px;
+    border-radius: var(--dsw-radius-xs);
+    background: var(--dsw-alias-border-l2);
+    overflow: hidden;
+  }
+  .dab-quota-fill {
+    height: 100%;
+    border-radius: var(--dsw-radius-xs);
+    background: var(--dsw-alias-state-business-primary);
+    transition: width 0.2s ease;
+  }
+  .dab-quota-fill[data-level='warn'] {
+    background: var(--dsw-alias-state-warn-primary);
+  }
+  .dab-quota-fill[data-level='low'] {
+    background: var(--dsw-alias-state-error-primary);
+  }
+  .dab-quota-reset {
+    font-size: 11px;
+    line-height: 15px;
+    color: var(--dsw-alias-label-tertiary);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .dab-quota-status {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-top: 6px;
+    font-size: 12px;
+    color: var(--dsw-alias-label-tertiary);
+  }
   .dab-host-mounts > summary:focus-visible,
   .dab-advanced > summary:focus-visible,
   .dab-crumb-btn:focus-visible,

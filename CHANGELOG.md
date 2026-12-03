@@ -5,9 +5,13 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) an
 
 ## [Unreleased]
 
-## [0.1.2] - 2026-12-01
+## [0.1.2] - 2026-12-03
 
 ### 中文
+
+#### 子对话事件唤醒与主机额度展示
+- **跨引擎子对话改为默认后台运行、完成后自动唤醒**：`dsh_spawn_subagent` 现在默认后台启动（`wait=false`、`delivery: 'parent'`），派发后主对话立刻结束当前轮次，不用再循环调用 `dsh_wait_subagent` 干等。每个子对话完成时，DSH 会自动唤醒父对话送达结果（空闲时走 `followup`，运行中走 `steer`）。显式传入 `wait=true` 时若等待超时，会在后台补一次 `subagent-settled` 通知并防止重复投递；`dsh_wait_subagent` 改为多子对话并发等待；`dsh_send_subagent_message` 给运行中的同步子对话发追问时也会挂载自动唤醒。
+- **主机卡片新增 Antigravity 与 Codex 实时额度**：打开 **设置 → 外部 Agent**，已登录的本机卡片会自动显示两个引擎的剩余额度，SSH 主机卡片展开时自动查询，每个引擎卡片右上角支持手动刷新。Antigravity 显示套餐等级、Gemini 与 Claude / GPT 的 5 小时和周限额及重置倒计时，Token 过期时通过 `agy acp` 自动刷新（不硬编码 OAuth 密钥），SSH 远端经 stdin 运行 Python 探针查询；Codex 读取官方 `account/rateLimits/read` 并合并实时推送，显示套餐、5 小时/周限额与可用重置次数。界面全部使用 DSH 原生组件和主题变量，适配浅/深色、中英双语和 `640px` 窄屏。
 
 #### 权限边界与子对话稳定性
 - **修复委派子代理权限反转与后台静默挂死**：区分 `danger-full-access + never`（自动放行）与 `workspace-write + never`（禁止弹窗且越界立即拒绝）；无人值守子代理（`origin === 'subagent'`）在 Antigravity、Codex 及自动化写操作触发越界审批时立即 fail-closed 拒绝，不再向未打开的右侧栏发送审批卡导致父会话干等超时。
@@ -24,6 +28,10 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) an
 - **HTTP 接口体积上限与契约测试门禁**：管理接口 `readJsonBody` 新增 256 KiB 上限并返回 HTTP `413`，同时为管理类 POST 补齐同源与 `application/json` 纵深校验；测试套件升级为针对真实 `@deepseek-ai/dsh-client-ui-primitives` 导出表的严格符号契约校验与 MCP Schema `< 32 KiB` 断言。
 
 ### English
+
+#### Event-Driven Subagent Wakeups & Live Host Quotas
+- **Background subagents wake the parent automatically**: `dsh_spawn_subagent` now defaults to background delivery (`wait=false`, `delivery: 'parent'`). The parent turn finishes immediately without polling `dsh_wait_subagent`, and DSH wakes the parent as each child finishes (`followup` when idle, `steer` when busy). Explicit `wait=true` timeouts fall back to a single deduplicated `subagent-settled` notice; `dsh_wait_subagent` waits concurrently across multiple children under one deadline; and `dsh_send_subagent_message` arms automatic wakeup for running synchronous children.
+- **Live Antigravity and Codex quotas on Host Cards (Local + SSH)**: Open **Settings → External Agents** to view remaining quotas directly under signed-in engines (local loads automatically, SSH hosts load on expand, and each engine has a manual refresh button). Antigravity displays plan tier, Gemini and Claude/GPT 5h/weekly meters, and reset countdowns, refreshing expired tokens via `agy acp` with no hardcoded OAuth secrets (and via an SSH stdin Python probe for remote hosts). Codex reads `account/rateLimits/read` and merges live `account/rateLimits/updated` pushes, showing plan tier, 5h/weekly windows, and available reset credits. Styled with native DSH UI primitives and theme tokens for Light/Dark, EN/ZH, and `640px` viewports.
 
 #### Permission Boundaries & Subagent Reliability
 - **Fix delegated subagent permission inversion and background hangs**: Distinguish `danger-full-access + never` (auto-approve) from `workspace-write + never` (fail-closed without prompting). Unattended subagents (`origin === 'subagent'`) now fail closed immediately on out-of-scope Antigravity, Codex, and automation write approvals instead of hanging for 90s waiting on an unseen approval card.

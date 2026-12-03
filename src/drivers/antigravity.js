@@ -1359,6 +1359,30 @@ export class AntigravityDriver {
     }
   }
 
+  async refreshHostToken(host) {
+    const currentHost = this.store?.getHost?.(host?.id || 'local') || host;
+    if (!currentHost || !this.authManager?.isAuthorizedForRun?.(currentHost, 'antigravity')) {
+      return false;
+    }
+    const cwd = currentHost.type === 'local'
+      ? (this.store?.dataDir || os.tmpdir())
+      : (this.store?.getMounts?.().find((m) => m.hostId === currentHost.id && m.remotePath)?.remotePath || '/tmp');
+    const client = await this._getClient(currentHost, cwd);
+    const created = await client.newSession(cwd, []);
+    try {
+      const models = created?.models?.availableModels;
+      if (Array.isArray(models) && models.length > 0) {
+        this._refreshCatalog(models);
+      }
+      this._touchActivity(currentHost.id);
+      return true;
+    } finally {
+      if (created?.sessionId) {
+        await client.closeSession(created.sessionId).catch(() => {});
+      }
+    }
+  }
+
   _getClient(host, initialCwd = '') {
     return startHostClient(this, host, 'antigravity', (bridgeOptions) => {
       const currentHost = this.store.getHost?.(host.id) || host;
@@ -2336,6 +2360,11 @@ export class AntigravityDriver {
         } else {
           const turnStderr = typeof client?.getStderrSince === 'function' ? client.getStderrSince(stderrCursor) : '';
           const classified = classifyAntigravityError(err, turnStderr);
+          if (classified?.kind === 'rate_limit') {
+            try {
+              this.onRateLimited?.(host.id);
+            } catch {}
+          }
           queue.push({
             type: 'finish',
             reason: {

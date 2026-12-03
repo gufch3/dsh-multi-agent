@@ -17,6 +17,7 @@ import { CommandsBridge } from './commands-bridge.js';
 import { SubagentBridge } from './subagent-bridge.js';
 import { AntigravityDriver, ANTIGRAVITY_PROVIDER_ID } from './drivers/antigravity.js';
 import { CodexDriver, CODEX_PROVIDER_ID } from './drivers/codex.js';
+import { QuotaManager } from './quota-manager.js';
 import { primeAppendPluginRecord } from './tool-trajectory.js';
 import {
   detectHostRestartCapability,
@@ -203,6 +204,20 @@ function mountPlugin(ctx, config = {}, { detectRestartCapability, scheduleRestar
   });
   antigravity.subagentBridge = subagentBridge;
   codex.subagentBridge = subagentBridge;
+  const quotaManager = new QuotaManager({
+    store,
+    hostRunner,
+    authManager,
+    antigravity,
+    codex,
+    logger,
+  });
+  codex.onRateLimitsUpdate = (hostId, params) => {
+    quotaManager.ingestCodexNotification(hostId, params);
+  };
+  antigravity.onRateLimited = (hostId) => {
+    quotaManager.clearHost(hostId, 'antigravity');
+  };
   const uiEventListeners = new Set();
   const closeEventStreams = new Set();
   let serviceDisposal;
@@ -266,6 +281,7 @@ function mountPlugin(ctx, config = {}, { detectRestartCapability, scheduleRestar
   const disposeServices = () => {
     serviceDisposal ??= settleCleanup([
       ...closeEventStreams,
+      () => quotaManager.dispose(),
       () => commandsBridge.dispose(),
       () => authManager.dispose(),
       () => subagentBridge.dispose(),
@@ -644,6 +660,7 @@ function mountPlugin(ctx, config = {}, { detectRestartCapability, scheduleRestar
           antigravity: agProbe,
           codex: cxProbe,
         },
+        quotas: quotaManager.getHostQuotas(host.id),
       };
     });
 
@@ -1060,6 +1077,9 @@ function mountPlugin(ctx, config = {}, { detectRestartCapability, scheduleRestar
         }
 
         store.updateSettings(body);
+        if (storageRootChanged) {
+          quotaManager.clearHost('local');
+        }
         const nextAntigravity = store.getEngineConfig('antigravity');
         const nextCodex = store.getEngineConfig('codex');
         const nextSubagents = store.getSubagentsConfig();
@@ -1241,16 +1261,19 @@ function mountPlugin(ctx, config = {}, { detectRestartCapability, scheduleRestar
             lastProbes.delete(`${saved.id}:codex`);
             store.setHostProbe(saved.id, 'antigravity', null);
             store.setHostProbe(saved.id, 'codex', null);
+            quotaManager.clearHost(saved.id);
           } else if (agLaunchChanged) {
             const res = await disposeHostForEngine(saved.id, 'antigravity', { deferIfBusy: true });
             if (res?.deferred) deferredRestart = true;
             lastProbes.delete(`${saved.id}:antigravity`);
             store.setHostProbe(saved.id, 'antigravity', null);
+            quotaManager.clearHost(saved.id, 'antigravity');
           } else if (cxLaunchChanged) {
             const res = await disposeHostForEngine(saved.id, 'codex', { deferIfBusy: true });
             if (res?.deferred) deferredRestart = true;
             lastProbes.delete(`${saved.id}:codex`);
             store.setHostProbe(saved.id, 'codex', null);
+            quotaManager.clearHost(saved.id, 'codex');
           }
         }
         return jsonResponse({
@@ -1282,6 +1305,7 @@ function mountPlugin(ctx, config = {}, { detectRestartCapability, scheduleRestar
         await disposeHostForEngine(hostId, null);
         lastProbes.delete(`${hostId}:antigravity`);
         lastProbes.delete(`${hostId}:codex`);
+        quotaManager.clearHost(hostId);
         store.deleteHost(hostId);
         return jsonResponse({ ok: true, state: buildUiState() });
       },
@@ -1321,7 +1345,41 @@ function mountPlugin(ctx, config = {}, { detectRestartCapability, scheduleRestar
             void refreshEngineCatalogs({ engines: [engine], hostId: host.id, force: true, timeoutMs: 10000 }).catch(() => {});
           }
         }
+        if (probe.ok && !body.passive && authManager.isAuthorizedForRun(host, engine)) {
+          void quotaManager.refreshHostEngine(host, engine, { force: true }).catch(() => {});
+        }
         return jsonResponse({ ok: true, probe, state: buildUiState() });
+      },
+    },
+    {
+      path: `${API_PREFIX}/hosts/quota`,
+      methods: ['POST'],
+      handler: async (request) => {
+        const body = await readJsonBody(request);
+        const hostId = String(body.hostId || 'local').trim();
+        if (body.engine !== undefined && body.engine !== null && typeof body.engine !== 'string') {
+          return jsonResponse({ ok: false, error: 'Invalid engine parameter' }, 400);
+        }
+        const engineRaw = typeof body.engine === 'string' ? body.engine.trim() : '';
+        if (engineRaw && engineRaw !== 'antigravity' && engineRaw !== 'codex') {
+          return jsonResponse({ ok: false, error: `Unsupported engine: ${engineRaw}` }, 400);
+        }
+        const host = store.getHost(hostId);
+        if (!host) return jsonResponse({ ok: false, error: `未知主机：${hostId}` }, 404);
+        const force = body.force === true;
+        let quotas;
+        if (engineRaw) {
+          const engineEnabled = Boolean(store.getEngineConfig(engineRaw)?.enabled);
+          quotas = {
+            ...quotaManager.getHostQuotas(host.id),
+            [engineRaw]: engineEnabled
+              ? await quotaManager.refreshHostEngine(host, engineRaw, { force })
+              : quotaManager.getCached(host.id, engineRaw),
+          };
+        } else {
+          quotas = await quotaManager.refreshHost(host, { force });
+        }
+        return jsonResponse({ ok: true, hostId: host.id, quotas, state: buildUiState() });
       },
     },
     {
@@ -1392,6 +1450,7 @@ function mountPlugin(ctx, config = {}, { detectRestartCapability, scheduleRestar
         }
 
         store.setHostRemoteAuthScope(host.id, 'isolated');
+        quotaManager.clearHost(host.id);
         return jsonResponse({
           ok: true,
           hostId: host.id,
@@ -1414,7 +1473,10 @@ function mountPlugin(ctx, config = {}, { detectRestartCapability, scheduleRestar
           apiKey,
           onAuthChanged: async (hid, eng) => {
             await disposeHostForEngine(hid, eng);
+            quotaManager.clearHost(hid, eng);
             void refreshEngineCatalogs({ engines: [eng], hostId: hid, force: true, timeoutMs: 10000 }).catch(() => {});
+            const h = store.getHost(hid);
+            if (h) void quotaManager.refreshHostEngine(h, eng, { force: true }).catch(() => {});
           },
         });
         return jsonResponse({ ok: true, flow, state: buildUiState() });
@@ -1429,7 +1491,10 @@ function mountPlugin(ctx, config = {}, { detectRestartCapability, scheduleRestar
         const codeOrUrl = String(body.codeOrUrl || '').trim();
         const result = await authManager.submitLogin(flowId, codeOrUrl, async (hostId, engine) => {
           await disposeHostForEngine(hostId, engine);
+          quotaManager.clearHost(hostId, engine);
           void refreshEngineCatalogs({ engines: [engine], hostId, force: true, timeoutMs: 10000 }).catch(() => {});
+          const h = store.getHost(hostId);
+          if (h) void quotaManager.refreshHostEngine(h, engine, { force: true }).catch(() => {});
         });
         return jsonResponse({ ok: true, result, state: buildUiState() });
       },
@@ -1455,7 +1520,9 @@ function mountPlugin(ctx, config = {}, { detectRestartCapability, scheduleRestar
         const engine = String(body.engine || 'antigravity').trim();
         const result = await authManager.logout(hostId, engine, async (hid, eng) => {
           await disposeHostForEngine(hid, eng);
+          quotaManager.clearHost(hid, eng);
         });
+        quotaManager.clearHost(hostId, engine);
         return jsonResponse({ ok: true, result, state: buildUiState() });
       },
     },

@@ -1851,6 +1851,124 @@ window.__ModuleLoader__.load({
         .dab-warning {
           color: var(--dsw-alias-state-warn-label);
         }
+        .dab-quota-box {
+          display: flex;
+          flex-direction: column;
+          gap: 8px;
+          margin-top: 8px;
+          padding: 8px 10px;
+          border-radius: var(--dsw-radius-md);
+          background: var(--dsw-alias-bg-layer-1);
+          border: 0.5px solid var(--dsw-alias-border-l2);
+        }
+        .dab-quota-head {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 8px;
+          flex-wrap: wrap;
+        }
+        .dab-quota-meta {
+          display: inline-flex;
+          align-items: center;
+          gap: 6px;
+          flex-wrap: wrap;
+          min-width: 0;
+        }
+        .dab-quota-refresh-btn {
+          min-width: 24px;
+          width: 24px;
+          height: 24px;
+          padding: 0;
+        }
+        .dab-quota-groups {
+          display: flex;
+          flex-direction: column;
+          gap: 8px;
+        }
+        .dab-quota-group {
+          display: flex;
+          flex-direction: column;
+          gap: 5px;
+        }
+        .dab-quota-group-label {
+          font-size: 11.5px;
+          font-weight: 500;
+          color: var(--dsw-alias-label-secondary);
+        }
+        .dab-quota-grid {
+          display: grid;
+          grid-template-columns: repeat(auto-fit, minmax(168px, 1fr));
+          gap: 8px 14px;
+        }
+        .dab-quota-item {
+          display: flex;
+          flex-direction: column;
+          gap: 4px;
+          min-width: 0;
+        }
+        .dab-quota-item-top {
+          display: flex;
+          align-items: baseline;
+          justify-content: space-between;
+          gap: 8px;
+          font-size: 12px;
+          line-height: 16px;
+        }
+        .dab-quota-window-label {
+          color: var(--dsw-alias-label-secondary);
+          white-space: nowrap;
+        }
+        .dab-quota-pct {
+          font-size: 12px;
+          font-weight: 500;
+          font-variant-numeric: tabular-nums;
+          color: var(--dsw-alias-label-primary);
+          white-space: nowrap;
+        }
+        .dab-quota-pct[data-level='warn'] {
+          color: var(--dsw-alias-state-warn-label);
+        }
+        .dab-quota-pct[data-level='low'] {
+          color: var(--dsw-alias-state-error-primary);
+        }
+        .dab-quota-track {
+          position: relative;
+          width: 100%;
+          height: 4px;
+          border-radius: var(--dsw-radius-xs);
+          background: var(--dsw-alias-border-l2);
+          overflow: hidden;
+        }
+        .dab-quota-fill {
+          height: 100%;
+          border-radius: var(--dsw-radius-xs);
+          background: var(--dsw-alias-state-business-primary);
+          transition: width 0.2s ease;
+        }
+        .dab-quota-fill[data-level='warn'] {
+          background: var(--dsw-alias-state-warn-primary);
+        }
+        .dab-quota-fill[data-level='low'] {
+          background: var(--dsw-alias-state-error-primary);
+        }
+        .dab-quota-reset {
+          font-size: 11px;
+          line-height: 15px;
+          color: var(--dsw-alias-label-tertiary);
+          white-space: nowrap;
+          overflow: hidden;
+          text-overflow: ellipsis;
+        }
+        .dab-quota-status {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 8px;
+          margin-top: 6px;
+          font-size: 12px;
+          color: var(--dsw-alias-label-tertiary);
+        }
         .dab-host-mounts > summary:focus-visible,
         .dab-advanced > summary:focus-visible,
         .dab-crumb-btn:focus-visible,
@@ -2339,6 +2457,32 @@ window.__ModuleLoader__.load({
         'tool.action.jobList': '查询后台任务',
         'tool.action.jobOutput': '读取后台输出',
         'tool.action.jobStop': '停止后台任务',
+        'quota.group.codex': 'Codex',
+        'quota.group.gemini': 'Gemini',
+        'quota.group.thirdParty': 'Claude / GPT',
+        'quota.window.5h': '5 小时',
+        'quota.window.weekly': '周限额',
+        'quota.window.custom': '限额',
+        'quota.remaining': '剩余 {percent}%',
+        'quota.usedTooltip': '已用 {used}% · 剩余 {remaining}%',
+        'quota.resetIn': '{time}后重置',
+        'quota.resetSoon': '即将重置',
+        'quota.resetAtTooltip': '重置时间：{time}',
+        'quota.resetCredits': '{count} 次重置',
+        'quota.resetCreditsTitle': '账号有 {count} 次可用额度重置',
+        'quota.creditsUnlimited': '无限额度',
+        'quota.creditsBalance': '余额 {balance}',
+        'quota.refresh': '刷新额度',
+        'quota.loading': '正在读取额度…',
+        'quota.unavailable': '暂无额度信息',
+        'quota.failed': '读取额度失败',
+        'quota.stale': '缓存',
+        'quota.durationDaysHours': '{days}天{hours}小时',
+        'quota.durationDays': '{days}天',
+        'quota.durationHoursMins': '{hours}小时{mins}分',
+        'quota.durationHours': '{hours}小时',
+        'quota.durationMins': '{mins}分钟',
+        'quota.durationLessMin': '不到 1 分钟',
       };
 
       const EN_DICT = {
@@ -2662,6 +2806,32 @@ window.__ModuleLoader__.load({
         'tool.action.jobList': 'List background jobs',
         'tool.action.jobOutput': 'Read job output',
         'tool.action.jobStop': 'Stop background job',
+        'quota.group.codex': 'Codex',
+        'quota.group.gemini': 'Gemini',
+        'quota.group.thirdParty': 'Claude / GPT',
+        'quota.window.5h': '5h',
+        'quota.window.weekly': 'Weekly',
+        'quota.window.custom': 'Limit',
+        'quota.remaining': '{percent}% left',
+        'quota.usedTooltip': '{used}% used · {remaining}% left',
+        'quota.resetIn': 'Resets in {time}',
+        'quota.resetSoon': 'Resets soon',
+        'quota.resetAtTooltip': 'Resets at {time}',
+        'quota.resetCredits': '{count} resets',
+        'quota.resetCreditsTitle': '{count} rate-limit reset credit(s) available',
+        'quota.creditsUnlimited': 'Unlimited',
+        'quota.creditsBalance': 'Credits {balance}',
+        'quota.refresh': 'Refresh quota',
+        'quota.loading': 'Loading quota...',
+        'quota.unavailable': 'Quota unavailable',
+        'quota.failed': 'Failed to load quota',
+        'quota.stale': 'Stale',
+        'quota.durationDaysHours': '{days}d {hours}h',
+        'quota.durationDays': '{days}d',
+        'quota.durationHoursMins': '{hours}h {mins}m',
+        'quota.durationHours': '{hours}h',
+        'quota.durationMins': '{mins}m',
+        'quota.durationLessMin': '<1m',
       };
 
       let localeRuntime = null;
@@ -2970,14 +3140,16 @@ window.__ModuleLoader__.load({
 
       const React = require('react');
       const jsx = require('react/jsx-runtime');
-      const { useState, useMemo } = React;
+      const { useState, useMemo, useEffect } = React;
       const {
         Button,
         Checkbox,
         IconCheckCircleOutlineRegular,
         IconCloseCircleFillRegular,
+        IconRefreshOutlineRegular,
         Input,
         Tag,
+        Tooltip,
       } = require('@deepseek-ai/dsh-client-ui-primitives');
       const { copyToClipboard, splitProxyAndExtraEnv, mergeProxyAndExtraEnv } = require('./api.cjs');
       const { classifyOsPlatform, OsIcon } = require('./icons.cjs');
@@ -3587,7 +3759,215 @@ window.__ModuleLoader__.load({
         });
       }
 
-      function HostEngine({ id, host, busyKey, onTest, onStartLogin, onSubmitLogin, onCancelLogin, onLogout, onNotify }) {
+      function formatQuotaDuration(ms, t) {
+        if (!Number.isFinite(ms) || ms <= 0) return '';
+        const totalMins = Math.floor(ms / 60000);
+        if (totalMins < 1) return t('quota.durationLessMin');
+        const days = Math.floor(totalMins / 1440);
+        const hours = Math.floor((totalMins % 1440) / 60);
+        const mins = totalMins % 60;
+        if (days > 0) {
+          return hours > 0
+            ? t('quota.durationDaysHours', { days, hours })
+            : t('quota.durationDays', { days });
+        }
+        if (hours > 0) {
+          return mins > 0
+            ? t('quota.durationHoursMins', { hours, mins })
+            : t('quota.durationHours', { hours });
+        }
+        return t('quota.durationMins', { mins });
+      }
+
+      function formatExactResetTime(iso, locale) {
+        if (!iso) return '';
+        const ms = Date.parse(iso);
+        if (!Number.isFinite(ms)) return '';
+        try {
+          return new Intl.DateTimeFormat(locale || undefined, {
+            month: '2-digit',
+            day: '2-digit',
+            hour: '2-digit',
+            minute: '2-digit',
+          }).format(new Date(ms));
+        } catch {
+          return iso;
+        }
+      }
+
+      function quotaLevel(remainingPercent) {
+        const n = Number(remainingPercent);
+        if (!Number.isFinite(n)) return 'ok';
+        if (n <= 10) return 'low';
+        if (n <= 30) return 'warn';
+        return 'ok';
+      }
+
+      function HostEngineQuota({ hostId, engineId, quota, loading, busy, onRefreshQuota }) {
+        const { t, locale } = useBridgeI18n();
+        const refreshBtn = h(Tooltip, {
+          label: t('quota.refresh'),
+          side: 'top',
+          delayMs: 250,
+          portal: true,
+          disabled: busy || loading,
+          children: h(Button, {
+            type: 'button',
+            size: 'sm',
+            variant: 'ghost',
+            className: 'dab-quota-refresh-btn',
+            disabled: busy || loading,
+            'aria-label': t('quota.refresh'),
+            'data-quota-refresh': hostId + ':' + engineId,
+            onClick: () => onRefreshQuota?.(hostId, engineId, { force: true }),
+            children: h(IconRefreshOutlineRegular, { size: 13 }),
+          }),
+        });
+
+        if (loading && (!quota || quota.status !== 'ok')) {
+          return hs('div', {
+            className: 'dab-quota-status',
+            'data-host-quota-loading': hostId + ':' + engineId,
+            children: [h('span', { children: t('quota.loading') })],
+          });
+        }
+        if (quota?.status === 'unauthenticated') return null;
+        if (!quota) {
+          return hs('div', {
+            className: 'dab-quota-status',
+            'data-host-quota': hostId + ':' + engineId,
+            'data-quota-status': 'idle',
+            children: [
+              h('span', { children: t('quota.refresh') }),
+              refreshBtn,
+            ],
+          });
+        }
+
+        if (quota.status !== 'ok' || !Array.isArray(quota.groups) || quota.groups.length === 0) {
+          const label = quota.status === 'error' ? t('quota.failed') : t('quota.unavailable');
+          return hs('div', {
+            className: 'dab-quota-status',
+            'data-host-quota': hostId + ':' + engineId,
+            'data-quota-status': quota.status || 'unavailable',
+            children: [
+              h('span', { title: quota.error || undefined, children: label }),
+              refreshBtn,
+            ],
+          });
+        }
+
+        const showGroupLabels = quota.groups.length > 1 || quota.groups.some((g) => g.id !== 'codex');
+        const resetCredits = Number(quota.credits?.resetCreditsAvailable || 0);
+        const creditsBalance = quota.credits?.hasCredits && !quota.credits?.unlimited && quota.credits?.balance && quota.credits.balance !== '0'
+          ? quota.credits.balance
+          : '';
+        const nowMs = Date.now();
+
+        return hs('div', {
+          className: 'dab-quota-box',
+          'data-host-quota': hostId + ':' + engineId,
+          'data-quota-status': 'ok',
+          children: [
+            hs('div', {
+              className: 'dab-quota-head',
+              children: [
+                hs('div', {
+                  className: 'dab-quota-meta',
+                  children: [
+                    quota.plan && h(Tag, { tone: 'neutral', children: quota.plan }),
+                    quota.credits?.unlimited && h(Tag, { tone: 'success', children: t('quota.creditsUnlimited') }),
+                    creditsBalance && h(Tag, { tone: 'neutral', children: t('quota.creditsBalance', { balance: creditsBalance }) }),
+                    resetCredits > 0 && h(Tooltip, {
+                      label: t('quota.resetCreditsTitle', { count: resetCredits }),
+                      side: 'top',
+                      delayMs: 200,
+                      portal: true,
+                      children: h('span', {
+                        children: h(Tag, { tone: 'success', children: t('quota.resetCredits', { count: resetCredits }) }),
+                      }),
+                    }),
+                    quota.stale && h(Tooltip, {
+                      label: quota.error || t('quota.failed'),
+                      side: 'top',
+                      delayMs: 200,
+                      portal: true,
+                      children: h('span', {
+                        children: h(Tag, { tone: 'warning', children: t('quota.stale') }),
+                      }),
+                    }),
+                  ],
+                }),
+                refreshBtn,
+              ],
+            }),
+            h('div', {
+              className: 'dab-quota-groups',
+              children: quota.groups.map((group) => {
+                const groupTitle = group.labelKey ? t(group.labelKey) : (group.label || group.id);
+                return hs('div', {
+                  className: 'dab-quota-group',
+                  'data-quota-group': group.id,
+                  children: [
+                    showGroupLabels && h('div', { className: 'dab-quota-group-label', children: groupTitle }),
+                    h('div', {
+                      className: 'dab-quota-grid',
+                      children: (group.windows || []).map((win) => {
+                        const rawRem = Number(win.remainingPercent);
+                        const rem = Number.isFinite(rawRem) ? Math.max(0, Math.min(100, Math.round(rawRem))) : 0;
+                        const rawUsed = Number(win.usedPercent);
+                        const used = Number.isFinite(rawUsed) ? Math.max(0, Math.min(100, Math.round(rawUsed))) : (100 - rem);
+                        const level = quotaLevel(rem);
+                        const winLabel = t('quota.window.' + (win.windowKind || 'custom'));
+                        const resetMs = win.resetAt ? Date.parse(win.resetAt) : NaN;
+                        const deltaMs = Number.isFinite(resetMs) ? (resetMs - nowMs) : NaN;
+                        const resetText = Number.isFinite(deltaMs)
+                          ? (deltaMs <= 0 ? t('quota.resetSoon') : t('quota.resetIn', { time: formatQuotaDuration(deltaMs, t) }))
+                          : '';
+                        const exactReset = win.resetAt ? formatExactResetTime(win.resetAt, locale) : '';
+                        const itemTooltip = [
+                          t('quota.usedTooltip', { used, remaining: rem }),
+                          exactReset ? t('quota.resetAtTooltip', { time: exactReset }) : '',
+                        ].filter(Boolean).join(' · ');
+                        return hs('div', {
+                          className: 'dab-quota-item',
+                          'data-quota-window': win.id,
+                          title: itemTooltip,
+                          children: [
+                            hs('div', {
+                              className: 'dab-quota-item-top',
+                              children: [
+                                h('span', { className: 'dab-quota-window-label', children: winLabel }),
+                                h('span', { className: 'dab-quota-pct', 'data-level': level, children: t('quota.remaining', { percent: rem }) }),
+                              ],
+                            }),
+                            h('div', {
+                              className: 'dab-quota-track',
+                              role: 'progressbar',
+                              'aria-valuenow': rem,
+                              'aria-valuemin': 0,
+                              'aria-valuemax': 100,
+                              'aria-label': (showGroupLabels ? groupTitle + ' ' : '') + winLabel,
+                              children: h('div', {
+                                className: 'dab-quota-fill',
+                                'data-level': level,
+                                style: { width: rem + '%' },
+                              }),
+                            }),
+                            resetText && h('div', { className: 'dab-quota-reset', children: resetText }),
+                          ],
+                        }, win.id);
+                      }),
+                    }),
+                  ],
+                }, group.id);
+              }),
+            }),
+          ],
+        });
+      }
+
+      function HostEngine({ id, host, busyKey, quotaLoading, onRefreshQuota, onTest, onStartLogin, onSubmitLogin, onCancelLogin, onLogout, onNotify }) {
         const { t } = useBridgeI18n();
         const [showLogin, setShowLogin] = useState(false);
         const [confirmLogout, setConfirmLogout] = useState(false);
@@ -3705,13 +4085,21 @@ window.__ModuleLoader__.load({
               ],
             }),
             flow && h(AuthFlow, { flow, id, host, busy, onSubmitLogin, onCancelLogin, onNotify }, flow.flowId),
+            auth.loggedIn && !flow && h(HostEngineQuota, {
+              hostId: host.id,
+              engineId: id,
+              quota: host.quotas?.[id] || null,
+              loading: Boolean(quotaLoading?.has?.(host.id + ':' + id)),
+              busy,
+              onRefreshQuota,
+            }),
           ],
         });
       }
 
       function HostCard({
-        host, mounts, enginesEnabled, busyKey, onSaveEdit, onDelete, onMigrateRemoteAuth,
-        onAddMount, onReattachMount, onRemoveMount, ...engineActions
+        host, mounts, enginesEnabled, busyKey, quotaLoading, onRefreshQuota, onExpandHost,
+        onSaveEdit, onDelete, onMigrateRemoteAuth, onAddMount, onReattachMount, onRemoveMount, ...engineActions
       }) {
         const { t } = useBridgeI18n();
         const [expanded, setExpanded] = useState(null);
@@ -3728,6 +4116,12 @@ window.__ModuleLoader__.load({
         const open = !ssh || (expanded ?? !healthy);
         const busy = Boolean(busyKey);
         const name = !ssh && host.name === 'Local' ? t('common.local') : host.name;
+        const agLoggedIn = Boolean(host.auth?.antigravity?.loggedIn);
+        const codexLoggedIn = Boolean(host.auth?.codex?.loggedIn);
+
+        useEffect(() => {
+          if (open) onExpandHost?.(host.id);
+        }, [open, host.id, agLoggedIn, codexLoggedIn, onExpandHost]);
 
         if (editing) {
           return h(HostEditorForm, {
@@ -3772,7 +4166,9 @@ window.__ModuleLoader__.load({
                       : hostButton(t('host.remove'), () => setConfirmDelete(true), { disabled: busy, tone: 'danger' })),
                     ssh && hostButton(t(open ? 'common.collapse' : 'common.expand') + (open ? ' ▴' : ' ▾'), () => {
                       setConfirmDelete(false);
-                      setExpanded(!open);
+                      const nextOpen = !open;
+                      setExpanded(nextOpen);
+                      if (nextOpen) onExpandHost?.(host.id);
                     }, { 'aria-expanded': open, disabled: busy }),
                   ],
                 }),
@@ -3785,7 +4181,7 @@ window.__ModuleLoader__.load({
                 hostButton(t('host.upgradeStorage'), () => onMigrateRemoteAuth(host.id), { disabled: busy, 'data-host-migrate-remote-auth': host.id }),
               ],
             }),
-            open && engines.map((id) => h(HostEngine, { id, host, busyKey, ...engineActions }, id)),
+            open && engines.map((id) => h(HostEngine, { id, host, busyKey, quotaLoading, onRefreshQuota, ...engineActions }, id)),
             open && ssh && h(HostMountsInline, {
               host, mounts, busyKey, onAddMount, onRemoveMount,
               onReattachMount: (id) => {
@@ -4683,11 +5079,14 @@ window.__ModuleLoader__.load({
         const [savedDeferred, setSavedDeferred] = useState(false);
         const [banner, setBanner] = useState(null);
         const [addingHost, setAddingHost] = useState(false);
+        const [quotaLoading, setQuotaLoading] = useState(() => new Map());
         const active = useRef(false);
         const reading = useRef(false);
         const requestId = useRef(0);
         const confirmed = useRef(null);
         const pendingCodexHosts = useRef(new Set());
+        const autoQuotaFetchedKeys = useRef(new Set());
+        const quotaSeq = useRef(new Map());
 
         const notify = useCallback((kind, key, params) => setBanner({ kind, message: { key, params } }), []);
         const notifyError = useCallback((err) => {
@@ -4709,6 +5108,120 @@ window.__ModuleLoader__.load({
           if (typeof visible?.ui?.showSidebarEntry === 'boolean') onSidebarPreference?.(visible.ui.showSidebarEntry);
         }, [notify, onSidebarPreference]);
 
+        const invalidateClientQuota = useCallback((hostId = '', engine = '') => {
+          const cleanHost = String(hostId || '').trim();
+          const cleanEngine = String(engine || '').trim();
+          const enginesToClear = cleanEngine ? [cleanEngine] : Object.keys(ENGINES);
+          if (cleanHost) {
+            for (const eng of enginesToClear) {
+              const key = cleanHost + ':' + eng;
+              quotaSeq.current.set(key, (quotaSeq.current.get(key) || 0) + 1);
+              autoQuotaFetchedKeys.current.delete(key);
+            }
+            return;
+          }
+          for (const key of [...quotaSeq.current.keys()]) {
+            quotaSeq.current.set(key, (quotaSeq.current.get(key) || 0) + 1);
+          }
+          autoQuotaFetchedKeys.current.clear();
+        }, []);
+
+        const refreshHostQuota = useCallback(async (hostId, engine = '', { force = false } = {}) => {
+          if (!active.current) return null;
+          const cleanHostId = String(hostId || '').trim();
+          if (!cleanHostId) return null;
+          const targetEngines = engine
+            ? [engine]
+            : Object.keys(ENGINES).filter((id) => {
+                const cur = confirmed.current;
+                const hostObj = cur?.hosts?.find((h) => h.id === cleanHostId);
+                return cur?.engines?.[id]?.enabled && hostObj?.auth?.[id]?.loggedIn;
+              });
+          if (targetEngines.length === 0) return null;
+          const keys = targetEngines.map((id) => cleanHostId + ':' + id);
+          const reqSeqs = new Map();
+          for (const k of keys) {
+            const nextSeq = (quotaSeq.current.get(k) || 0) + 1;
+            quotaSeq.current.set(k, nextSeq);
+            reqSeqs.set(k, nextSeq);
+          }
+          setQuotaLoading((prev) => {
+            const next = new Map(prev);
+            for (const k of keys) next.set(k, (next.get(k) || 0) + 1);
+            return next;
+          });
+          try {
+            const payload = { hostId: cleanHostId, force: Boolean(force) };
+            if (engine) payload.engine = engine;
+            const res = await apiCall('hosts/quota', payload);
+            if (active.current && res?.quotas && confirmed.current) {
+              const cur = confirmed.current;
+              let changed = false;
+              const nextHosts = (cur.hosts || []).map((hostObj) => {
+                if (hostObj.id !== cleanHostId) return hostObj;
+                const nextQuotas = { ...(hostObj.quotas || {}) };
+                for (const eng of targetEngines) {
+                  const k = cleanHostId + ':' + eng;
+                  if (quotaSeq.current.get(k) !== reqSeqs.get(k)) continue;
+                  if (!cur.engines?.[eng]?.enabled || !hostObj.auth?.[eng]?.loggedIn) {
+                    if (nextQuotas[eng] !== null && nextQuotas[eng] !== undefined) {
+                      nextQuotas[eng] = null;
+                      changed = true;
+                    }
+                    continue;
+                  }
+                  if (Object.hasOwn(res.quotas, eng)) {
+                    nextQuotas[eng] = res.quotas[eng];
+                    changed = true;
+                  }
+                }
+                return changed ? { ...hostObj, quotas: nextQuotas } : hostObj;
+              });
+              if (changed) {
+                const nextConfirmed = { ...cur, hosts: nextHosts };
+                confirmed.current = nextConfirmed;
+                setState(optimisticState(nextConfirmed));
+              }
+            }
+            return res;
+          } catch {
+            return null;
+          } finally {
+            if (active.current) {
+              setQuotaLoading((prev) => {
+                const next = new Map(prev);
+                for (const k of keys) {
+                  const count = (next.get(k) || 1) - 1;
+                  if (count <= 0) next.delete(k);
+                  else next.set(k, count);
+                }
+                return next;
+              });
+            }
+          }
+        }, []);
+
+        const triggerAutoQuotaIfNeeded = useCallback((stateObj, hostId) => {
+          const hostObj = stateObj?.hosts?.find((h) => h.id === hostId);
+          if (!hostObj) return;
+          const missing = Object.keys(ENGINES).filter((id) => {
+            const k = hostId + ':' + id;
+            return (
+              !autoQuotaFetchedKeys.current.has(k) &&
+              stateObj?.engines?.[id]?.enabled &&
+              hostObj.auth?.[id]?.loggedIn &&
+              !hostObj.quotas?.[id]
+            );
+          });
+          if (missing.length === 0) return;
+          for (const id of missing) autoQuotaFetchedKeys.current.add(hostId + ':' + id);
+          void refreshHostQuota(hostId, missing.length === 1 ? missing[0] : '', { force: false });
+        }, [refreshHostQuota]);
+
+        const handleExpandHost = useCallback((hid) => {
+          triggerAutoQuotaIfNeeded(confirmed.current, hid);
+        }, [triggerAutoQuotaIfNeeded]);
+
         const loadState = useCallback(async (silent = false, { refreshModels = false } = {}) => {
           if (settingsBusyKey || (silent && reading.current)) return;
           const id = ++requestId.current;
@@ -4720,6 +5233,9 @@ window.__ModuleLoader__.load({
             if (!isCurrent()) return;
             applyState(data.state);
             const local = data.state.hosts?.find((host) => host.id === 'local');
+            if (local) {
+              triggerAutoQuotaIfNeeded(data.state, local.id);
+            }
             if (triedLocalProbes || !local || local.lastProbe || Object.values(local.lastProbes || {}).some(Boolean)) return;
             const enabled = Object.keys(ENGINES).filter((engine) => data.state.engines?.[engine]?.enabled);
             if (!enabled.length) return;
@@ -4736,7 +5252,7 @@ window.__ModuleLoader__.load({
             if (requestId.current === id) reading.current = false;
             if (isCurrent()) setLoading(false);
           }
-        }, [applyState, notify]);
+        }, [applyState, notify, triggerAutoQuotaIfNeeded]);
 
         useEffect(() => {
           active.current = true;
@@ -4863,7 +5379,13 @@ window.__ModuleLoader__.load({
                             ? t(savedDeferred ? 'settings.savedDeferred' : 'settings.saved')
                             : '',
                     }),
-                    button(t('common.refresh'), () => loadState(false, { refreshModels: true }), { disabled: busy || loading }),
+                    button(t('common.refresh'), async () => {
+                      await loadState(false, { refreshModels: true });
+                      if (!active.current) return;
+                      const cur = confirmed.current;
+                      const localHost = cur?.hosts?.find((h) => h.id === 'local');
+                      if (localHost) void refreshHostQuota(localHost.id, '', { force: true });
+                    }, { disabled: busy || loading }),
                   ],
                 }),
               ],
@@ -4928,32 +5450,52 @@ window.__ModuleLoader__.load({
                   className: 'dab-muted', children: t('settings.noSshHosts'),
                 }),
                 ...hosts.map((host) => jsx(HostCard, {
-                  host, busyKey, enginesEnabled: state.engines,
+                  host, busyKey, quotaLoading, enginesEnabled: state.engines,
+                  onRefreshQuota: refreshHostQuota,
+                  onExpandHost: handleExpandHost,
                   mounts: (state.mounts || []).filter((mount) => mount.hostId === host.id),
                   onNotify: notify,
                   onTest: (hostId, engine) => post('test:' + hostId + ':' + engine, 'hosts/test', { hostId, engine }),
-                  onStartLogin: (hostId, engine, opts = {}) => post(
-                    'auth-start:' + hostId + ':' + engine, 'auth/start', { hostId, engine, ...opts },
-                    (res) => res.flow?.completed ? { key: 'auth.loggedIn' } : null,
-                  ),
-                  onSubmitLogin: (hostId, engine, flowId, codeOrUrl) => post(
-                    'auth-submit:' + hostId + ':' + engine, 'auth/submit', { flowId, codeOrUrl }, 'auth.loggedIn',
-                  ),
+                  onStartLogin: (hostId, engine, opts = {}) => {
+                    invalidateClientQuota(hostId, engine);
+                    return post(
+                      'auth-start:' + hostId + ':' + engine, 'auth/start', { hostId, engine, ...opts },
+                      (res) => res.flow?.completed ? { key: 'auth.loggedIn' } : null,
+                    );
+                  },
+                  onSubmitLogin: (hostId, engine, flowId, codeOrUrl) => {
+                    invalidateClientQuota(hostId, engine);
+                    return post(
+                      'auth-submit:' + hostId + ':' + engine, 'auth/submit', { flowId, codeOrUrl }, 'auth.loggedIn',
+                    );
+                  },
                   onCancelLogin: (hostId, engine, flowId) => post('auth-cancel:' + hostId + ':' + engine, 'auth/cancel', { hostId, engine, flowId }),
-                  onLogout: (hostId, engine) => post(
-                    'auth-logout:' + hostId + ':' + engine, 'auth/logout', { hostId, engine },
-                    (res) => res.result?.warning
-                      ? { kind: 'warn', key: 'auth.logoutWarning', params: { detail: res.result.warning } }
-                      : { key: 'auth.logoutDone' },
-                  ),
-                  onSaveEdit: (payload) => post(
-                    'save-host:' + host.id, 'hosts/save', payload,
-                    (res) => ({ key: res?.deferredRestart ? 'settings.savedDeferred' : 'settings.saved' }),
-                  ),
-                  onDelete: (hostId) => post('delete-host:' + hostId, 'hosts/delete', { hostId, force: true }, 'host.removed'),
-                  onMigrateRemoteAuth: (hostId) => post(
-                    'migrate-remote-auth:' + hostId, 'hosts/migrate-remote-auth', { hostId, copyExisting: true }, 'host.upgraded',
-                  ),
+                  onLogout: (hostId, engine) => {
+                    invalidateClientQuota(hostId, engine);
+                    return post(
+                      'auth-logout:' + hostId + ':' + engine, 'auth/logout', { hostId, engine },
+                      (res) => res.result?.warning
+                        ? { kind: 'warn', key: 'auth.logoutWarning', params: { detail: res.result.warning } }
+                        : { key: 'auth.logoutDone' },
+                    );
+                  },
+                  onSaveEdit: (payload) => {
+                    invalidateClientQuota(host.id);
+                    return post(
+                      'save-host:' + host.id, 'hosts/save', payload,
+                      (res) => ({ key: res?.deferredRestart ? 'settings.savedDeferred' : 'settings.saved' }),
+                    );
+                  },
+                  onDelete: (hostId) => {
+                    invalidateClientQuota(hostId);
+                    return post('delete-host:' + hostId, 'hosts/delete', { hostId, force: true }, 'host.removed');
+                  },
+                  onMigrateRemoteAuth: (hostId) => {
+                    invalidateClientQuota(hostId);
+                    return post(
+                      'migrate-remote-auth:' + hostId, 'hosts/migrate-remote-auth', { hostId, copyExisting: true }, 'host.upgraded',
+                    );
+                  },
                   onAddMount: (payload) => post('mount-add', 'mounts/add', payload, 'mounts.added'),
                   onReattachMount: (mountId) => post('mount-reattach:' + mountId, 'mounts/reattach', { mountId }, 'mounts.reattached'),
                   onRemoveMount: (mountId) => post(
@@ -4974,7 +5516,10 @@ window.__ModuleLoader__.load({
                   children: [
                     state.storage && jsx(LocalStorageSettings, {
                       storage: state.storage, busy,
-                      save: (patch) => post('save-storage', 'settings', patch, 'settings.saved'),
+                      save: (patch) => {
+                        invalidateClientQuota('local');
+                        return post('save-storage', 'settings', patch, 'settings.saved');
+                      },
                     }),
                     jsxs('div', {
                       className: 'dab-list-item',

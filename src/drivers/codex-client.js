@@ -344,6 +344,11 @@ export class CodexAppServerClient {
     return this.request('account/read', {}, 20000);
   }
 
+  async readRateLimits() {
+    await this.ensureStarted();
+    return this.request('account/rateLimits/read', {}, 20000);
+  }
+
   async startLogin(params) {
     await this.ensureStarted();
     return this.request('account/login/start', params, 30000);

@@ -1970,6 +1970,8 @@ export class SubagentBridge {
       this.sessionRouteOverrides.set(childId, routeOverrideEntry);
     }
 
+    const shouldWait = args.wait === true;
+    const delivery = shouldWait ? 'caller' : 'parent';
     const maxDepth = Math.max(1, Number(subagentsSvc.resolveMaxDepth?.() ?? 1));
     let activation;
     try {
@@ -1983,7 +1985,7 @@ export class SubagentBridge {
         ...(agentPreset ? { agentPreset } : {}),
         agentOptions,
         maxDepth,
-        delivery: 'caller',
+        delivery,
         signal: ac.signal,
       });
     } catch (err) {
@@ -2009,6 +2011,7 @@ export class SubagentBridge {
       parentSessionId: String(parent.id || parentSessionId),
       name: activation.name || cleanName || actualChildId,
       label,
+      delivery,
       target,
       preset: agentPreset || '',
       provider: agentOptions.provider,
@@ -2028,6 +2031,9 @@ export class SubagentBridge {
       startedAtMs: Date.now(),
       finishedAt: null,
       durationMs: 0,
+      resultCollectedByCaller: false,
+      timeoutWakeupArmed: false,
+      activeWaiters: 0,
       activation,
       abortController: ac,
     };
@@ -2057,7 +2063,6 @@ export class SubagentBridge {
 
     this.activations.set(record.childId, record);
 
-    const shouldWait = args.wait !== false;
     const routeSummary = {
       hostId: record.hostId,
       hostLabel: record.hostLabel,
@@ -2069,6 +2074,8 @@ export class SubagentBridge {
       return {
         ok: true,
         status: 'running',
+        delivery: 'parent',
+        autoNotify: true,
         childId: record.childId,
         name: record.name,
         label: record.label,
@@ -2076,13 +2083,14 @@ export class SubagentBridge {
         provider: record.provider,
         model: record.model,
         ...routeSummary,
-        message: '已在 DSH 原生子智能体目录与任务树中启动该子对话（用户可在对话页头或右侧「任务管理」实时点击查看），完成后请调用 dsh_wait_subagent 获取结果。',
+        message:
+          'Started child conversation in DSH Tasks & Subagent directory. When it finishes, DSH will automatically deliver the result and wake this conversation. Do NOT poll with dsh_wait_subagent; continue other work or end your turn now to wait for completion.',
       };
     }
 
     const timeoutSec = Number(args.timeout_seconds);
     const timeoutMs = Number.isFinite(timeoutSec) && timeoutSec > 0
-      ? Math.min(MAX_WAIT_TIMEOUT_MS, Math.max(15000, Math.round(timeoutSec * 1000)))
+      ? Math.min(MAX_WAIT_TIMEOUT_MS, Math.max(50, Math.round(timeoutSec * 1000)))
       : DEFAULT_WAIT_TIMEOUT_MS;
     const remainingMs = Math.max(0, requestStartedAt + timeoutMs - Date.now());
 
@@ -2099,11 +2107,14 @@ export class SubagentBridge {
     if (waitTimer) clearTimeout(waitTimer);
 
     if (settled.timedOut) {
+      this._armTimeoutWakeup(record);
       return {
         ok: true,
         status: 'running',
         stillRunning: true,
         timedOutWaiting: true,
+        delivery: record.delivery,
+        autoNotify: true,
         childId: record.childId,
         name: record.name,
         label: record.label,
@@ -2111,14 +2122,16 @@ export class SubagentBridge {
         provider: record.provider,
         model: record.model,
         ...routeSummary,
-        message: `等待超过 ${Math.round(timeoutMs / 1000)} 秒，子对话仍在后台运行，可稍后调用 dsh_wait_subagent 继续等待。`,
+        message: `Sync wait window (${Math.round(timeoutMs / 1000)}s) elapsed while the child is still running in the background. DSH will automatically deliver its result and wake this conversation once it finishes; do NOT poll with dsh_wait_subagent—continue other work or end your turn.`,
       };
     }
 
+    record.resultCollectedByCaller = true;
     return {
       ok: record.stopReason === 'completed',
       status: record.status,
       stopReason: record.stopReason,
+      delivery: record.delivery,
       childId: record.childId,
       name: record.name,
       label: record.label,
@@ -2130,6 +2143,53 @@ export class SubagentBridge {
       output: record.output || '（子对话未返回文本输出）',
       ...(record.diagnostic ? { diagnostic: record.diagnostic } : {}),
     };
+  }
+
+  /**
+   * Fallback automatic wakeup for `wait=true` (`delivery: 'caller'`) children
+   * whose sync wait window timed out: delivers one `subagent-settled` notice to
+   * the parent once settled unless the caller already collected the result via
+   * `dsh_wait_subagent`. Never fires for `delivery: 'parent'` (owned by DSH) or
+   * `/btw` children.
+   */
+  _armTimeoutWakeup(record) {
+    if (!record || record.timeoutWakeupArmed || record.delivery === 'parent') return;
+    if (this.isBtwChild(record.childId)) return;
+    record.timeoutWakeupArmed = true;
+    void record.settledPromise.then((rec) => {
+      if (this._disposed || rec.resultCollectedByCaller || (rec.activeWaiters || 0) > 0 || this.isBtwChild(rec.childId)) return;
+      const parent = this.ctx?.agents?.get?.(rec.parentSessionId);
+      if (!parent) return;
+      const stopReason = rec.stopReason || (rec.status === 'completed' ? 'completed' : 'error');
+      const statusText = stopReason === 'completed' ? 'completed' : (stopReason || rec.status || 'finished');
+      const body = rec.output
+        || (rec.diagnostic ? `Error: ${rec.diagnostic}` : '(Subagent finished with no text output)');
+      const text = `Subagent "${rec.name || rec.label || rec.childId}" (${rec.label || rec.target}) ${statusText}:\n\n${body}`;
+      const summary = `${rec.name || rec.label || rec.childId}: ${String(rec.output || rec.diagnostic || statusText).replace(/\s+/g, ' ').trim()}`.slice(0, 160);
+      const msg = {
+        id: crypto.randomUUID(),
+        role: 'user',
+        content: [{ type: 'text', text }],
+        source: {
+          kind: 'subagent-settled',
+          form: 'notice',
+          stopReason,
+          summary,
+          senderSessionId: rec.childId,
+        },
+      };
+      try {
+        if (parent.status === 'idle' && typeof parent.followup === 'function') {
+          parent.followup(msg);
+        } else if (typeof parent.steer === 'function') {
+          parent.steer(msg);
+        } else if (typeof parent.followup === 'function') {
+          parent.followup(msg);
+        }
+      } catch (err) {
+        this.logger?.warn?.(`[dsh-agent-bridge] timeout fallback wakeup failed for ${rec.childId}:`, err);
+      }
+    });
   }
 
   async waitSubagents(parentSessionId, args = {}) {
@@ -2148,34 +2208,61 @@ export class SubagentBridge {
 
     const timeoutSec = Number(args.timeout_seconds);
     const timeoutMs = Number.isFinite(timeoutSec) && timeoutSec > 0
-      ? Math.min(MAX_WAIT_TIMEOUT_MS, Math.max(10000, Math.round(timeoutSec * 1000)))
+      ? Math.min(MAX_WAIT_TIMEOUT_MS, Math.max(50, Math.round(timeoutSec * 1000)))
       : DEFAULT_WAIT_TIMEOUT_MS;
 
-    const deadline = Date.now() + timeoutMs;
-    const results = [];
-
-    for (const cid of ids) {
+    const entries = ids.map((cid) => {
       const rec = this.activations.get(cid);
-      if (!rec || rec.parentSessionId !== pid) {
+      return rec && rec.parentSessionId === pid ? { cid, rec } : { cid, rec: null };
+    });
+
+    // Wait concurrently across all still-running children under one shared deadline
+    // so a slow first child never blocks collecting faster concurrent siblings.
+    const runningRecords = entries
+      .map((e) => e.rec)
+      .filter((rec) => rec && rec.status === 'running');
+    for (const rec of runningRecords) {
+      rec.activeWaiters = (rec.activeWaiters || 0) + 1;
+    }
+    try {
+      if (runningRecords.length > 0 && timeoutMs > 0) {
+        let timer = null;
+        await Promise.race([
+          Promise.allSettled(runningRecords.map((rec) => rec.settledPromise)),
+          new Promise((resolve) => {
+            timer = setTimeout(resolve, timeoutMs);
+            timer.unref?.();
+          }),
+        ]);
+        if (timer) clearTimeout(timer);
+      }
+      for (const { rec } of entries) {
+        if (rec && rec.status !== 'running') {
+          rec.resultCollectedByCaller = true;
+        }
+      }
+    } finally {
+      for (const rec of runningRecords) {
+        rec.activeWaiters = Math.max(0, (rec.activeWaiters || 1) - 1);
+      }
+    }
+
+    const results = [];
+    for (const { cid, rec } of entries) {
+      if (!rec) {
         results.push({ childId: cid, ok: false, error: '未找到属于当前会话的子对话' });
         continue;
       }
-      const remaining = Math.max(0, deadline - Date.now());
-      if (rec.status === 'running' && remaining > 0) {
-        let t = null;
-        await Promise.race([
-          rec.settledPromise,
-          new Promise((resolve) => {
-            t = setTimeout(resolve, remaining);
-            t.unref?.();
-          }),
-        ]);
-        if (t) clearTimeout(t);
+      if (rec.status !== 'running') {
+        rec.resultCollectedByCaller = true;
+      } else if (rec.delivery !== 'parent') {
+        this._armTimeoutWakeup(rec);
       }
       results.push({
         childId: rec.childId,
         name: rec.name,
         label: rec.label,
+        delivery: rec.delivery || 'caller',
         target: rec.target,
         provider: rec.provider,
         model: rec.model,
@@ -2198,7 +2285,8 @@ export class SubagentBridge {
       stillRunning,
       ...(stillRunning
         ? {
-            message: `本次等待窗口（≤${Math.round(timeoutMs / 1000)}s）结束，仍有子对话在后台运行；请再次调用 dsh_wait_subagent 继续等待。`,
+            autoNotify: true,
+            message: `Wait window (≤${Math.round(timeoutMs / 1000)}s) ended with child conversation(s) still running in the background. DSH will automatically wake this conversation when they finish; do NOT poll dsh_wait_subagent in a loop—end your turn if no other work remains.`,
           }
         : {}),
       results,
@@ -2235,6 +2323,11 @@ export class SubagentBridge {
       }
     }
 
+    const isBtw = this.isBtwChild(childId);
+    if (rec && !isBtw && rec.status === 'running' && rec.delivery !== 'parent') {
+      this._armTimeoutWakeup(rec);
+    }
+
     const ac = new AbortController();
     const messageId = await subagentsSvc.sendMessage(
       parent,
@@ -2242,11 +2335,15 @@ export class SubagentBridge {
       [{ type: 'text', text: message }],
       { signal: ac.signal }
     );
+    const autoNotify = !isBtw;
     return {
       ok: true,
       childId,
       messageId: messageId || null,
-      message: '已向该 DSH 子对话发送追问，子对话将在后台继续执行（用户也可在对话页头子智能体目录直接查看进度）。',
+      autoNotify,
+      message: autoNotify
+        ? 'Follow-up message delivered to the child conversation in the background. DSH will automatically notify this conversation when the child finishes; do not poll with dsh_wait_subagent.'
+        : 'Follow-up message delivered to the side-question (/btw) child conversation; its result is not auto-delivered to the main conversation.',
     };
   }
 

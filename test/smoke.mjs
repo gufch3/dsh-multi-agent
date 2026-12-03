@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import childProcess, { execFileSync } from 'node:child_process';
 import { once } from 'node:events';
-import { syncBuiltinESMExports } from 'node:module';
+import { createRequire, syncBuiltinESMExports } from 'node:module';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -58,6 +58,16 @@ import {
   buildRemoteLoopbackReplayArgs,
 } from '../src/auth-manager.js';
 import { MountManager } from '../src/mount-manager.js';
+import {
+  QuotaManager,
+  normalizeCodexRateLimits,
+  mergeCodexRateLimitUpdate,
+  normalizeAntigravityQuota,
+  parseAntigravityTokenFile,
+  resolveHostProxyConfig,
+  shouldBypassProxy,
+  httpsPostJson,
+} from '../src/quota-manager.js';
 import {
   parseDshCliArgs,
   detectHostRestartCapability,
@@ -1658,8 +1668,9 @@ try {
 
     assert.deepEqual(registeredProviders, ['antigravity', 'codex']);
     assert.ok(registeredAdapter);
-    assert.equal(registeredRoutes.size, 26);
+    assert.equal(registeredRoutes.size, 27);
     assert.ok(registeredRoutes.has('/api/agent-bridge/files/read'));
+    assert.ok(registeredRoutes.has('/api/agent-bridge/hosts/quota'));
     assert.ok(registeredRoutes.has('/api/agent-bridge/state'));
     assert.ok(registeredRoutes.has('/api/agent-bridge/runtime/reclaim'));
     assert.ok(registeredRoutes.has('/api/agent-bridge/runtime/restart'));
@@ -2684,20 +2695,20 @@ try {
       assert.equal(targetsJson.targets.find((t) => t.target === 'codex')?.available, true);
       assert.equal(targetsJson.targets.find((t) => t.target === 'dsh')?.available, true);
 
-      // Call dsh_spawn_subagent -> Codex
+      // Call dsh_spawn_subagent -> Codex (explicit sync wait=true)
       const cxRes = await rpc(5, 'tools/call', {
         name: 'dsh_spawn_subagent',
-        arguments: { target: 'codex', prompt: 'verify script', name: 'codex-helper', label: 'Run verification' },
+        arguments: { target: 'codex', prompt: 'verify script', name: 'codex-helper', label: 'Run verification', wait: true },
       });
       const cxJson = JSON.parse(cxRes.result.content[0].text);
       assert.equal(cxJson.ok, true);
       assert.equal(cxJson.output, 'CHILD_DONE:codex:gpt-6.2-sol:external-agent');
       assert.equal(bridge.isManagedChild(cxJson.childId), true);
 
-      // Call dsh_spawn_subagent -> DSH native DeepSeek
+      // Call dsh_spawn_subagent -> DSH native DeepSeek (explicit sync wait=true)
       const dsRes = await rpc(6, 'tools/call', {
         name: 'dsh_spawn_subagent',
-        arguments: { target: 'dsh', model: 'deepseek-reasoner', prompt: 'summarize paper' },
+        arguments: { target: 'dsh', model: 'deepseek-reasoner', prompt: 'summarize paper', wait: true },
       });
       const dsJson = JSON.parse(dsRes.result.content[0].text);
       assert.equal(dsJson.ok, true);
@@ -2706,7 +2717,7 @@ try {
       // Call dsh_spawn_subagent -> Antigravity (regression for P0-1 baseModel vs baseModelId)
       const agRes = await rpc(7, 'tools/call', {
         name: 'dsh_spawn_subagent',
-        arguments: { target: 'antigravity', model: 'claude-opus-5-5', reasoning_effort: 'high', prompt: 'independent review' },
+        arguments: { target: 'antigravity', model: 'claude-opus-5-5', reasoning_effort: 'high', prompt: 'independent review', wait: true },
       });
       const agJson = JSON.parse(agRes.result.content[0].text);
       assert.equal(agJson.ok, true);
@@ -9128,6 +9139,740 @@ try {
     const fGeneric = await drainFinish();
     assert.equal(fGeneric?.reason?.kind, 'error');
     assert.equal(fGeneric?.reason?.failure?.code, 'TRANSPORT');
+  });
+
+
+  await test('Zero-polling subagents: default async parent delivery, timeout fallback without double delivery, concurrent waitSubagents, and /btw isolation', async () => {
+    const dataDir = path.join(tmpRoot, 'zero-polling-subagents');
+    const store = new BridgeStore({ dataDir });
+    const hostRunner = new HostRunner();
+    const authManager = new AuthManager({ store, hostRunner });
+    const mountManager = new MountManager({ store, hostRunner });
+
+    const parentFollowups = [];
+    const parentSteers = [];
+    const parentAgent = {
+      id: 'parent-zp-1',
+      status: 'idle',
+      session: { id: 'parent-zp-1', header: { cwd: tmpRoot }, messages: () => [] },
+      followup(msg) { parentFollowups.push(msg); },
+      steer(msg) { parentSteers.push(msg); },
+    };
+
+    const activationsStarted = [];
+    const deferredByLabel = new Map();
+    const makeDeferred = () => {
+      let resolve;
+      const promise = new Promise((r) => { resolve = r; });
+      return { promise, resolve };
+    };
+
+    const mockCtx = {
+      agents: new Map([[parentAgent.id, parentAgent]]),
+      subagents: {
+        getProvider: (p) => (p === 'spawn' ? { name: 'spawn' } : null),
+        resolveMaxDepth: () => 2,
+        async startActivation(spec) {
+          activationsStarted.push(spec);
+          const d = makeDeferred();
+          deferredByLabel.set(spec.label, d);
+          return {
+            childId: spec.childId,
+            name: spec.name || spec.childId,
+            result: d.promise,
+          };
+        },
+      },
+      get(key) { return this[key]; },
+    };
+
+    const codex = new CodexDriver({ ctx: mockCtx, store, hostRunner, authManager, mountManager });
+    const ag = new AntigravityDriver({ ctx: mockCtx, store, hostRunner, authManager, mountManager });
+    const bridge = new SubagentBridge({
+      ctx: mockCtx,
+      store,
+      authManager,
+      mountManager,
+      antigravity: ag,
+      codex,
+    });
+    authManager.isAuthorizedForRun = () => true;
+
+    try {
+      // 1. Default spawn (wait omitted) -> delivery: 'parent', immediate non-blocking return, anti-polling message
+      const asyncRes = await bridge.spawnSubagent(parentAgent.id, {
+        target: 'codex',
+        label: 'async-child',
+        name: 'worker-async',
+        prompt: 'long running analysis',
+      });
+      assert.equal(asyncRes.ok, true);
+      assert.equal(asyncRes.status, 'running');
+      assert.equal(asyncRes.delivery, 'parent');
+      assert.equal(asyncRes.autoNotify, true);
+      assert.match(asyncRes.message, /Do NOT poll/i);
+      assert.equal(activationsStarted.at(-1)?.delivery, 'parent');
+      // Settling a parent-delivered child must NOT fire bridge fallback wakeup (DSH owns it -> zero double delivery)
+      deferredByLabel.get('[Codex] async-child').resolve({ stopReason: 'completed', output: [{ type: 'text', text: 'ASYNC_DONE' }] });
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(parentFollowups.length, 0);
+      assert.equal(parentSteers.length, 0);
+
+      // 2. Explicit wait=true that finishes within timeout -> delivery: 'caller', sync output, zero wakeup
+      const syncPromise = bridge.spawnSubagent(parentAgent.id, {
+        target: 'codex',
+        label: 'sync-fast',
+        prompt: 'quick check',
+        wait: true,
+        timeout_seconds: 2,
+      });
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(activationsStarted.at(-1)?.delivery, 'caller');
+      deferredByLabel.get('[Codex] sync-fast').resolve({ stopReason: 'completed', output: [{ type: 'text', text: 'FAST_SYNC_OK' }] });
+      const syncRes = await syncPromise;
+      assert.equal(syncRes.ok, true);
+      assert.equal(syncRes.delivery, 'caller');
+      assert.equal(syncRes.output, 'FAST_SYNC_OK');
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(parentFollowups.length, 0);
+
+      // 3. Explicit wait=true that times out -> returns autoNotify:true and fires ONE fallback followup when settled
+      const timedOutRes = await bridge.spawnSubagent(parentAgent.id, {
+        target: 'codex',
+        label: 'sync-slow',
+        prompt: 'slow build',
+        wait: true,
+        timeout_seconds: 0.06,
+      });
+      assert.equal(timedOutRes.ok, true);
+      assert.equal(timedOutRes.timedOutWaiting, true);
+      assert.equal(timedOutRes.autoNotify, true);
+      assert.match(timedOutRes.message, /do NOT poll/i);
+
+      // Parent is idle -> followup fires once with source.kind = 'subagent-settled'
+      deferredByLabel.get('[Codex] sync-slow').resolve({ stopReason: 'completed', output: [{ type: 'text', text: 'LATE_DONE' }] });
+      await new Promise((r) => setTimeout(r, 25));
+      assert.equal(parentFollowups.length, 1);
+      assert.equal(parentFollowups[0].source?.kind, 'subagent-settled');
+      assert.equal(parentFollowups[0].source?.senderSessionId, timedOutRes.childId);
+      assert.match(parentFollowups[0].content?.[0]?.text || '', /LATE_DONE/);
+
+      // 4. Busy parent during timeout fallback routes via steer()
+      parentAgent.status = 'running';
+      const timedOutSteerRes = await bridge.spawnSubagent(parentAgent.id, {
+        target: 'codex',
+        label: 'sync-slow-steer',
+        prompt: 'slow build 2',
+        wait: true,
+        timeout_seconds: 0.06,
+      });
+      deferredByLabel.get('[Codex] sync-slow-steer').resolve({ stopReason: 'completed', output: [{ type: 'text', text: 'STEER_DONE' }] });
+      await new Promise((r) => setTimeout(r, 25));
+      assert.equal(parentSteers.length, 1);
+      assert.equal(parentSteers[0].source?.kind, 'subagent-settled');
+      assert.match(parentSteers[0].content?.[0]?.text || '', /STEER_DONE/);
+      parentAgent.status = 'idle';
+
+      // 5. Concurrent waitSubagents: slow first child must NOT block collecting fast second child within shared window,
+      // and collecting fast child suppresses its fallback wakeup
+      const slowChild = await bridge.spawnSubagent(parentAgent.id, {
+        target: 'codex',
+        label: 'conc-slow',
+        prompt: 'slow',
+        wait: true,
+        timeout_seconds: 0.05,
+      });
+      const fastChild = await bridge.spawnSubagent(parentAgent.id, {
+        target: 'codex',
+        label: 'conc-fast',
+        prompt: 'fast',
+        wait: true,
+        timeout_seconds: 0.05,
+      });
+      const followupsBeforeWait = parentFollowups.length;
+      const waitPromise = bridge.waitSubagents(parentAgent.id, {
+        child_ids: [slowChild.childId, fastChild.childId],
+        timeout_seconds: 0.12,
+      });
+      setTimeout(() => {
+        deferredByLabel.get('[Codex] conc-fast').resolve({ stopReason: 'completed', output: [{ type: 'text', text: 'CONC_FAST_RESULT' }] });
+      }, 25);
+      const waitOut = await waitPromise;
+      assert.equal(waitOut.ok, true);
+      assert.equal(waitOut.stillRunning, true);
+      assert.equal(waitOut.autoNotify, true);
+      assert.equal(waitOut.results[0].childId, slowChild.childId);
+      assert.equal(waitOut.results[0].status, 'running');
+      assert.equal(waitOut.results[1].childId, fastChild.childId);
+      assert.equal(waitOut.results[1].status, 'completed');
+      assert.equal(waitOut.results[1].output, 'CONC_FAST_RESULT');
+      // Only slowChild should fire fallback when it later finishes; fastChild was already collected!
+      deferredByLabel.get('[Codex] conc-slow').resolve({ stopReason: 'completed', output: [{ type: 'text', text: 'CONC_SLOW_RESULT' }] });
+      await new Promise((r) => setTimeout(r, 25));
+      assert.equal(parentFollowups.length, followupsBeforeWait + 1);
+      assert.equal(parentFollowups.at(-1)?.source?.senderSessionId, slowChild.childId);
+
+      // 6. /btw stays delivery: 'caller' and suppressed by installParentBtwSettlementGuard
+      const btwRes = await bridge.spawnBtwNode(parentAgent.id, {
+        question: 'quick side question',
+        target: 'codex',
+        explicitTarget: true,
+      });
+      assert.equal(activationsStarted.at(-1)?.delivery, 'caller');
+      const countBeforeBtw = parentFollowups.length;
+      parentAgent.followup({
+        content: [{ type: 'text', text: 'should be blocked' }],
+        source: { kind: 'subagent-settled', senderSessionId: btwRes.childId },
+      });
+      assert.equal(parentFollowups.length, countBeforeBtw);
+    } finally {
+      await bridge.dispose();
+      await authManager.dispose();
+    }
+  });
+
+  await test('QuotaManager: Codex/Antigravity normalization, sparse push merge, token refresh retry, SSH fallback, cache/stale, and /hosts/quota route', async () => {
+    // 1. Codex normalization + sparse notification merge
+    const cxNorm = normalizeCodexRateLimits({
+      ordinaryUsageAllowed: true,
+      rateLimits: {
+        limitId: 'codex',
+        planType: 'plus',
+        primary: { usedPercent: 0, windowDurationMins: 300, resetsAt: 1796281162 },
+        secondary: { usedPercent: 35, windowDurationMins: 10080, resetsAt: 1796818859 },
+        credits: { hasCredits: false, unlimited: false, balance: '0' },
+      },
+      rateLimitsByLimitId: {
+        codex: {
+          limitId: 'codex',
+          planType: 'plus',
+          primary: { usedPercent: 0, windowDurationMins: 300, resetsAt: 1796281162 },
+          secondary: { usedPercent: 35, windowDurationMins: 10080, resetsAt: 1796818859 },
+          credits: { hasCredits: false, unlimited: false, balance: '0' },
+        },
+      },
+      rateLimitResetCredits: { availableCount: 2 },
+    });
+    assert.equal(cxNorm.status, 'ok');
+    assert.equal(cxNorm.plan, 'Plus');
+    assert.equal(cxNorm.groups.length, 1);
+    assert.equal(cxNorm.groups[0].windows[0].windowKind, '5h');
+    assert.equal(cxNorm.groups[0].windows[0].remainingPercent, 100);
+    assert.equal(cxNorm.groups[0].windows[0].resetAt, null); // 0% used omits rolling default reset
+    assert.equal(cxNorm.groups[0].windows[1].windowKind, 'weekly');
+    assert.equal(cxNorm.groups[0].windows[1].remainingPercent, 65);
+    assert.ok(cxNorm.groups[0].windows[1].resetAt);
+    assert.equal(cxNorm.credits?.resetCreditsAvailable, 2);
+
+    const cxMerged = mergeCodexRateLimitUpdate(cxNorm, {
+      rateLimits: {
+        limitId: 'codex',
+        primary: { usedPercent: 18, windowDurationMins: 300, resetsAt: 1796281162 },
+        secondary: { usedPercent: 40, windowDurationMins: 10080, resetsAt: 1796818859 },
+      },
+    });
+    assert.equal(cxMerged.plan, 'Plus');
+    assert.equal(cxMerged.credits?.resetCreditsAvailable, 2);
+    assert.equal(cxMerged.groups[0].windows[0].remainingPercent, 82);
+    assert.ok(cxMerged.groups[0].windows[0].resetAt);
+
+    // 2. Antigravity normalization (dual groups, 5h sorted before weekly, untouched omits reset, fallback fetchAvailableModels)
+    const agNorm = normalizeAntigravityQuota({
+      loadCodeAssist: { paidTier: { name: 'Google AI Ultra' } },
+      summary: {
+        groups: [
+          {
+            displayName: 'Claude and GPT models',
+            buckets: [
+              { bucketId: '3p-weekly', window: 'weekly', remainingFraction: 0.14, resetTime: '2026-12-03T02:45:44Z' },
+              { bucketId: '3p-5h', window: '5h', remainingFraction: 1, resetTime: '2026-12-03T07:00:00Z' },
+            ],
+          },
+          {
+            displayName: 'Gemini Models',
+            buckets: [
+              { bucketId: 'gemini-weekly', window: 'weekly', remainingFraction: 0.91, resetTime: '2026-12-08T06:30:25Z' },
+              { bucketId: 'gemini-5h', window: '5h', remainingFraction: 0.96, resetTime: '2026-12-03T06:57:12Z' },
+            ],
+          },
+        ],
+      },
+    });
+    assert.equal(agNorm.status, 'ok');
+    assert.equal(agNorm.plan, 'Google AI Ultra');
+    assert.deepEqual(agNorm.groups.map((g) => g.id), ['gemini', 'thirdParty']);
+    assert.deepEqual(agNorm.groups[0].windows.map((w) => w.windowKind), ['5h', 'weekly']);
+    assert.equal(agNorm.groups[0].windows[0].remainingPercent, 96);
+    assert.equal(agNorm.groups[1].windows[0].remainingPercent, 100);
+    assert.equal(agNorm.groups[1].windows[0].resetAt, null);
+    assert.equal(agNorm.groups[1].windows[1].remainingPercent, 14);
+
+    // Fallback when Gemini group missing from summary
+    const agFallback = normalizeAntigravityQuota({
+      summary: {
+        groups: [
+          { displayName: 'Claude and GPT models', buckets: [{ bucketId: '3p-5h', window: '5h', remainingFraction: 0.8 }] },
+        ],
+      },
+      availableModels: {
+        models: {
+          'gemini-4-neon-high': { quotaInfo: { remainingFraction: 0.72, resetTime: '2026-12-03T06:57:12Z' } },
+          'gemini-internal-test': { isInternal: true, quotaInfo: { remainingFraction: 0.01 } },
+        },
+      },
+    });
+    assert.deepEqual(agFallback.groups.map((g) => g.id), ['gemini', 'thirdParty']);
+    assert.equal(agFallback.groups[0].windows[0].remainingPercent, 72);
+
+    // 3. Token parser, proxy bypass & SSRF allowlist
+    const parsedTok = parseAntigravityTokenFile(
+      JSON.stringify({ token: { access_token: 'tok-xyz', expiry: '2026-12-03T03:00:00Z' } }),
+      Date.parse('2026-12-03T02:00:00Z')
+    );
+    assert.equal(parsedTok?.accessToken, 'tok-xyz');
+    assert.equal(parsedTok?.isExpired, false);
+    const expiredTok = parseAntigravityTokenFile(
+      JSON.stringify({ token: { access_token: 'tok-old', expiry: '2026-12-03T02:00:30Z' } }),
+      Date.parse('2026-12-03T02:00:00Z')
+    );
+    assert.equal(expiredTok?.isExpired, true);
+    assert.equal(shouldBypassProxy('daily-cloudcode-pa.googleapis.com', 'localhost,.googleapis.com'), true);
+    assert.equal(shouldBypassProxy('daily-cloudcode-pa.googleapis.com', 'localhost,127.0.0.1'), false);
+    assert.equal(resolveHostProxyConfig({ HTTPS_PROXY: 'http://127.0.0.1:7890' }, {}).proxyUrl, 'http://127.0.0.1:7890');
+    await assert.rejects(() => httpsPostJson('https://example.com/v1', {}), /disallowed quota endpoint/i);
+
+    // 4. QuotaManager local 401 token refresh retry + cache + stale fallback + SSH retry
+    const dataDir = path.join(tmpRoot, 'quota-mgr-test');
+    const store = new BridgeStore({ dataDir });
+    const localHost = store.getLocalHost();
+    const agAuthDir = store.getAuthDirForHost(localHost, 'antigravity');
+    const tokFile = path.join(agAuthDir, 'antigravity-acp', 'antigravity-oauth-token');
+    fs.mkdirSync(path.dirname(tokFile), { recursive: true });
+    fs.writeFileSync(tokFile, JSON.stringify({
+      token: { access_token: 'stale-tok', expiry: new Date(Date.now() + 3600_000).toISOString() },
+    }));
+
+    let refreshTokenCalls = 0;
+    let httpCalls = 0;
+    let failHttp = false;
+    const qm = new QuotaManager({
+      store,
+      authManager: { isAuthorizedForRun: () => true },
+      antigravity: {
+        async refreshHostToken() {
+          refreshTokenCalls += 1;
+          fs.writeFileSync(tokFile, JSON.stringify({
+            token: { access_token: 'fresh-tok', expiry: new Date(Date.now() + 3600_000).toISOString() },
+          }));
+          return true;
+        },
+      },
+      codex: {
+        async readHostRateLimits() {
+          return {
+            rateLimits: {
+              limitId: 'codex',
+              planType: 'pro',
+              primary: { usedPercent: 10, windowDurationMins: 300, resetsAt: 1796281162 },
+              secondary: { usedPercent: 25, windowDurationMins: 10080, resetsAt: 1796818859 },
+            },
+          };
+        },
+      },
+      hostRunner: {
+        _remoteCount: 0,
+        async fetchRemoteAntigravityQuota() {
+          this._remoteCount += 1;
+          if (this._remoteCount === 1) return { ok: false, needsRefresh: true };
+          return {
+            ok: true,
+            loadCodeAssist: { paidTier: { name: 'Google AI Pro' } },
+            summary: {
+              groups: [{ displayName: 'Gemini Models', buckets: [{ bucketId: 'gemini-5h', window: '5h', remainingFraction: 0.88 }] }],
+            },
+          };
+        },
+      },
+      httpPost: async (url, _body, headers) => {
+        httpCalls += 1;
+        if (failHttp) throw new Error('network down');
+        if (headers.authorization === 'Bearer stale-tok') return { status: 401, json: null, text: '' };
+        if (url.endsWith(':loadCodeAssist')) {
+          return { status: 200, json: { cloudaicompanionProject: 'proj-1', paidTier: { name: 'Google AI Ultra' } }, text: '' };
+        }
+        return {
+          status: 200,
+          json: {
+            groups: [
+              { displayName: 'Gemini Models', buckets: [{ bucketId: 'gemini-5h', window: '5h', remainingFraction: 0.92, resetTime: '2026-12-03T06:00:00Z' }] },
+            ],
+          },
+          text: '',
+        };
+      },
+      logger: { info() {}, warn() {}, error() {} },
+    });
+
+    // Local 401 triggers refreshHostToken once and succeeds on retry
+    const agSnap = await qm.refreshHostEngine(localHost, 'antigravity', { force: true });
+    assert.equal(refreshTokenCalls, 1);
+    assert.equal(agSnap.status, 'ok');
+    assert.equal(agSnap.plan, 'Google AI Ultra');
+    assert.equal(agSnap.groups[0].windows[0].remainingPercent, 92);
+
+    // Cache hit avoids redundant HTTP calls
+    const callsBeforeCache = httpCalls;
+    const cachedAg = await qm.refreshHostEngine(localHost, 'antigravity', { force: false });
+    assert.equal(httpCalls, callsBeforeCache);
+    assert.equal(cachedAg.groups[0].windows[0].remainingPercent, 92);
+
+    // Forced refresh error keeps prior snapshot with stale: true
+    failHttp = true;
+    const staleAg = await qm.refreshHostEngine(localHost, 'antigravity', { force: true });
+    assert.equal(staleAg.status, 'ok');
+    assert.equal(staleAg.stale, true);
+    assert.match(staleAg.error, /network down/);
+    failHttp = false;
+
+    // SSH host needsRefresh triggers refreshHostToken and succeeds
+    const sshHost = store.upsertHost({ type: 'ssh', name: 'C617', sshTarget: 'c617' });
+    const sshSnap = await qm.refreshHostEngine(sshHost, 'antigravity', { force: true });
+    assert.equal(sshSnap.status, 'ok');
+    assert.equal(sshSnap.plan, 'Google AI Pro');
+    assert.equal(sshSnap.groups[0].windows[0].remainingPercent, 88);
+
+    // Codex push notification updates cached snapshot
+    const cxSnap = await qm.refreshHostEngine(localHost, 'codex', { force: true });
+    assert.equal(cxSnap.plan, 'Pro');
+    assert.equal(cxSnap.groups[0].windows[0].remainingPercent, 90);
+    qm.ingestCodexNotification(localHost.id, {
+      rateLimits: { limitId: 'codex', primary: { usedPercent: 45, windowDurationMins: 300, resetsAt: 1796281162 } },
+    });
+    assert.equal(qm.getCached(localHost.id, 'codex').groups[0].windows[0].remainingPercent, 55);
+
+    qm.clearHost(localHost.id, 'codex');
+    assert.equal(qm.getCached(localHost.id, 'codex'), null);
+    qm.dispose();
+
+    // 5. Route contract test under strict Cordis Proxy + http://dsh.internal origin checks
+    const routeDataDir = path.join(tmpRoot, 'quota-route-test');
+    const routes = new Map();
+    const disposers = [];
+    const strictCtx = new Proxy({
+      llm: { registerAdapter: () => () => {} },
+      agents: new Map(),
+      agentPresets: { register: () => () => {} },
+      connection: {
+        fetch: {
+          register(spec) {
+            routes.set(spec.path, spec.fetch);
+            return () => routes.delete(spec.path);
+          },
+        },
+      },
+      logger: { info() {}, warn() {}, error() {} },
+      get(key) { return Object.hasOwn(this, key) ? this[key] : undefined; },
+      inject(deps, cb) { if (deps.every((d) => Object.hasOwn(this, d))) cb(strictCtx); },
+      effect(fn) { const d = fn(); if (typeof d === 'function') disposers.push(d); return () => {}; },
+      on() { return () => {}; },
+      emit() {},
+    }, {
+      get(target, prop) {
+        if (typeof prop === 'string' && !(prop in target)) {
+          throw new Error(`cannot get property "${prop}" without inject`);
+        }
+        return target[prop];
+      },
+    });
+    applyPlugin(strictCtx, { dataDir: routeDataDir });
+    const quotaFetch = routes.get('/api/agent-bridge/hosts/quota');
+    assert.ok(quotaFetch);
+
+    // Cross-origin rejected (403)
+    const crossRes = await quotaFetch(new Request('http://dsh.internal/api/agent-bridge/hosts/quota', {
+      method: 'POST',
+      headers: { host: '127.0.0.1:3080', origin: 'https://evil.example', 'content-type': 'application/json' },
+      body: JSON.stringify({ hostId: 'local' }),
+    }));
+    assert.equal(crossRes.status, 403);
+
+    // Invalid engine rejected (400)
+    const badEngRes = await quotaFetch(new Request('http://dsh.internal/api/agent-bridge/hosts/quota', {
+      method: 'POST',
+      headers: { host: '127.0.0.1:3080', origin: 'http://127.0.0.1:3080', 'content-type': 'application/json' },
+      body: JSON.stringify({ hostId: 'local', engine: 'unknown' }),
+    }));
+    assert.equal(badEngRes.status, 400);
+
+    // Same-origin valid request returns 200 with quotas and state.hosts[0].quotas
+    const okRes = await quotaFetch(new Request('http://dsh.internal/api/agent-bridge/hosts/quota', {
+      method: 'POST',
+      headers: { host: '127.0.0.1:3080', origin: 'http://127.0.0.1:3080', 'content-type': 'application/json' },
+      body: JSON.stringify({ hostId: 'local' }),
+    }));
+    assert.equal(okRes.status, 200);
+    const okJson = await okRes.json();
+    assert.equal(okJson.ok, true);
+    assert.equal(okJson.hostId, 'local');
+    assert.ok(okJson.state?.hosts?.[0]?.quotas);
+    for (const d of disposers) await d();
+  });
+
+  await test('HostCard quota UI & i18n: renders Codex/Antigravity progressbars, low-quota levels, error retry, and zh/en key parity', async () => {
+    const req = createRequire(import.meta.url);
+    const i18nMod = req(path.join(REPO_ROOT, 'src', 'client', 'modules', 'i18n.cjs'));
+    const zhQuotaKeys = Object.keys(i18nMod.ZH_DICT).filter((k) => k.startsWith('quota.')).sort();
+    const enQuotaKeys = Object.keys(i18nMod.EN_DICT).filter((k) => k.startsWith('quota.')).sort();
+    assert.ok(zhQuotaKeys.length >= 18);
+    assert.deepEqual(zhQuotaKeys, enQuotaKeys);
+
+    const Module = req('node:module');
+    const hostsPath = req.resolve(path.join(REPO_ROOT, 'src', 'client', 'modules', 'hosts-ui.cjs'));
+    const savedHosts = req.cache[hostsPath];
+    const origLoad = Module._load;
+    const renderTree = (node) => {
+      if (node === null || node === undefined || typeof node === 'boolean') return null;
+      if (Array.isArray(node)) return node.map(renderTree);
+      if (typeof node !== 'object') return node;
+      if (typeof node.type === 'function') return renderTree(node.type(node.props || {}));
+      const { children, ...rest } = node.props || {};
+      return { type: node.type, props: rest, children: renderTree(children) };
+    };
+    const findAll = (tree, pred, acc = []) => {
+      if (!tree || typeof tree !== 'object') return acc;
+      if (Array.isArray(tree)) {
+        for (const item of tree) findAll(item, pred, acc);
+        return acc;
+      }
+      if (pred(tree)) acc.push(tree);
+      findAll(tree.children, pred, acc);
+      return acc;
+    };
+    const stubPrim = new Proxy({}, { get: (_t, prop) => (props) => ({ type: String(prop), props }) });
+    const stubReact = {
+      useState: (init) => [typeof init === 'function' ? init() : init, () => {}],
+      useMemo: (fn) => fn(),
+      useEffect: () => {},
+      useCallback: (fn) => fn,
+      useRef: (v) => ({ current: v }),
+    };
+    const stubJsx = {
+      jsx: (type, props) => ({ type, props: props || {} }),
+      jsxs: (type, props) => ({ type, props: props || {} }),
+    };
+    Module._load = function (spec, parent, isMain) {
+      if (spec === 'react') return stubReact;
+      if (spec === 'react/jsx-runtime') return stubJsx;
+      if (spec === '@deepseek-ai/dsh-client-ui-primitives') return stubPrim;
+      return origLoad.apply(this, arguments);
+    };
+    try {
+      delete req.cache[hostsPath];
+      const { HostCard } = req(hostsPath);
+      const tree = renderTree({
+        type: HostCard,
+        props: {
+          host: {
+            id: 'local',
+            type: 'local',
+            name: 'Local',
+            platform: 'win32/x64',
+            auth: {
+              antigravity: { loggedIn: true, account: 'dev@example.com' },
+              codex: { loggedIn: true, account: 'dev@example.com' },
+            },
+            lastProbes: { antigravity: { ok: true }, codex: { ok: true } },
+            quotas: {
+              antigravity: {
+                engine: 'antigravity',
+                status: 'ok',
+                plan: 'Google AI Ultra',
+                groups: [
+                  { id: 'gemini', labelKey: 'quota.group.gemini', label: 'Gemini', windows: [{ id: 'gemini-5h', windowKind: '5h', remainingPercent: 96, usedPercent: 4, resetAt: '2099-01-01T00:00:00Z' }] },
+                  { id: 'thirdParty', labelKey: 'quota.group.thirdParty', label: 'Claude / GPT', windows: [{ id: '3p-weekly', windowKind: 'weekly', remainingPercent: 8, usedPercent: 92, resetAt: '2099-01-01T00:00:00Z' }] },
+                ],
+              },
+              codex: {
+                engine: 'codex',
+                status: 'error',
+                plan: '',
+                groups: [],
+                error: 'network down',
+              },
+            },
+          },
+          mounts: [],
+          enginesEnabled: { antigravity: { enabled: true }, codex: { enabled: true } },
+          busyKey: '',
+          quotaLoading: new Set(),
+          onRefreshQuota: () => {},
+        },
+      });
+      assert.equal(findAll(tree, (n) => typeof n.props?.['data-host-quota'] === 'string').length, 2);
+      assert.equal(findAll(tree, (n) => n.props?.role === 'progressbar').length, 2);
+      assert.equal(findAll(tree, (n) => n.props?.className === 'dab-quota-fill' && n.props?.['data-level'] === 'low').length, 1);
+      assert.equal(findAll(tree, (n) => n.props?.['data-quota-status'] === 'error').length, 1);
+      assert.equal(findAll(tree, (n) => typeof n.props?.['data-quota-refresh'] === 'string').length, 2);
+
+      // Logged-in engine with quota=null still exposes an idle refresh trigger
+      const idleTree = renderTree({
+        type: HostCard,
+        props: {
+          host: {
+            id: 'ssh-1',
+            type: 'ssh',
+            name: 'Remote',
+            sshTarget: 'user@example',
+            platform: 'linux/x64',
+            auth: { antigravity: { loggedIn: true }, codex: { loggedIn: false } },
+            lastProbes: { antigravity: { ok: true } },
+            quotas: { antigravity: null, codex: null },
+          },
+          mounts: [],
+          enginesEnabled: { antigravity: { enabled: true }, codex: { enabled: true } },
+          busyKey: '',
+          quotaLoading: new Map(),
+          onRefreshQuota: () => {},
+        },
+      });
+      assert.equal(findAll(idleTree, (n) => n.props?.['data-quota-status'] === 'idle').length, 1);
+      assert.equal(findAll(idleTree, (n) => n.props?.['data-quota-refresh'] === 'ssh-1:antigravity').length, 1);
+    } finally {
+      Module._load = origLoad;
+      delete req.cache[hostsPath];
+      if (savedHosts) req.cache[hostsPath] = savedHosts;
+    }
+  });
+
+  await test('QuotaManager: clearHost epoch invalidation, auth-before-TTL, port & proxy URIError guards', async () => {
+    const qmMod = await import('../src/quota-manager.js');
+    const { QuotaManager, httpsPostJson } = qmMod;
+
+    // 1) Non-443 port blocked; invalid % in proxy password fails cleanly instead of leaking timer
+    await assert.rejects(
+      () => httpsPostJson('https://daily-cloudcode-pa.googleapis.com:8443/v1internal:loadCodeAssist', {}),
+      /Blocked disallowed quota endpoint/
+    );
+    await assert.rejects(
+      () => httpsPostJson('https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist', {}, {}, {
+        proxyUrl: 'http://user:p%ZZ@127.0.0.1:1',
+        timeoutMs: 1200,
+      }),
+      /Proxy connection failed|timed out/i
+    );
+
+    // 2) Slow in-flight fetch invalidated by clearHost cannot resurrect cache or block new force fetch
+    let releaseFirst;
+    const firstGate = new Promise((r) => { releaseFirst = r; });
+    let callCount = 0;
+    let authorized = true;
+    const qm = new QuotaManager({
+      store: { getEngineConfig: () => ({ enabled: true }) },
+      authManager: { isAuthorizedForRun: () => authorized },
+      codex: {
+        readHostRateLimits: async () => {
+          callCount += 1;
+          const idx = callCount;
+          if (idx === 1) await firstGate;
+          return {
+            rateLimits: {
+              planType: idx === 1 ? 'old_plan' : 'new_plan',
+              primary: { usedPercent: idx === 1 ? 90 : 10, windowDurationMins: 300, resetsAt: 4102444800 },
+            },
+          };
+        },
+      },
+      ttlMs: 120_000,
+    });
+    const localHost = { id: 'local', type: 'local' };
+    const pOld = qm.refreshHostEngine(localHost, 'codex', { force: true });
+    // Simulate account switch / logout clearing host before pOld finishes
+    qm.clearHost('local', 'codex');
+    const pNew = qm.refreshHostEngine(localHost, 'codex', { force: true });
+    const newSnap = await pNew;
+    assert.equal(newSnap.plan, 'new_plan');
+    assert.equal(callCount, 2, 'must not coalesce onto cleared pre-switch inFlight promise');
+    releaseFirst();
+    await pOld;
+    assert.equal(qm.getCached('local', 'codex')?.plan, 'new_plan', 'stale pOld must not overwrite cache');
+
+    // 3) Auth check runs before TTL cache hit
+    authorized = false;
+    const revoked = await qm.refreshHostEngine(localHost, 'codex', { force: false });
+    assert.equal(revoked.status, 'unauthenticated');
+    assert.equal(qm.getCached('local', 'codex'), null);
+    qm.dispose();
+  });
+
+  await test('SubagentBridge: sendSubagentMessage arms wakeup on running caller child & distinguishes /btw', async () => {
+    const bridgeDir = path.join(tmpRoot, 'send-msg-wakeup-test');
+    fs.mkdirSync(bridgeDir, { recursive: true });
+    const store = new BridgeStore(bridgeDir);
+    let resolveChild;
+    const followups = [];
+    const parentAgent = {
+      id: 'parent-msg-1',
+      status: 'idle',
+      session: { header: { cwd: bridgeDir } },
+      followup: (m) => followups.push(m),
+      steer: (m) => followups.push(m),
+    };
+    const agents = new Map([['parent-msg-1', parentAgent]]);
+    const fakeCtx = {
+      agents,
+      get: (name) => {
+        if (name === 'subagents') {
+          return {
+            startActivation: async () => ({
+              childId: 'child-caller-1',
+              name: 'worker',
+              result: new Promise((r) => { resolveChild = r; }),
+              dispose: () => {},
+            }),
+            sendMessage: async () => 'msg-1',
+          };
+        }
+        return null;
+      },
+    };
+    const bridge = new SubagentBridge({
+      ctx: fakeCtx,
+      store,
+      hostRunner: {},
+      authManager: { isAuthorizedForRun: () => true },
+      antigravity: {},
+      codex: {},
+      logger: { info() {}, warn() {}, error() {} },
+    });
+    const rec = {
+      childId: 'child-caller-1',
+      parentSessionId: 'parent-msg-1',
+      name: 'worker',
+      label: 'Codex',
+      target: 'codex',
+      delivery: 'caller',
+      status: 'running',
+      stopReason: null,
+      output: 'done after follow-up',
+      settledPromise: new Promise((r) => {
+        resolveChild = () => {
+          rec.status = 'completed';
+          rec.stopReason = 'completed';
+          r(rec);
+        };
+      }),
+    };
+    bridge.activations.set('child-caller-1', rec);
+    const sendRes = await bridge.sendSubagentMessage('parent-msg-1', { child_id: 'child-caller-1', message: 'check one more file' });
+    assert.equal(sendRes.ok, true);
+    assert.equal(sendRes.autoNotify, true);
+    assert.equal(rec.timeoutWakeupArmed, true);
+    resolveChild();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(followups.length, 1);
+    assert.equal(followups[0].source.kind, 'subagent-settled');
+    assert.equal(followups[0].source.stopReason, 'completed');
+    assert.ok(typeof followups[0].source.summary === 'string' && followups[0].source.summary.length > 0);
   });
 
   console.log(`\nAll ${passed} smoke tests passed!`);

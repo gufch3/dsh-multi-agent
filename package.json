@@ -1,7 +1,7 @@
 {
   "name": "@gufch3/dsh-multi-agent",
   "version": "0.1.2",
-  "description": "Run Antigravity and Codex inside DeepSeek Harness with SSH remote workspaces, cross-engine subagents, and read-only /btw threads.",
+  "description": "Run Antigravity (Gemini/Claude/GPT) and OpenAI Codex inside DeepSeek Harness with live local/SSH quotas, event-driven cross-engine subagents, SSH workspaces, native diff review, and read-only /btw threads.",
   "author": {
     "name": "gufch3",
     "url": "https://github.com/gufch3"
@@ -70,9 +70,15 @@
     "acp",
     "antigravity",
     "codex",
+    "gemini",
+    "openai",
+    "quota",
+    "rate-limits",
     "ssh",
     "subagents",
-    "remote-workspace"
+    "remote-workspace",
+    "diff-review",
+    "btw"
   ],
   "license": "MIT"
 }

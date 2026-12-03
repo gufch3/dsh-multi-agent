@@ -2,14 +2,16 @@
 
 const React = require('react');
 const jsx = require('react/jsx-runtime');
-const { useState, useMemo } = React;
+const { useState, useMemo, useEffect } = React;
 const {
   Button,
   Checkbox,
   IconCheckCircleOutlineRegular,
   IconCloseCircleFillRegular,
+  IconRefreshOutlineRegular,
   Input,
   Tag,
+  Tooltip,
 } = require('@deepseek-ai/dsh-client-ui-primitives');
 const { copyToClipboard, splitProxyAndExtraEnv, mergeProxyAndExtraEnv } = require('./api.cjs');
 const { classifyOsPlatform, OsIcon } = require('./icons.cjs');
@@ -619,7 +621,215 @@ function AuthFlow({ flow, id, host, busy, onSubmitLogin, onCancelLogin, onNotify
   });
 }
 
-function HostEngine({ id, host, busyKey, onTest, onStartLogin, onSubmitLogin, onCancelLogin, onLogout, onNotify }) {
+function formatQuotaDuration(ms, t) {
+  if (!Number.isFinite(ms) || ms <= 0) return '';
+  const totalMins = Math.floor(ms / 60000);
+  if (totalMins < 1) return t('quota.durationLessMin');
+  const days = Math.floor(totalMins / 1440);
+  const hours = Math.floor((totalMins % 1440) / 60);
+  const mins = totalMins % 60;
+  if (days > 0) {
+    return hours > 0
+      ? t('quota.durationDaysHours', { days, hours })
+      : t('quota.durationDays', { days });
+  }
+  if (hours > 0) {
+    return mins > 0
+      ? t('quota.durationHoursMins', { hours, mins })
+      : t('quota.durationHours', { hours });
+  }
+  return t('quota.durationMins', { mins });
+}
+
+function formatExactResetTime(iso, locale) {
+  if (!iso) return '';
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return '';
+  try {
+    return new Intl.DateTimeFormat(locale || undefined, {
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+    }).format(new Date(ms));
+  } catch {
+    return iso;
+  }
+}
+
+function quotaLevel(remainingPercent) {
+  const n = Number(remainingPercent);
+  if (!Number.isFinite(n)) return 'ok';
+  if (n <= 10) return 'low';
+  if (n <= 30) return 'warn';
+  return 'ok';
+}
+
+function HostEngineQuota({ hostId, engineId, quota, loading, busy, onRefreshQuota }) {
+  const { t, locale } = useBridgeI18n();
+  const refreshBtn = h(Tooltip, {
+    label: t('quota.refresh'),
+    side: 'top',
+    delayMs: 250,
+    portal: true,
+    disabled: busy || loading,
+    children: h(Button, {
+      type: 'button',
+      size: 'sm',
+      variant: 'ghost',
+      className: 'dab-quota-refresh-btn',
+      disabled: busy || loading,
+      'aria-label': t('quota.refresh'),
+      'data-quota-refresh': hostId + ':' + engineId,
+      onClick: () => onRefreshQuota?.(hostId, engineId, { force: true }),
+      children: h(IconRefreshOutlineRegular, { size: 13 }),
+    }),
+  });
+
+  if (loading && (!quota || quota.status !== 'ok')) {
+    return hs('div', {
+      className: 'dab-quota-status',
+      'data-host-quota-loading': hostId + ':' + engineId,
+      children: [h('span', { children: t('quota.loading') })],
+    });
+  }
+  if (quota?.status === 'unauthenticated') return null;
+  if (!quota) {
+    return hs('div', {
+      className: 'dab-quota-status',
+      'data-host-quota': hostId + ':' + engineId,
+      'data-quota-status': 'idle',
+      children: [
+        h('span', { children: t('quota.refresh') }),
+        refreshBtn,
+      ],
+    });
+  }
+
+  if (quota.status !== 'ok' || !Array.isArray(quota.groups) || quota.groups.length === 0) {
+    const label = quota.status === 'error' ? t('quota.failed') : t('quota.unavailable');
+    return hs('div', {
+      className: 'dab-quota-status',
+      'data-host-quota': hostId + ':' + engineId,
+      'data-quota-status': quota.status || 'unavailable',
+      children: [
+        h('span', { title: quota.error || undefined, children: label }),
+        refreshBtn,
+      ],
+    });
+  }
+
+  const showGroupLabels = quota.groups.length > 1 || quota.groups.some((g) => g.id !== 'codex');
+  const resetCredits = Number(quota.credits?.resetCreditsAvailable || 0);
+  const creditsBalance = quota.credits?.hasCredits && !quota.credits?.unlimited && quota.credits?.balance && quota.credits.balance !== '0'
+    ? quota.credits.balance
+    : '';
+  const nowMs = Date.now();
+
+  return hs('div', {
+    className: 'dab-quota-box',
+    'data-host-quota': hostId + ':' + engineId,
+    'data-quota-status': 'ok',
+    children: [
+      hs('div', {
+        className: 'dab-quota-head',
+        children: [
+          hs('div', {
+            className: 'dab-quota-meta',
+            children: [
+              quota.plan && h(Tag, { tone: 'neutral', children: quota.plan }),
+              quota.credits?.unlimited && h(Tag, { tone: 'success', children: t('quota.creditsUnlimited') }),
+              creditsBalance && h(Tag, { tone: 'neutral', children: t('quota.creditsBalance', { balance: creditsBalance }) }),
+              resetCredits > 0 && h(Tooltip, {
+                label: t('quota.resetCreditsTitle', { count: resetCredits }),
+                side: 'top',
+                delayMs: 200,
+                portal: true,
+                children: h('span', {
+                  children: h(Tag, { tone: 'success', children: t('quota.resetCredits', { count: resetCredits }) }),
+                }),
+              }),
+              quota.stale && h(Tooltip, {
+                label: quota.error || t('quota.failed'),
+                side: 'top',
+                delayMs: 200,
+                portal: true,
+                children: h('span', {
+                  children: h(Tag, { tone: 'warning', children: t('quota.stale') }),
+                }),
+              }),
+            ],
+          }),
+          refreshBtn,
+        ],
+      }),
+      h('div', {
+        className: 'dab-quota-groups',
+        children: quota.groups.map((group) => {
+          const groupTitle = group.labelKey ? t(group.labelKey) : (group.label || group.id);
+          return hs('div', {
+            className: 'dab-quota-group',
+            'data-quota-group': group.id,
+            children: [
+              showGroupLabels && h('div', { className: 'dab-quota-group-label', children: groupTitle }),
+              h('div', {
+                className: 'dab-quota-grid',
+                children: (group.windows || []).map((win) => {
+                  const rawRem = Number(win.remainingPercent);
+                  const rem = Number.isFinite(rawRem) ? Math.max(0, Math.min(100, Math.round(rawRem))) : 0;
+                  const rawUsed = Number(win.usedPercent);
+                  const used = Number.isFinite(rawUsed) ? Math.max(0, Math.min(100, Math.round(rawUsed))) : (100 - rem);
+                  const level = quotaLevel(rem);
+                  const winLabel = t('quota.window.' + (win.windowKind || 'custom'));
+                  const resetMs = win.resetAt ? Date.parse(win.resetAt) : NaN;
+                  const deltaMs = Number.isFinite(resetMs) ? (resetMs - nowMs) : NaN;
+                  const resetText = Number.isFinite(deltaMs)
+                    ? (deltaMs <= 0 ? t('quota.resetSoon') : t('quota.resetIn', { time: formatQuotaDuration(deltaMs, t) }))
+                    : '';
+                  const exactReset = win.resetAt ? formatExactResetTime(win.resetAt, locale) : '';
+                  const itemTooltip = [
+                    t('quota.usedTooltip', { used, remaining: rem }),
+                    exactReset ? t('quota.resetAtTooltip', { time: exactReset }) : '',
+                  ].filter(Boolean).join(' · ');
+                  return hs('div', {
+                    className: 'dab-quota-item',
+                    'data-quota-window': win.id,
+                    title: itemTooltip,
+                    children: [
+                      hs('div', {
+                        className: 'dab-quota-item-top',
+                        children: [
+                          h('span', { className: 'dab-quota-window-label', children: winLabel }),
+                          h('span', { className: 'dab-quota-pct', 'data-level': level, children: t('quota.remaining', { percent: rem }) }),
+                        ],
+                      }),
+                      h('div', {
+                        className: 'dab-quota-track',
+                        role: 'progressbar',
+                        'aria-valuenow': rem,
+                        'aria-valuemin': 0,
+                        'aria-valuemax': 100,
+                        'aria-label': (showGroupLabels ? groupTitle + ' ' : '') + winLabel,
+                        children: h('div', {
+                          className: 'dab-quota-fill',
+                          'data-level': level,
+                          style: { width: rem + '%' },
+                        }),
+                      }),
+                      resetText && h('div', { className: 'dab-quota-reset', children: resetText }),
+                    ],
+                  }, win.id);
+                }),
+              }),
+            ],
+          }, group.id);
+        }),
+      }),
+    ],
+  });
+}
+
+function HostEngine({ id, host, busyKey, quotaLoading, onRefreshQuota, onTest, onStartLogin, onSubmitLogin, onCancelLogin, onLogout, onNotify }) {
   const { t } = useBridgeI18n();
   const [showLogin, setShowLogin] = useState(false);
   const [confirmLogout, setConfirmLogout] = useState(false);
@@ -737,13 +947,21 @@ function HostEngine({ id, host, busyKey, onTest, onStartLogin, onSubmitLogin, on
         ],
       }),
       flow && h(AuthFlow, { flow, id, host, busy, onSubmitLogin, onCancelLogin, onNotify }, flow.flowId),
+      auth.loggedIn && !flow && h(HostEngineQuota, {
+        hostId: host.id,
+        engineId: id,
+        quota: host.quotas?.[id] || null,
+        loading: Boolean(quotaLoading?.has?.(host.id + ':' + id)),
+        busy,
+        onRefreshQuota,
+      }),
     ],
   });
 }
 
 function HostCard({
-  host, mounts, enginesEnabled, busyKey, onSaveEdit, onDelete, onMigrateRemoteAuth,
-  onAddMount, onReattachMount, onRemoveMount, ...engineActions
+  host, mounts, enginesEnabled, busyKey, quotaLoading, onRefreshQuota, onExpandHost,
+  onSaveEdit, onDelete, onMigrateRemoteAuth, onAddMount, onReattachMount, onRemoveMount, ...engineActions
 }) {
   const { t } = useBridgeI18n();
   const [expanded, setExpanded] = useState(null);
@@ -760,6 +978,12 @@ function HostCard({
   const open = !ssh || (expanded ?? !healthy);
   const busy = Boolean(busyKey);
   const name = !ssh && host.name === 'Local' ? t('common.local') : host.name;
+  const agLoggedIn = Boolean(host.auth?.antigravity?.loggedIn);
+  const codexLoggedIn = Boolean(host.auth?.codex?.loggedIn);
+
+  useEffect(() => {
+    if (open) onExpandHost?.(host.id);
+  }, [open, host.id, agLoggedIn, codexLoggedIn, onExpandHost]);
 
   if (editing) {
     return h(HostEditorForm, {
@@ -804,7 +1028,9 @@ function HostCard({
                 : hostButton(t('host.remove'), () => setConfirmDelete(true), { disabled: busy, tone: 'danger' })),
               ssh && hostButton(t(open ? 'common.collapse' : 'common.expand') + (open ? ' ▴' : ' ▾'), () => {
                 setConfirmDelete(false);
-                setExpanded(!open);
+                const nextOpen = !open;
+                setExpanded(nextOpen);
+                if (nextOpen) onExpandHost?.(host.id);
               }, { 'aria-expanded': open, disabled: busy }),
             ],
           }),
@@ -817,7 +1043,7 @@ function HostCard({
           hostButton(t('host.upgradeStorage'), () => onMigrateRemoteAuth(host.id), { disabled: busy, 'data-host-migrate-remote-auth': host.id }),
         ],
       }),
-      open && engines.map((id) => h(HostEngine, { id, host, busyKey, ...engineActions }, id)),
+      open && engines.map((id) => h(HostEngine, { id, host, busyKey, quotaLoading, onRefreshQuota, ...engineActions }, id)),
       open && ssh && h(HostMountsInline, {
         host, mounts, busyKey, onAddMount, onRemoveMount,
         onReattachMount: (id) => {

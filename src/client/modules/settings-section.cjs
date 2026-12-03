@@ -499,11 +499,14 @@ function ExternalAgentsSection({ variant = 'modal', onSidebarPreference }) {
   const [savedDeferred, setSavedDeferred] = useState(false);
   const [banner, setBanner] = useState(null);
   const [addingHost, setAddingHost] = useState(false);
+  const [quotaLoading, setQuotaLoading] = useState(() => new Map());
   const active = useRef(false);
   const reading = useRef(false);
   const requestId = useRef(0);
   const confirmed = useRef(null);
   const pendingCodexHosts = useRef(new Set());
+  const autoQuotaFetchedKeys = useRef(new Set());
+  const quotaSeq = useRef(new Map());
 
   const notify = useCallback((kind, key, params) => setBanner({ kind, message: { key, params } }), []);
   const notifyError = useCallback((err) => {
@@ -525,6 +528,120 @@ function ExternalAgentsSection({ variant = 'modal', onSidebarPreference }) {
     if (typeof visible?.ui?.showSidebarEntry === 'boolean') onSidebarPreference?.(visible.ui.showSidebarEntry);
   }, [notify, onSidebarPreference]);
 
+  const invalidateClientQuota = useCallback((hostId = '', engine = '') => {
+    const cleanHost = String(hostId || '').trim();
+    const cleanEngine = String(engine || '').trim();
+    const enginesToClear = cleanEngine ? [cleanEngine] : Object.keys(ENGINES);
+    if (cleanHost) {
+      for (const eng of enginesToClear) {
+        const key = cleanHost + ':' + eng;
+        quotaSeq.current.set(key, (quotaSeq.current.get(key) || 0) + 1);
+        autoQuotaFetchedKeys.current.delete(key);
+      }
+      return;
+    }
+    for (const key of [...quotaSeq.current.keys()]) {
+      quotaSeq.current.set(key, (quotaSeq.current.get(key) || 0) + 1);
+    }
+    autoQuotaFetchedKeys.current.clear();
+  }, []);
+
+  const refreshHostQuota = useCallback(async (hostId, engine = '', { force = false } = {}) => {
+    if (!active.current) return null;
+    const cleanHostId = String(hostId || '').trim();
+    if (!cleanHostId) return null;
+    const targetEngines = engine
+      ? [engine]
+      : Object.keys(ENGINES).filter((id) => {
+          const cur = confirmed.current;
+          const hostObj = cur?.hosts?.find((h) => h.id === cleanHostId);
+          return cur?.engines?.[id]?.enabled && hostObj?.auth?.[id]?.loggedIn;
+        });
+    if (targetEngines.length === 0) return null;
+    const keys = targetEngines.map((id) => cleanHostId + ':' + id);
+    const reqSeqs = new Map();
+    for (const k of keys) {
+      const nextSeq = (quotaSeq.current.get(k) || 0) + 1;
+      quotaSeq.current.set(k, nextSeq);
+      reqSeqs.set(k, nextSeq);
+    }
+    setQuotaLoading((prev) => {
+      const next = new Map(prev);
+      for (const k of keys) next.set(k, (next.get(k) || 0) + 1);
+      return next;
+    });
+    try {
+      const payload = { hostId: cleanHostId, force: Boolean(force) };
+      if (engine) payload.engine = engine;
+      const res = await apiCall('hosts/quota', payload);
+      if (active.current && res?.quotas && confirmed.current) {
+        const cur = confirmed.current;
+        let changed = false;
+        const nextHosts = (cur.hosts || []).map((hostObj) => {
+          if (hostObj.id !== cleanHostId) return hostObj;
+          const nextQuotas = { ...(hostObj.quotas || {}) };
+          for (const eng of targetEngines) {
+            const k = cleanHostId + ':' + eng;
+            if (quotaSeq.current.get(k) !== reqSeqs.get(k)) continue;
+            if (!cur.engines?.[eng]?.enabled || !hostObj.auth?.[eng]?.loggedIn) {
+              if (nextQuotas[eng] !== null && nextQuotas[eng] !== undefined) {
+                nextQuotas[eng] = null;
+                changed = true;
+              }
+              continue;
+            }
+            if (Object.hasOwn(res.quotas, eng)) {
+              nextQuotas[eng] = res.quotas[eng];
+              changed = true;
+            }
+          }
+          return changed ? { ...hostObj, quotas: nextQuotas } : hostObj;
+        });
+        if (changed) {
+          const nextConfirmed = { ...cur, hosts: nextHosts };
+          confirmed.current = nextConfirmed;
+          setState(optimisticState(nextConfirmed));
+        }
+      }
+      return res;
+    } catch {
+      return null;
+    } finally {
+      if (active.current) {
+        setQuotaLoading((prev) => {
+          const next = new Map(prev);
+          for (const k of keys) {
+            const count = (next.get(k) || 1) - 1;
+            if (count <= 0) next.delete(k);
+            else next.set(k, count);
+          }
+          return next;
+        });
+      }
+    }
+  }, []);
+
+  const triggerAutoQuotaIfNeeded = useCallback((stateObj, hostId) => {
+    const hostObj = stateObj?.hosts?.find((h) => h.id === hostId);
+    if (!hostObj) return;
+    const missing = Object.keys(ENGINES).filter((id) => {
+      const k = hostId + ':' + id;
+      return (
+        !autoQuotaFetchedKeys.current.has(k) &&
+        stateObj?.engines?.[id]?.enabled &&
+        hostObj.auth?.[id]?.loggedIn &&
+        !hostObj.quotas?.[id]
+      );
+    });
+    if (missing.length === 0) return;
+    for (const id of missing) autoQuotaFetchedKeys.current.add(hostId + ':' + id);
+    void refreshHostQuota(hostId, missing.length === 1 ? missing[0] : '', { force: false });
+  }, [refreshHostQuota]);
+
+  const handleExpandHost = useCallback((hid) => {
+    triggerAutoQuotaIfNeeded(confirmed.current, hid);
+  }, [triggerAutoQuotaIfNeeded]);
+
   const loadState = useCallback(async (silent = false, { refreshModels = false } = {}) => {
     if (settingsBusyKey || (silent && reading.current)) return;
     const id = ++requestId.current;
@@ -536,6 +653,9 @@ function ExternalAgentsSection({ variant = 'modal', onSidebarPreference }) {
       if (!isCurrent()) return;
       applyState(data.state);
       const local = data.state.hosts?.find((host) => host.id === 'local');
+      if (local) {
+        triggerAutoQuotaIfNeeded(data.state, local.id);
+      }
       if (triedLocalProbes || !local || local.lastProbe || Object.values(local.lastProbes || {}).some(Boolean)) return;
       const enabled = Object.keys(ENGINES).filter((engine) => data.state.engines?.[engine]?.enabled);
       if (!enabled.length) return;
@@ -552,7 +672,7 @@ function ExternalAgentsSection({ variant = 'modal', onSidebarPreference }) {
       if (requestId.current === id) reading.current = false;
       if (isCurrent()) setLoading(false);
     }
-  }, [applyState, notify]);
+  }, [applyState, notify, triggerAutoQuotaIfNeeded]);
 
   useEffect(() => {
     active.current = true;
@@ -679,7 +799,13 @@ function ExternalAgentsSection({ variant = 'modal', onSidebarPreference }) {
                       ? t(savedDeferred ? 'settings.savedDeferred' : 'settings.saved')
                       : '',
               }),
-              button(t('common.refresh'), () => loadState(false, { refreshModels: true }), { disabled: busy || loading }),
+              button(t('common.refresh'), async () => {
+                await loadState(false, { refreshModels: true });
+                if (!active.current) return;
+                const cur = confirmed.current;
+                const localHost = cur?.hosts?.find((h) => h.id === 'local');
+                if (localHost) void refreshHostQuota(localHost.id, '', { force: true });
+              }, { disabled: busy || loading }),
             ],
           }),
         ],
@@ -744,32 +870,52 @@ function ExternalAgentsSection({ variant = 'modal', onSidebarPreference }) {
             className: 'dab-muted', children: t('settings.noSshHosts'),
           }),
           ...hosts.map((host) => jsx(HostCard, {
-            host, busyKey, enginesEnabled: state.engines,
+            host, busyKey, quotaLoading, enginesEnabled: state.engines,
+            onRefreshQuota: refreshHostQuota,
+            onExpandHost: handleExpandHost,
             mounts: (state.mounts || []).filter((mount) => mount.hostId === host.id),
             onNotify: notify,
             onTest: (hostId, engine) => post('test:' + hostId + ':' + engine, 'hosts/test', { hostId, engine }),
-            onStartLogin: (hostId, engine, opts = {}) => post(
-              'auth-start:' + hostId + ':' + engine, 'auth/start', { hostId, engine, ...opts },
-              (res) => res.flow?.completed ? { key: 'auth.loggedIn' } : null,
-            ),
-            onSubmitLogin: (hostId, engine, flowId, codeOrUrl) => post(
-              'auth-submit:' + hostId + ':' + engine, 'auth/submit', { flowId, codeOrUrl }, 'auth.loggedIn',
-            ),
+            onStartLogin: (hostId, engine, opts = {}) => {
+              invalidateClientQuota(hostId, engine);
+              return post(
+                'auth-start:' + hostId + ':' + engine, 'auth/start', { hostId, engine, ...opts },
+                (res) => res.flow?.completed ? { key: 'auth.loggedIn' } : null,
+              );
+            },
+            onSubmitLogin: (hostId, engine, flowId, codeOrUrl) => {
+              invalidateClientQuota(hostId, engine);
+              return post(
+                'auth-submit:' + hostId + ':' + engine, 'auth/submit', { flowId, codeOrUrl }, 'auth.loggedIn',
+              );
+            },
             onCancelLogin: (hostId, engine, flowId) => post('auth-cancel:' + hostId + ':' + engine, 'auth/cancel', { hostId, engine, flowId }),
-            onLogout: (hostId, engine) => post(
-              'auth-logout:' + hostId + ':' + engine, 'auth/logout', { hostId, engine },
-              (res) => res.result?.warning
-                ? { kind: 'warn', key: 'auth.logoutWarning', params: { detail: res.result.warning } }
-                : { key: 'auth.logoutDone' },
-            ),
-            onSaveEdit: (payload) => post(
-              'save-host:' + host.id, 'hosts/save', payload,
-              (res) => ({ key: res?.deferredRestart ? 'settings.savedDeferred' : 'settings.saved' }),
-            ),
-            onDelete: (hostId) => post('delete-host:' + hostId, 'hosts/delete', { hostId, force: true }, 'host.removed'),
-            onMigrateRemoteAuth: (hostId) => post(
-              'migrate-remote-auth:' + hostId, 'hosts/migrate-remote-auth', { hostId, copyExisting: true }, 'host.upgraded',
-            ),
+            onLogout: (hostId, engine) => {
+              invalidateClientQuota(hostId, engine);
+              return post(
+                'auth-logout:' + hostId + ':' + engine, 'auth/logout', { hostId, engine },
+                (res) => res.result?.warning
+                  ? { kind: 'warn', key: 'auth.logoutWarning', params: { detail: res.result.warning } }
+                  : { key: 'auth.logoutDone' },
+              );
+            },
+            onSaveEdit: (payload) => {
+              invalidateClientQuota(host.id);
+              return post(
+                'save-host:' + host.id, 'hosts/save', payload,
+                (res) => ({ key: res?.deferredRestart ? 'settings.savedDeferred' : 'settings.saved' }),
+              );
+            },
+            onDelete: (hostId) => {
+              invalidateClientQuota(hostId);
+              return post('delete-host:' + hostId, 'hosts/delete', { hostId, force: true }, 'host.removed');
+            },
+            onMigrateRemoteAuth: (hostId) => {
+              invalidateClientQuota(hostId);
+              return post(
+                'migrate-remote-auth:' + hostId, 'hosts/migrate-remote-auth', { hostId, copyExisting: true }, 'host.upgraded',
+              );
+            },
             onAddMount: (payload) => post('mount-add', 'mounts/add', payload, 'mounts.added'),
             onReattachMount: (mountId) => post('mount-reattach:' + mountId, 'mounts/reattach', { mountId }, 'mounts.reattached'),
             onRemoveMount: (mountId) => post(
@@ -790,7 +936,10 @@ function ExternalAgentsSection({ variant = 'modal', onSidebarPreference }) {
             children: [
               state.storage && jsx(LocalStorageSettings, {
                 storage: state.storage, busy,
-                save: (patch) => post('save-storage', 'settings', patch, 'settings.saved'),
+                save: (patch) => {
+                  invalidateClientQuota('local');
+                  return post('save-storage', 'settings', patch, 'settings.saved');
+                },
               }),
               jsxs('div', {
                 className: 'dab-list-item',

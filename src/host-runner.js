@@ -483,7 +483,7 @@ export function killProcessTree(proc) {
   }
 }
 
-export function runCommandCapture(command, args, { env = process.env, timeoutMs = 15000, maxStdoutBytes = 32768 } = {}) {
+export function runCommandCapture(command, args, { env = process.env, timeoutMs = 15000, maxStdoutBytes = 32768, stdinText = null } = {}) {
   return new Promise((resolve) => {
     const chunks = [];
     let stdoutBytes = 0;
@@ -499,16 +499,23 @@ export function runCommandCapture(command, args, { env = process.env, timeoutMs 
       resolve({ stdout: Buffer.concat(chunks, stdoutBytes).toString('utf8'), stdoutOverflow, stderr, ...result });
     };
 
+    const hasStdin = typeof stdinText === 'string';
     let proc;
     try {
       proc = spawn(command, args, {
-        stdio: ['ignore', 'pipe', 'pipe'],
+        stdio: [hasStdin ? 'pipe' : 'ignore', 'pipe', 'pipe'],
         env,
         windowsHide: true,
       });
     } catch (err) {
       finish({ code: -1, stderr: err?.message || String(err), timedOut: false, spawnError: err });
       return;
+    }
+    if (hasStdin && proc.stdin) {
+      proc.stdin.on('error', () => {});
+      try {
+        proc.stdin.end(stdinText, 'utf8');
+      } catch {}
     }
 
     proc.stdout?.on('data', (d) => {
@@ -527,6 +534,7 @@ export function runCommandCapture(command, args, { env = process.env, timeoutMs 
           finish({ code: -1, stderr: `${stderr}\nCommand timed out after ${timeoutMs}ms`.trim(), timedOut: true });
         }, timeoutMs)
       : null;
+    timer?.unref?.();
 
     let spawnError;
     proc.once('error', (err) => { spawnError = err; });
@@ -785,6 +793,136 @@ head -c ${limit} <&3 | base64
     if (!Number.isSafeInteger(size) || bytes.length !== Math.min(size, limit)
       || bytes.toString('base64') !== encoded) throw new Error('Invalid remote preview response');
     return decodeFilePreview(bytes, size, maxBytes);
+  }
+
+  async fetchRemoteAntigravityQuota({ host, authDir, timeoutMs = 25000 }) {
+    if (host?.type !== 'ssh') throw new Error('SSH host required');
+    const cleanAuthDir = String(authDir || '').trim();
+    if (!cleanAuthDir || /[\0\r\n]/.test(cleanAuthDir)) {
+      throw new Error('Invalid remote auth directory');
+    }
+    const ALLOWED_REMOTE_QUOTA_ENV = new Set([
+      'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY',
+      'http_proxy', 'https_proxy', 'all_proxy', 'no_proxy',
+      'SSL_CERT_FILE', 'SSL_CERT_DIR',
+    ]);
+    const rawEnv = sanitizeEnvMap(host.env);
+    const safeEnv = {};
+    for (const [k, v] of Object.entries(rawEnv)) {
+      if (!ALLOWED_REMOTE_QUOTA_ENV.has(k)) continue;
+      if (typeof v !== 'string' || v.includes('\0')) continue;
+      safeEnv[k] = v;
+    }
+    const cfgJson = JSON.stringify({
+      authDir: cleanAuthDir,
+      appDataDir: APP_DATA_DIR_NAME,
+      env: safeEnv,
+    });
+    const pyScript = [
+      'import datetime, json, os, pathlib, sys, urllib.error, urllib.request',
+      `CFG = json.loads(${JSON.stringify(cfgJson)})`,
+      'for k, v in (CFG.get("env") or {}).items():',
+      '    os.environ[str(k)] = str(v)',
+      'auth_dir = os.path.expanduser(CFG["authDir"])',
+      'app_dir = CFG["appDataDir"]',
+      'tok = None',
+      'for fname in ("antigravity-oauth-token", "acp_token.json"):',
+      '    p = pathlib.Path(auth_dir) / app_dir / fname',
+      '    if not p.is_file(): continue',
+      '    try:',
+      '        raw = json.loads(p.read_text("utf-8"))',
+      '        t = raw.get("token") if isinstance(raw.get("token"), dict) else raw',
+      '        at = str(t.get("access_token") or t.get("accessToken") or "").strip()',
+      '        if at:',
+      '            tok = {"access_token": at, "expiry": str(t.get("expiry") or t.get("expires_at") or "")}',
+      '            break',
+      '    except Exception:',
+      '        pass',
+      'def emit(obj):',
+      '    sys.stdout.write("\\nDSH_QUOTA_V1 " + json.dumps(obj, ensure_ascii=False) + "\\n")',
+      '    sys.exit(0)',
+      'if not tok:',
+      '    emit({"ok": False, "unauthenticated": True})',
+      'exp = tok.get("expiry") or ""',
+      'if exp:',
+      '    try:',
+      '        dt = datetime.datetime.fromisoformat(exp.replace("Z", "+00:00"))',
+      '        if dt <= datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=60):',
+      '            emit({"ok": False, "needsRefresh": True})',
+      '    except Exception:',
+      '        pass',
+      'ua = "antigravity/hub/2.24.0"',
+      'ep = "https://daily-cloudcode-pa.googleapis.com"',
+      'class NoRedirect(urllib.request.HTTPRedirectHandler):',
+      '    def redirect_request(self, req, fp, code, msg, headers, newurl):',
+      '        return None',
+      'opener = urllib.request.build_opener(NoRedirect)',
+      'def post_json(path_str, body):',
+      '    req = urllib.request.Request(',
+      '        ep + path_str,',
+      '        data=json.dumps(body).encode("utf-8"),',
+      '        headers={"Authorization": "Bearer " + tok["access_token"], "Content-Type": "application/json", "User-Agent": ua},',
+      '        method="POST",',
+      '    )',
+      '    try:',
+      '        with opener.open(req, timeout=15) as resp:',
+      '            txt = resp.read(524288).decode("utf-8", "replace")',
+      '            return resp.status, (json.loads(txt) if txt.strip() else {})',
+      '    except urllib.error.HTTPError as e:',
+      '        return e.code, {}',
+      '    except Exception as e:',
+      '        return -1, {"error": str(e)[:180]}',
+      'st_lc, res_lc = post_json("/v1internal:loadCodeAssist", {"metadata": {"ideType": "ANTIGRAVITY"}})',
+      'if st_lc == 401:',
+      '    emit({"ok": False, "needsRefresh": True})',
+      'if st_lc == -1:',
+      '    emit({"ok": False, "error": str((res_lc or {}).get("error") or "Network error reaching Cloud Code API")})',
+      'proj = res_lc.get("cloudaicompanionProject") if isinstance(res_lc, dict) else None',
+      'tier = {}',
+      'if isinstance(res_lc, dict):',
+      '    if isinstance(res_lc.get("paidTier"), dict): tier["paidTier"] = {"name": res_lc["paidTier"].get("name", "")}',
+      '    if isinstance(res_lc.get("currentTier"), dict): tier["currentTier"] = {"name": res_lc["currentTier"].get("name", "")}',
+      'body = {"project": proj} if isinstance(proj, str) and proj else {}',
+      'st_q, res_q = post_json("/v1internal:retrieveUserQuotaSummary", body)',
+      'if st_q == 401:',
+      '    emit({"ok": False, "needsRefresh": True})',
+      'if st_q == -1:',
+      '    emit({"ok": False, "error": str((res_q or {}).get("error") or "Network error reaching Cloud Code API")})',
+      'if st_q < 200 or st_q >= 300:',
+      '    emit({"ok": False, "error": f"Cloud Code quota API returned HTTP {st_q}"})',
+      'avail = None',
+      'groups = res_q.get("groups") if isinstance(res_q, dict) else None',
+      'has_gem = isinstance(groups, list) and any("gemini" in str(g.get("displayName", "")).lower() or any("gemini" in str(b.get("bucketId", "")).lower() for b in (g.get("buckets") or [])) for g in groups if isinstance(g, dict))',
+      'if not has_gem:',
+      '    st_m, res_m = post_json("/v1internal:fetchAvailableModels", body)',
+      '    if 200 <= st_m < 300 and isinstance(res_m, dict) and isinstance(res_m.get("models"), dict):',
+      '        avail = {"models": {k: {"quotaInfo": v.get("quotaInfo"), "isInternal": v.get("isInternal")} for k, v in res_m["models"].items() if isinstance(v, dict) and k.lower().startswith("gemini-")}}',
+      'emit({"ok": True, "loadCodeAssist": tier, "summary": res_q, "availableModels": avail})',
+    ].join('\n') + '\n';
+
+    const remoteCmd = "if command -v python3 >/dev/null 2>&1; then exec python3 -; else printf '\\n%s\\n' 'DSH_QUOTA_V1 {\"ok\":false,\"error\":\"python3 not found on remote host\"}'; fi";
+    const result = await runCommandCapture(
+      'ssh',
+      [...buildSshBaseArgs(host), 'sh -c ' + shellQuote(remoteCmd)],
+      { timeoutMs, maxStdoutBytes: 600 * 1024, stdinText: pyScript }
+    );
+    if (result.stdoutOverflow) {
+      return { ok: false, error: 'Remote quota response exceeded size limit' };
+    }
+    const match = result.stdout.match(/(?:^|\r?\n)DSH_QUOTA_V1 (\{[^\r\n]*\})(?:\r?\n|$)/);
+    if (!match) {
+      return {
+        ok: false,
+        error: result.timedOut
+          ? 'Remote quota query timed out'
+          : (result.stderr?.trim()?.slice(0, 200) || `Invalid remote quota response (exit ${result.code})`),
+      };
+    }
+    try {
+      return JSON.parse(match[1]);
+    } catch {
+      return { ok: false, error: 'Failed to parse remote quota payload' };
+    }
   }
 
   buildAcpSpawnSpec(params) {

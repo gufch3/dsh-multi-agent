@@ -18,7 +18,7 @@ export const MCP_TOOLS = [
   {
     name: 'dsh_spawn_subagent',
     description:
-      "Spawn a visible DSH child conversation under this session (appears in DSH Tasks tree & Subagent directory). Optional `workspace`/`host`/`cwd` runs the child on another configured local/SSH host.",
+      "Spawn a DSH child conversation (optional workspace/host/cwd). Async by default (wait=false): auto-wakes on completion; do not poll, end turn to wait.",
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -40,15 +40,15 @@ export const MCP_TOOLS = [
         model: { type: 'string', description: 'Optional model ID override.' },
         reasoning_effort: { type: 'string', description: 'Optional effort (low/medium/high/xhigh).' },
         preset: { type: 'string', description: "Optional DSH preset ID when target='dsh'." },
-        wait: { type: 'boolean', description: 'Wait for completion (default true; false for parallel).' },
-        timeout_seconds: { type: 'number', description: 'Wait cap in seconds (default 90, max 120).' },
+        wait: { type: 'boolean', description: 'Sync wait (default false; async auto-wakes).' },
+        timeout_seconds: { type: 'number', description: 'Sync wait cap (s, default 90, max 120).' },
       },
       required: ['target', 'prompt'],
     },
   },
   {
     name: 'dsh_wait_subagent',
-    description: 'Wait for one or more DSH child subagents (started with wait=false) and collect outputs.',
+    description: 'Optional short wait/check; not needed for wait=false (auto-wakes). Do not poll.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -65,7 +65,7 @@ export const MCP_TOOLS = [
   },
   {
     name: 'dsh_send_subagent_message',
-    description: 'Send a follow-up message to an existing DSH child conversation under this session.',
+    description: 'Send a follow-up to an existing DSH child (async children auto-notify).',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
