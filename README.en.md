@@ -24,13 +24,13 @@ Run **Antigravity** (Gemini / Claude / GPT) and **OpenAI Codex** directly inside
 
 ## Screenshots
 
-| Settings & SSH Hosts | Unified Local / SSH Workspace Picker |
+| Settings, SSH Hosts & Live Dual-Engine Quotas | Unified Local / SSH Workspace Picker |
 | :---: | :---: |
-| ![Settings & SSH Hosts](./assets/screenshot-settings.png) | ![Unified Local / SSH Workspace Picker](./assets/screenshot-directory.png) |
+| ![Settings, SSH Hosts & Live Dual-Engine Quotas](./assets/screenshot-settings.png) | ![Unified Local / SSH Workspace Picker](./assets/screenshot-directory.png) |
 
-| Native Approval Card, Tool Trajectory & `/btw` Side Thread |
-| :---: |
-| ![Native Approval Card, Tool Trajectory & /btw Side Thread](./assets/screenshot-approval-btw.png) |
+| Native Changed-Files Card & Right-Sidebar Diff Review | Event-Driven Cross-Engine Subagents & `/btw` Side Thread |
+| :---: | :---: |
+| ![Native Changed-Files Card & Right-Sidebar Diff Review](./assets/screenshot-diff-review.png) | ![Event-Driven Cross-Engine Subagents & /btw Side Thread](./assets/screenshot-subagent-btw.png) |
 
 ## Installation
 

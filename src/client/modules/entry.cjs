@@ -291,17 +291,6 @@ function apply(ctx) {
     );
   });
 
-  ctx.slots.inject('conversation.chat.node', () =>
-    ctx.slots.register(
-      {
-        name: 'conversation.chat.node',
-        key: EXT_TOOL_NODE_KIND,
-        inject: () => ({ fileLinks }),
-      },
-      ExternalToolNodeView
-    )
-  );
-
   // Render external agent permission approvals via DSH's native `conversation.approval.card`
   // (same official pattern used by `@deepseek-ai/dsh-cua`) instead of generic `QuestionFlow`.
   ctx.slots.inject('conversation.composer', () =>
@@ -431,6 +420,17 @@ function apply(ctx) {
       if (!pendingSidebarOpens.has(cancel)) unsubscribe?.();
     } catch {}
   };
+
+  ctx.slots.inject('conversation.chat.node', () =>
+    ctx.slots.register(
+      {
+        name: 'conversation.chat.node',
+        key: EXT_TOOL_NODE_KIND,
+        inject: () => ({ fileLinks, openSubagent: openSubagentInRightSidebar }),
+      },
+      ExternalToolNodeView
+    )
+  );
 
   const btwClient = createBtwNodeClient({
     onOpenSubagentRequest: (info) => openSubagentInRightSidebar(info),

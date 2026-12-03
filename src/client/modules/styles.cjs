@@ -168,7 +168,6 @@ const CSS = `
     font-weight: 500;
     color: var(--dsw-alias-label-secondary);
   }
-  .dab-select,
   .dab-textarea {
     box-sizing: border-box;
     width: 100%;
@@ -182,13 +181,8 @@ const CSS = `
     line-height: 20px;
     outline: none;
   }
-  .dab-select:focus,
   .dab-textarea:focus {
     border-color: var(--dsw-alias-state-business-primary);
-  }
-  .dab-select option {
-    background: var(--dsw-alias-bg-layer-2);
-    color: var(--dsw-alias-label-primary);
   }
   .dab-textarea {
     min-height: 62px;
@@ -719,6 +713,43 @@ const CSS = `
   }
   .dab-tool-io-text[data-error] {
     color: var(--dsw-alias-state-error-primary);
+  }
+  .dab-subagent-summary {
+    display: grid;
+    justify-items: start;
+    gap: 6px;
+    padding: 8px 12px;
+    border: 0.5px solid var(--dsw-alias-border-l1);
+    border-radius: var(--dsw-radius-lg);
+  }
+  .dab-subagent-summary + .dab-subagent-summary {
+    margin-top: 4px;
+  }
+  .dab-subagent-summary-fields {
+    display: grid;
+    grid-template-columns: max-content minmax(0, 1fr);
+    gap: 4px 12px;
+    margin: 0;
+    font-size: 12px;
+    color: var(--dsw-alias-label-secondary);
+  }
+  .dab-subagent-summary-fields dt {
+    color: var(--dsw-alias-label-tertiary);
+  }
+  .dab-subagent-summary-fields dd {
+    margin: 0;
+    overflow-wrap: anywhere;
+    white-space: pre-wrap;
+  }
+  .dab-subagent-summary-fields [data-error] {
+    color: var(--dsw-alias-state-error-primary);
+  }
+  .dab-tool-subagent-btn {
+    flex: none;
+    height: 22px;
+    padding: 0 8px;
+    font-size: 12px;
+    white-space: nowrap;
   }
 
   /* --- Turn-Tail ChangedFiles Card (1:1 parity with DSH ui-deliverables) --- */
@@ -1291,11 +1322,43 @@ const CSS = `
     min-width: 116px;
     white-space: nowrap;
   }
-  .dab-engine-settings-row .dab-select {
-    width: auto;
+  .dab-engine-settings-row .dab-menu-select {
     min-width: 0;
-    max-width: min(34%, 240px);
-    padding: 4px 8px;
+    max-width: min(100%, 240px);
+  }
+  .dab-menu-select-trigger {
+    display: inline-flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    width: 100%;
+    min-width: 0;
+    height: 28px;
+    padding: 0 10px;
+    border: 0.5px solid var(--dsw-alias-border-l3);
+    border-radius: var(--dsw-radius-sm);
+    background: var(--dsw-alias-bg-module-platform);
+    color: var(--dsw-alias-label-primary);
+    font: inherit;
+    font-size: 12px;
+    cursor: pointer;
+  }
+  .dab-menu-select-trigger span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .dab-menu-select-trigger svg {
+    flex: none;
+  }
+  .dab-menu-select-trigger:disabled {
+    opacity: 0.4;
+    cursor: not-allowed;
+  }
+  @media (hover: hover) {
+    .dab-menu-select-trigger:hover:not(:disabled) {
+      background: var(--dsw-alias-interactive-bg-hover);
+    }
   }
   .dab-engine-settings-row .dab-link-btn {
     margin-inline-start: auto;
@@ -1317,13 +1380,13 @@ const CSS = `
     cursor: pointer;
     user-select: none;
   }
-  .dab-advanced > summary,
-  .dab-host-mounts > summary {
-    cursor: pointer;
+  .dab-settings-disclosure {
+    align-self: start;
     font-weight: 500;
   }
-  .dab-advanced > summary {
-    line-height: 32px;
+  .dab-advanced > [hidden],
+  .dab-host-mounts > [hidden] {
+    display: none;
   }
   .dab-host-mounts > .dab-mount-list {
     margin-top: 6px;
@@ -1477,8 +1540,7 @@ const CSS = `
     font-size: 12px;
     color: var(--dsw-alias-label-tertiary);
   }
-  .dab-host-mounts > summary:focus-visible,
-  .dab-advanced > summary:focus-visible,
+  .dab-menu-select-trigger:focus-visible,
   .dab-crumb-btn:focus-visible,
   .dab-dir-name-btn:focus-visible,
   .dab-link-btn:focus-visible,

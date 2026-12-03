@@ -8,6 +8,9 @@ import {
 } from '../permission-bridge.js';
 import { CodexAppServerClient, DEFAULT_CODEX_MODELS } from './codex-client.js';
 import {
+  extractCommittedUserTurnHashes,
+  extractPriorUserTurnHashes,
+  isConversationRewound,
   extractLatestUserPrompt,
   extractPriorMessagesTranscript,
   extractPurposeTitle,
@@ -27,6 +30,8 @@ import {
   createTurnToolTracker,
   formatPlainToolTrajectory,
   resolveAppendPluginRecord,
+  retainToolOutputTail,
+  scheduleToolOutput,
 } from '../tool-trajectory.js';
 
 export const CODEX_PROVIDER_ID = 'codex';
@@ -684,7 +689,7 @@ export class CodexDriver {
     return this.mountManager.resolveRouteForCwd(rawCwd);
   }
 
-  async _ensureCodexThread(route, dshSessionId, requestedModel, requestedEffort, policy, agent = null, { allowRecreate = true } = {}) {
+  async _ensureCodexThread(route, dshSessionId, requestedModel, requestedEffort, policy, agent = null, { allowRecreate = true, messages } = {}) {
     if (this.subagentBridge?.hasEnabledMcpTools?.()) {
       try { await this.subagentBridge.ensureListening(); } catch {}
     }
@@ -729,13 +734,14 @@ export class CodexDriver {
       this.loadedInProc.add(`${route.hostId}:${threadId}`);
       return state;
     };
-    let recreatedFromLostThread = false;
-    if (
-      existing &&
-      existing.engine === 'codex' &&
-      existing.hostId === route.hostId &&
-      existing.threadId
-    ) {
+    const reusable = existing?.engine === 'codex' && existing.hostId === route.hostId && existing.threadId;
+    const currentPrior = !isBtwNode && Array.isArray(messages) ? extractPriorUserTurnHashes(messages) : null;
+    const rewound = reusable && isConversationRewound(existing.syncedUserTurns, currentPrior);
+    if (rewound && this.activeTurns.has(existing.threadId)) {
+      throw new Error('Wait for the active Codex turn to finish before rewinding.');
+    }
+    let recoveringHistory = Boolean(rewound);
+    if (reusable && !rewound) {
       const procKey = `${route.hostId}:${existing.threadId}`;
       let restored = true;
       if (!this.loadedInProc.has(procKey)) {
@@ -757,7 +763,7 @@ export class CodexDriver {
             `[dsh-agent-bridge] codex thread/resume reported missing thread ${existing.threadId} on ${route.label}, recreating with preserved metadata: ${err?.message || err}`
           );
           restored = false;
-          recreatedFromLostThread = true;
+          recoveringHistory = true;
         }
       }
       if (restored) {
@@ -802,7 +808,7 @@ export class CodexDriver {
       const parentId = btwMeta?.parentSessionId || existing?.parentSessionId || agent?.session?.header?.parentSession || '';
       const parentLink = parentId ? this.store.getLink(parentId) : null;
       const canForkParent = Boolean(
-        !recreatedFromLostThread &&
+        !recoveringHistory &&
         parentLink &&
         parentLink.engine === 'codex' &&
         parentLink.hostId === route.hostId &&
@@ -881,8 +887,8 @@ export class CodexDriver {
     // 2. Promoted standalone session (`session.fork` from a `[BTW]` or subagent session):
     //    auto-fork the source Codex thread in FULL READ-WRITE mode (lifted out of btwSideThreads)!
     //    Skip re-forking when recovering a lost thread for an already-established session.
-    const promoInfo = !recreatedFromLostThread ? (this.subagentBridge?.consumePromotedSession?.(dshSessionId) || null) : null;
-    const headerParent = !recreatedFromLostThread && agent?.session?.header?.origin !== 'subagent'
+    const promoInfo = !recoveringHistory ? (this.subagentBridge?.consumePromotedSession?.(dshSessionId) || null) : null;
+    const headerParent = !recoveringHistory && agent?.session?.header?.origin !== 'subagent'
       ? (agent?.session?.header?.parentSession || '')
       : '';
     const sourceSessionId = promoInfo?.sourceSessionId || headerParent;
@@ -993,6 +999,15 @@ export class CodexDriver {
       sandbox: effectivePolicy.sandbox,
       approvalPolicy: effectivePolicy.approvalPolicy,
     });
+    if (rewound) {
+      const staleId = existing.threadId;
+      const key = `${route.hostId}:${staleId}`;
+      this.logger?.info?.(`[dsh-agent-bridge] Replaced Codex thread ${staleId} after conversation rewind`);
+      client.setThreadListener(staleId, null);
+      threadStates.delete(staleId);
+      this.loadedInProc.delete(key);
+      this.threadLastActiveAt.delete(key);
+    }
     return {
       client,
       threadId,
@@ -1002,8 +1017,8 @@ export class CodexDriver {
       promotedViaFork: false,
       // Any brand-new unlinked or recovered Codex thread automatically seeds prior
       // visible turns from `options.messages` on turn 1 so native Fork / cold recovery never loses context.
-      needsTranscriptSeed: true,
-      seedReason: recreatedFromLostThread ? 'recovered' : 'seeded',
+      needsTranscriptSeed: !rewound || currentPrior.count > 0,
+      seedReason: recoveringHistory ? 'recovered' : 'seeded',
       promoInfo: null,
     };
   }
@@ -1183,6 +1198,7 @@ export class CodexDriver {
     };
 
     const runPromise = (async () => {
+      const liveCommands = new Map();
       let abortRequested = false;
       let interruptSent = false;
       let resolveTurnIdReady = null;
@@ -1213,7 +1229,8 @@ export class CodexDriver {
           options.model,
           options.reasoningEffort,
           policy,
-          agent
+          agent,
+          { messages: options.messages }
         );
         client = ensured.client;
         threadId = ensured.threadId;
@@ -1265,6 +1282,19 @@ export class CodexDriver {
               ensureText();
               emitText(fileLinks.push(delta));
             }
+          } else if (method === 'item/commandExecution/outputDelta') {
+            const live = liveCommands.get(params?.itemId);
+            if (!live || (turnId && params.turnId !== turnId) || typeof params.delta !== 'string' || !params.delta) return;
+            const chunk = retainToolOutputTail(params.delta);
+            const output = retainToolOutputTail(live.output + chunk);
+            live.truncated ||= chunk.length !== params.delta.length || output.length < live.output.length + chunk.length;
+            live.output = output;
+            scheduleToolOutput(live, () => toolTracker.emit({
+              ...live.item,
+              status: 'running',
+              output: live.output,
+              ...(live.truncated ? { truncated: true } : {}),
+            }));
           } else if (method === 'item/started' || method === 'item/completed') {
             const item = params?.item;
             if (!item) return;
@@ -1282,6 +1312,23 @@ export class CodexDriver {
               sessionId: dshSessionId,
               isRemote: Boolean(route.isRemote),
             });
+            if (item.type === 'commandExecution' && item.id && toolPayload) {
+              if (phase === 'started') {
+                if (!liveCommands.has(item.id)) {
+                  liveCommands.set(item.id, { item: toolPayload, output: '', truncated: false, lastEmitMs: -Infinity, timer: null });
+                }
+              } else {
+                const live = liveCommands.get(item.id);
+                if (live) {
+                  clearTimeout(live.timer);
+                  liveCommands.delete(item.id);
+                  if (!item.aggregatedOutput && live.output) {
+                    toolPayload.output = live.output;
+                    if (live.truncated) toolPayload.truncated = true;
+                  }
+                }
+              }
+            }
             if (toolPayload) {
               if (!toolTracker.emit(toolPayload)) {
                 const formatted = formatPlainToolTrajectory(toolPayload);
@@ -1462,6 +1509,10 @@ export class CodexDriver {
             },
           });
         } else {
+          const link = this.store.getLink(dshSessionId);
+          if (!ensured.isBtwNode && link?.engine === 'codex' && link.threadId === threadId) {
+            this.store.setLink(dshSessionId, { ...link, syncedUserTurns: extractCommittedUserTurnHashes(options.messages) });
+          }
           queue.push({ type: 'finish', reason: { kind: 'stop' } });
         }
       } catch (err) {
@@ -1484,7 +1535,9 @@ export class CodexDriver {
           });
         }
       } finally {
-        toolTracker.finalizeRunning(options.signal?.aborted ? 'Interrupted' : 'Turn ended unexpectedly');
+        for (const live of liveCommands.values()) clearTimeout(live.timer);
+        toolTracker.finalizeRunning(options.signal?.aborted ? 'Interrupted' : 'Turn ended unexpectedly', liveCommands);
+        liveCommands.clear();
         if (abortGraceTimer) clearTimeout(abortGraceTimer);
         resolveTurnIdReady = null;
         if (options.signal) {

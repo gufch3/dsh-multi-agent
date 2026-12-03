@@ -24,13 +24,13 @@
 
 ## 界面预览
 
-| 设置页与 SSH 主机管理 | 统一本机 / SSH 工作区目录选择器 |
+| 设置页、SSH 主机与双引擎实时额度 | 统一本机 / SSH 工作区目录选择器 |
 | :---: | :---: |
-| ![设置页与 SSH 主机管理](./assets/screenshot-settings.png) | ![统一本机 / SSH 工作区目录选择器](./assets/screenshot-directory.png) |
+| ![设置页、SSH 主机与双引擎实时额度](./assets/screenshot-settings.png) | ![统一本机 / SSH 工作区目录选择器](./assets/screenshot-directory.png) |
 
-| 原生审批卡、单行工具轨迹与 `/btw` 旁路节点 |
-| :---: |
-| ![原生审批卡、单行工具轨迹与 /btw 旁路节点](./assets/screenshot-approval-btw.png) |
+| 原生文件变更卡片与右侧栏 Diff 审查 | 异步跨引擎子对话自动唤醒与 `/btw` 旁问 |
+| :---: | :---: |
+| ![原生文件变更卡片与右侧栏 Diff 审查](./assets/screenshot-diff-review.png) | ![异步跨引擎子对话自动唤醒与 /btw 旁问](./assets/screenshot-subagent-btw.png) |
 
 ## 安装
 

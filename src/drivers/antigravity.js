@@ -1,4 +1,5 @@
 import os from 'node:os';
+import { createHash } from 'node:crypto';
 import { createFileLinkStreamFilter } from '../file-links.js';
 import { AcpProcessClient, DEFAULT_ANTIGRAVITY_MODELS } from './acp-client.js';
 import {
@@ -22,6 +23,8 @@ import {
   formatPlainToolTrajectory,
   normalizeToolStatus,
   resolveAppendPluginRecord,
+  retainToolOutputTail,
+  scheduleToolOutput,
 } from '../tool-trajectory.js';
 
 export function isAskQuestionToolName(rawName = '') {
@@ -391,6 +394,56 @@ export function normalizeAntigravityTurnUsage({ aggUsage = null, latestUsageUpda
     ...(reasoningTokens > 0 ? { reasoningTokens } : {}),
     ...(totalTokens > 0 ? { totalTokens } : {}),
   };
+}
+
+const NON_USER_TURN_SOURCES = new Set([
+  'subagent-settled', 'schedule', 'tool-jobs', 'webhook', 'agent-instructions', 'system', 'plugin',
+  'runtime-context', 'compact-checkpoint',
+]);
+const MAX_SYNCED_TURN_HASHES = 64;
+
+function isRealUserTurn(message) {
+  const kind = String(message?.source?.kind || '');
+  return message?.role === 'user' && !NON_USER_TURN_SOURCES.has(kind) && !kind.startsWith('plugin:');
+}
+
+export function extractCommittedUserTurnHashes(messages = []) {
+  let count = 0;
+  const tailHashes = [];
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const message = messages[i];
+    if (!isRealUserTurn(message)) continue;
+    count++;
+    if (tailHashes.length === MAX_SYNCED_TURN_HASHES) continue;
+    const blocks = Array.isArray(message.content) ? message.content : [];
+    const text = (typeof message.content === 'string'
+      ? message.content
+      : blocks.filter((block) => block?.type === 'text').map((block) => block.text).join('\n')
+    ).replace(/\r\n?/g, '\n').trim();
+    let normalized = text;
+    if (!normalized) {
+      const attachments = blocks.filter((block) => block?.type === 'file' || block?.type === 'image');
+      const refs = !attachments.length && Array.isArray(message.attachments) ? message.attachments : attachments;
+      normalized = JSON.stringify(refs.map((block) => block?.attachment?.name || block?.name || block?.filename || ''));
+    }
+    tailHashes.push(createHash('sha256').update(normalized).digest('hex').slice(0, 12));
+  }
+  return { count, tailHashes: tailHashes.reverse() };
+}
+
+export function extractPriorUserTurnHashes(messages = []) {
+  return extractCommittedUserTurnHashes(isRealUserTurn(messages.at(-1)) ? messages.slice(0, -1) : messages);
+}
+
+export function isConversationRewound(recorded, currentPrior) {
+  if (!Array.isArray(recorded?.tailHashes) || !currentPrior) return false;
+  if (currentPrior.count < recorded.count) return true;
+  const recordedStart = recorded.count - recorded.tailHashes.length;
+  const currentStart = currentPrior.count - currentPrior.tailHashes.length;
+  for (let i = Math.max(recordedStart, currentStart); i < recorded.count; i++) {
+    if (recorded.tailHashes[i - recordedStart] !== currentPrior.tailHashes[i - currentStart]) return true;
+  }
+  return false;
 }
 
 export function extractLatestUserPrompt(messages = []) {
@@ -1692,7 +1745,7 @@ export class AntigravityDriver {
     return this.mountManager.resolveRouteForCwd(rawCwd);
   }
 
-  async _ensureAcpSession(route, dshSessionId, requestedModel, requestedEffort, desiredMode, agent = null, { allowRecreate = true } = {}) {
+  async _ensureAcpSession(route, dshSessionId, requestedModel, requestedEffort, desiredMode, agent = null, { allowRecreate = true, messages } = {}) {
     if (this.subagentBridge?.hasEnabledMcpTools?.()) {
       try { await this.subagentBridge.ensureListening(); } catch {}
     }
@@ -1718,14 +1771,15 @@ export class AntigravityDriver {
     const btwMeta = this.subagentBridge?.getBtwChildMeta?.(dshSessionId) || null;
     const isBtwNode = Boolean(btwMeta || existing?.role === 'btw' || activeLink?.role === 'btw');
     const effectiveMode = isBtwNode ? 'default' : desiredMode;
-    let recreatedFromLostSession = false;
+    const reusable = existing?.engine === 'antigravity' && existing.hostId === route.hostId && existing.acpSessionId;
+    const currentPrior = !isBtwNode && Array.isArray(messages) ? extractPriorUserTurnHashes(messages) : null;
+    const rewound = reusable && isConversationRewound(existing.syncedUserTurns, currentPrior);
+    if (rewound && this.activeTurns.has(existing.acpSessionId)) {
+      throw new Error('Wait for the active Antigravity turn to finish before rewinding.');
+    }
+    let recoveringHistory = Boolean(rewound);
 
-    if (
-      existing &&
-      existing.engine === 'antigravity' &&
-      existing.hostId === route.hostId &&
-      existing.acpSessionId
-    ) {
+    if (reusable && !rewound) {
       const procKey = `${route.hostId}:${existing.acpSessionId}`;
       const wasLoadedInProc = this.loadedInProc.has(procKey);
       let restored = true;
@@ -1743,7 +1797,7 @@ export class AntigravityDriver {
             `[dsh-agent-bridge] session/load reported missing session ${existing.acpSessionId} on ${route.label}, recreating with preserved metadata: ${err?.message || err}`
           );
           restored = false;
-          recreatedFromLostSession = true;
+          recoveringHistory = true;
         }
       }
 
@@ -1793,13 +1847,13 @@ export class AntigravityDriver {
       }
     }
 
-    const promoInfo = (!isBtwNode && !recreatedFromLostSession)
+    const promoInfo = (!isBtwNode && !recoveringHistory)
       ? (this.subagentBridge?.consumePromotedSession?.(dshSessionId) || null)
       : null;
-    const headerParent = (!isBtwNode && !recreatedFromLostSession && agent?.session?.header?.origin !== 'subagent')
+    const headerParent = (!isBtwNode && !recoveringHistory && agent?.session?.header?.origin !== 'subagent')
       ? (agent?.session?.header?.parentSession || '')
       : '';
-    const isFreshPromoted = Boolean(!isBtwNode && !recreatedFromLostSession && (promoInfo || headerParent || agent?.session?.header?.isSeeded));
+    const isFreshPromoted = Boolean(!isBtwNode && !recoveringHistory && (promoInfo || headerParent || agent?.session?.header?.isSeeded));
 
     const created = await client.newSession(route.cwd, mcpServers);
     const acpSessionId = created.sessionId;
@@ -1858,14 +1912,26 @@ export class AntigravityDriver {
                 : {}))),
     });
     this.loadedInProc.add(`${route.hostId}:${acpSessionId}`);
+    if (rewound) {
+      const staleId = existing.acpSessionId;
+      const key = `${route.hostId}:${staleId}`;
+      this.logger?.info?.(`[dsh-agent-bridge] Replaced Antigravity session ${staleId} after conversation rewind`);
+      client.setUpdateListener(staleId, null);
+      this.sessionLastActiveAt.delete(key);
+      this.readOnlyEnforcedSessions.delete(staleId);
+      this.recentMcpToolCalls = this.recentMcpToolCalls.filter((call) => call.acpSessionId !== staleId);
+      if (this.loadedInProc.delete(key)) {
+        try { await client.closeSession?.(staleId); } catch {}
+      }
+    }
     return {
       client,
       acpSessionId,
       sel: resolvedSel,
       isBtwNode,
       isFreshPromoted,
-      needsTranscriptSeed: !isBtwNode,
-      seedReason: recreatedFromLostSession ? 'recovered' : (isFreshPromoted ? 'promoted' : 'seeded'),
+      needsTranscriptSeed: !isBtwNode && (!rewound || currentPrior.count > 0),
+      seedReason: recoveringHistory ? 'recovered' : (isFreshPromoted ? 'promoted' : 'seeded'),
       promoInfo,
     };
   }
@@ -2044,6 +2110,7 @@ export class AntigravityDriver {
     };
 
     const runPromise = (async () => {
+      const liveToolOutputs = new Map();
       let stderrCursor = 0;
       try {
         const ensured = await this._ensureAcpSession(
@@ -2052,7 +2119,8 @@ export class AntigravityDriver {
           options.model,
           options.reasoningEffort,
           perm.mode,
-          agent
+          agent,
+          { messages: options.messages }
         );
         client = ensured.client;
         acpSessionId = ensured.acpSessionId;
@@ -2150,6 +2218,29 @@ export class AntigravityDriver {
               sessionId: dshSessionId,
               isRemote: Boolean(route.isRemote),
             });
+            const live = liveToolOutputs.get(toolPayload.callId);
+            if (toolPayload.status === 'running' && toolPayload.output && toolTracker.canAppend) {
+              const entry = live ?? { output: '', lastEmitMs: -Infinity, timer: null };
+              // A cumulative snapshot already contains the prior output.
+              const output = toolPayload.output;
+              const isCumulative = entry.output && (
+                output.includes(entry.output) ||
+                (entry.output.length >= 1024 && output.includes(entry.output.slice(-512)))
+              );
+              entry.output = entry.output && !isCumulative
+                ? retainToolOutputTail(entry.output + output)
+                : output;
+              toolPayload.output = entry.output;
+              entry.payload = toolPayload;
+              liveToolOutputs.set(toolPayload.callId, entry);
+              scheduleToolOutput(entry, () => toolTracker.emit(entry.payload));
+              return;
+            }
+            if (live && toolPayload.status !== 'running') {
+              clearTimeout(live.timer);
+              liveToolOutputs.delete(toolPayload.callId);
+              toolPayload.output ||= live.output;
+            }
             if (!toolTracker.emit(toolPayload)) {
               const formatted = formatPlainToolTrajectory(toolPayload);
               const callId = toolPayload.callId;
@@ -2348,6 +2439,10 @@ export class AntigravityDriver {
             reason: { kind: 'aborted', failure: { code: 'ABORTED', message: 'ACP turn cancelled' } },
           });
         } else {
+          const link = this.store.getLink(dshSessionId);
+          if (!ensured.isBtwNode && link?.engine === 'antigravity' && link.acpSessionId === acpSessionId) {
+            this.store.setLink(dshSessionId, { ...link, syncedUserTurns: extractCommittedUserTurnHashes(options.messages) });
+          }
           queue.push({ type: 'finish', reason: { kind: 'stop' } });
         }
       } catch (err) {
@@ -2377,7 +2472,9 @@ export class AntigravityDriver {
           });
         }
       } finally {
-        toolTracker.finalizeRunning(options.signal?.aborted ? 'Interrupted' : 'Turn ended unexpectedly');
+        for (const live of liveToolOutputs.values()) clearTimeout(live.timer);
+        toolTracker.finalizeRunning(options.signal?.aborted ? 'Interrupted' : 'Turn ended unexpectedly', liveToolOutputs);
+        liveToolOutputs.clear();
         if (acpSessionId) {
           this.activeTurns.delete(acpSessionId);
           client?.setUpdateListener(acpSessionId, null);

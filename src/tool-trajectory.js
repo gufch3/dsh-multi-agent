@@ -357,10 +357,43 @@ function extractAcpToolInput(update) {
   return stringifyBounded(input, 2000);
 }
 
-function extractAcpToolOutput(update, hasDiffs) {
+const MAX_TOOL_OUTPUT_BYTES = 64 * 1024;
+const TOOL_OUTPUT_INTERVAL_MS = 200;
+
+export function retainToolOutputTail(output) {
+  if (output.length <= MAX_TOOL_OUTPUT_BYTES && Buffer.byteLength(output) <= MAX_TOOL_OUTPUT_BYTES) {
+    return output;
+  }
+  // Bound the conversion even when a single notification contains a very large string.
+  let start = Math.max(0, output.length - MAX_TOOL_OUTPUT_BYTES);
+  const first = output.charCodeAt(start);
+  if (start > 0 && first >= 0xdc00 && first <= 0xdfff) start++;
+  const bytes = Buffer.from(output.slice(start));
+  start = Math.max(0, bytes.length - MAX_TOOL_OUTPUT_BYTES);
+  while ((bytes[start] & 0xc0) === 0x80) start++;
+  return bytes.toString('utf8', start);
+}
+
+export function scheduleToolOutput(entry, emit) {
+  if (entry.timer) return;
+  const flush = () => {
+    entry.timer = null;
+    entry.lastEmitMs = performance.now();
+    emit();
+  };
+  const delay = TOOL_OUTPUT_INTERVAL_MS - (performance.now() - entry.lastEmitMs);
+  if (delay <= 0) {
+    flush();
+  } else {
+    entry.timer = setTimeout(flush, Math.ceil(delay));
+    entry.timer.unref?.();
+  }
+}
+
+function extractAcpToolOutput(update, hasDiffs, running) {
   const errRaw = update?.error;
   let error = '';
-  if (errRaw) {
+  if (errRaw && !running) {
     error = truncateBlock(
       typeof errRaw === 'string' ? errRaw : (errRaw.message || JSON.stringify(errRaw)),
       1500
@@ -382,19 +415,19 @@ function extractAcpToolOutput(update, hasDiffs) {
 
   let output = '';
   if (parts.length > 0) {
-    output = truncateBlock(parts.join('\n'), 3600);
-  } else if (typeof update?.rawOutput === 'string' && update.rawOutput.trim()) {
-    output = truncateBlock(update.rawOutput, 3600);
+    output = parts.join('\n');
+  } else if (typeof update?.rawOutput === 'string') {
+    output = update.rawOutput;
   } else if (update?.rawOutput && typeof update.rawOutput === 'object') {
-    if (!error && typeof update.rawOutput.error === 'string' && update.rawOutput.error.trim()) {
+    if (!running && !error && typeof update.rawOutput.error === 'string' && update.rawOutput.error.trim()) {
       error = truncateBlock(update.rawOutput.error, 1500);
     }
     const candidate = update.rawOutput.stdout || update.rawOutput.stderr || update.rawOutput.message;
-    if (typeof candidate === 'string' && candidate.trim()) {
-      output = truncateBlock(candidate, 3600);
-    }
+    if (typeof candidate === 'string') output = candidate;
   }
 
+  if (running) return { output: retainToolOutputTail(output), error: '', exitCode: null };
+  output = truncateBlock(output, 3600);
   let exitCode = typeof update?.rawOutput?.exitCode === 'number'
     ? update.rawOutput.exitCode
     : (typeof update?.exitCode === 'number' ? update.exitCode : null);
@@ -660,9 +693,7 @@ export function buildAcpToolEvent(update, meta = {}) {
     || (!delta && (category === 'mcp' || category === 'tool') ? rawName : '')), meta.isRemote);
   const callId = String(update?.toolCallId || `${rawName}:${rawTarget || label}`);
   const input = extractAcpToolInput(update);
-  const { output, error, exitCode } = status === 'running'
-    ? { output: '', error: '', exitCode: null }
-    : extractAcpToolOutput(update, diffs.length > 0);
+  const { output, error, exitCode } = extractAcpToolOutput(update, diffs.length > 0, status === 'running');
   if (status === 'completed' && typeof exitCode === 'number' && exitCode !== 0) {
     status = 'failed';
   }
@@ -891,6 +922,7 @@ export function createTurnToolTracker(session, meta = {}) {
         engine: rawPayload.engine || meta.engine || 'external',
         hostLabel: rawPayload.hostLabel || meta.hostLabel || '',
         isRemote: rawPayload.isRemote ?? Boolean(meta.isRemote),
+        output: rawPayload.output || prev?.lastPayload.output || '',
       };
 
       const sig = JSON.stringify([
@@ -898,13 +930,12 @@ export function createTurnToolTracker(session, meta = {}) {
         payload.target,
         payload.exitCode,
         payload.input ? payload.input.length : 0,
-        payload.output ? payload.output.length : 0,
         payload.error || '',
         payload.name,
         payload.category,
         payload.diffs,
       ]);
-      if (prev && prev.sig === sig) {
+      if (prev && prev.sig === sig && prev.lastPayload.output === payload.output) {
         return true;
       }
 
@@ -923,7 +954,7 @@ export function createTurnToolTracker(session, meta = {}) {
         return false;
       }
     },
-    finalizeRunning(errorText = 'Interrupted') {
+    finalizeRunning(errorText = 'Interrupted', liveOutputs) {
       if (!canAppend) return 0;
       let count = 0;
       for (const [callId, entry] of tracked.entries()) {
@@ -931,6 +962,7 @@ export function createTurnToolTracker(session, meta = {}) {
         const payload = {
           ...entry.lastPayload,
           status: 'failed',
+          output: liveOutputs?.get(callId)?.output || entry.lastPayload.output,
           error: entry.lastPayload.error || errorText,
         };
         tracked.set(callId, { ...entry, terminal: true, lastPayload: payload });

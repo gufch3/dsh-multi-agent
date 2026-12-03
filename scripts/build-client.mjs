@@ -29,6 +29,7 @@ export const CLIENT_MODULE_FILES = [
   'api.cjs',
   'i18n.cjs',
   'icons.cjs',
+  'native-menu-select.cjs',
   'hosts-ui.cjs',
   'remote-browser.cjs',
   'mounts-section.cjs',

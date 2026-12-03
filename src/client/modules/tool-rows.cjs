@@ -5,12 +5,12 @@ const { Fragment, useCallback, useEffect, useId, useMemo, useRef, useState } = R
 const { jsx, jsxs } = require('react/jsx-runtime');
 const { createSnapshotStore, defineStore } = require('@deepseek-ai/dsh-client-store');
 const {
+  Button,
   DiffBlock,
   DisclosureRow,
   FileTypeIcon,
   HoverCard,
   IconApiOutlineRegular,
-  IconBranchOutlineRegular,
   IconBrowseOutlineRegular,
   IconChecklistOutlineRegular,
   IconChevronDownOutlineRegular,
@@ -27,14 +27,17 @@ const {
   IconQuestionOutlineRegular,
   IconSearchOutlineRegular,
   IconSparkleRegular,
+  IconUsersOutlineRegular,
   IconWrapFillRegular,
   Menu,
   PathLabel,
   ReadBlock,
+  SearchBlock,
   Tag,
   TerminalBlock,
   TextShimmer,
   Tooltip,
+  WebBlock,
   languageForPath,
   useCodeHighlighter,
 } = require('@deepseek-ai/dsh-client-ui-primitives');
@@ -87,7 +90,7 @@ function mergeExternalToolState(prev, event) {
   };
 }
 
-const TOOL_CATEGORIES = new Set(['command', 'read', 'edit', 'write', 'search', 'glob', 'web', 'mcp', 'subagent']);
+const TOOL_CATEGORIES = new Set(['command', 'read', 'edit', 'write', 'search', 'glob', 'web', 'mcp', 'subagent', 'spawn', 'message', 'wait']);
 const MCP_ACTIONS = {
   dsh_spawn_subagent: 'spawn',
   dsh_wait_subagent: 'wait',
@@ -135,7 +138,7 @@ function renderToolCategoryIcon(category) {
     case 'spawn':
     case 'wait':
     case 'message':
-    case 'children': return jsx(IconBranchOutlineRegular, {});
+    case 'children': return jsx(IconUsersOutlineRegular, {});
     case 'mcp':
     case 'targets': return jsx(IconCordisPluginOutlineRegular, {});
     case 'schedule':
@@ -1096,7 +1099,177 @@ function parseReadOutputLines(output) {
   return raw.map((text, index) => ({ number: index + 1, text }));
 }
 
-function ExternalToolNodeView({ node, cwd, openFile, sessionId, fileLinks, useDisclosure }) {
+function parseToolJson(value) {
+  if (typeof value !== 'string') return value;
+  try {
+    return JSON.parse(value);
+  } catch {
+    return null;
+  }
+}
+
+function parseToolResult(output) {
+  const result = parseToolJson(output);
+  const content = result?.content;
+  const text = Array.isArray(content) && content.length === 1 && content[0]?.type === 'text' ? content[0].text : undefined;
+  const inner = result?.structuredContent ?? parseToolJson(text);
+  if (inner && typeof inner === 'object') return result.isError ? { ...inner, isError: true } : inner;
+  if (typeof text === 'string') return result.isError ? { error: text, isError: true } : { output: text };
+  return result;
+}
+
+function looksLikePath(text) {
+  const path = text.replace(/^[a-z]:(?=[/\\])/i, '');
+  return !/[:<>|?*"\u0000-\u001f]/.test(path)
+    && /[/\\]|\.[\w-]+$|^[A-Z][A-Z0-9_-]+$/.test(path);
+}
+
+function parseSearchToolOutput(output) {
+  const result = parseToolJson(output);
+  const paths = Array.isArray(result) ? result : result?.paths;
+  if (Array.isArray(paths) && !result?.error && result?.ok !== false
+    && paths.every((path) => typeof path === 'string' && path.trim())) {
+    const total = Number.isSafeInteger(result?.total) && result.total >= paths.length ? result.total : paths.length;
+    return { kind: 'paths', paths, total, truncated: result?.truncated === true || total > paths.length };
+  }
+  if (typeof output !== 'string' || !output.trim() || result !== null || /^\s*[\[{]/.test(output)) return null;
+
+  const lines = splitContentLines(output).filter((line) => line.trim() !== '');
+  if (!lines.length) return null;
+  const files = new Map();
+  for (const line of lines) {
+    const match = line.match(/^(.+?):([1-9]\d*)(?::(.*))?$/);
+    const lineNumber = Number(match?.[2]);
+    if (!match || !Number.isSafeInteger(lineNumber) || (!looksLikePath(match[1]) && !/^[\w-]+$/.test(match[1]))) break;
+    const path = match[1];
+    if (!files.has(path)) files.set(path, { path, matches: [] });
+    files.get(path).matches.push({ lineNumber, line: match[3] ?? '' });
+  }
+  const total = [...files.values()].reduce((count, file) => count + file.matches.length, 0);
+  if (total === lines.length) return { kind: 'matches', files: [...files.values()], total, truncated: false };
+  const pathLines = lines.map((line) => line.trim());
+  if (!total && pathLines.every(looksLikePath)) {
+    return { kind: 'paths', paths: pathLines, total: pathLines.length, truncated: false };
+  }
+  return null;
+}
+
+function parseWebToolOutput(output) {
+  const result = parseToolResult(output);
+  if (!result || result.isError || result.error || result.ok === false) return null;
+  const { answer, sources, url, statusCode, truncated } = result;
+  if (typeof url === 'string' && url.trim() && Number.isInteger(statusCode) && statusCode >= 100 && statusCode <= 599) {
+    return { kind: 'fetch', url, statusCode, truncated: truncated === true };
+  }
+  if ((sources !== undefined ? Array.isArray(sources) : typeof answer === 'string')
+    && (answer === undefined || typeof answer === 'string')
+    && (sources ?? []).every((source) => typeof source?.url === 'string' && source.url.trim()
+      && ['title', 'snippet', 'publishedAt'].every((key) => source[key] == null || typeof source[key] === 'string'))) {
+    return { kind: 'search', answer, sources: sources ?? [], truncated: truncated === true };
+  }
+  return null;
+}
+
+function buildSearchLabels(t) {
+  return {
+    pathsSummary: (shown, total, truncated) => t(truncated ? 'tool.search.pathsTruncated' : 'tool.search.paths', { shown, total }),
+    matchesSummary: (shown, total, files, truncated) => t(truncated ? 'tool.search.matchesTruncated' : 'tool.search.matches', { shown, total, files }),
+    noResults: t('tool.search.noResults'),
+    copy: t('common.copy'),
+    copied: t('common.copied'),
+    collapseAria: t('tool.search.collapse'),
+    expandAria: (hidden) => t('tool.search.expand', { hidden }),
+    collapse: t('tool.search.collapse'),
+    expand: (hidden) => t('tool.search.expand', { hidden }),
+  };
+}
+
+function buildWebLabels(t) {
+  return {
+    noResults: t('tool.search.noResults'),
+    sourcesTruncated: t('tool.web.sourcesTruncated'),
+    http: t('tool.web.http'),
+    contentTruncated: t('tool.web.contentTruncated'),
+    markdown: {
+      code: { copyLabel: t('common.copy'), copiedLabel: t('common.copied') },
+      footnotes: t('tool.web.footnotes'),
+    },
+  };
+}
+
+function firstText(...values) {
+  return values.find((value) => typeof value === 'string' && value.trim());
+}
+
+function parseSubagentToolResult(data) {
+  const input = parseToolJson(data.input);
+  const result = parseToolResult(data.output);
+  const inputIds = Array.isArray(input?.child_ids) ? input.child_ids.filter((id) => firstText(id)) : [];
+  const results = Array.isArray(result?.results) ? result.results : [];
+  const entries = results.length ? results : inputIds.length > 1 ? inputIds.map((childId) => ({ ...result, childId })) : [result];
+  return entries.map((entry, index) => {
+    const childId = firstText(entry?.childId, entry?.child_id, input?.child_id, input?.childId, inputIds[index])?.trim();
+    const name = firstText(entry?.label, entry?.name, input?.label, input?.name);
+    const model = [...new Set([
+      firstText(entry?.target, input?.target), firstText(entry?.provider, input?.provider), firstText(entry?.model, input?.model),
+    ].filter(Boolean))].join(' / ');
+    const error = firstText(entry?.diagnostic, entry?.error?.message, entry?.error, data.error);
+    return {
+      childId, name, model, error,
+      status: firstText(entry?.status) || (entry?.ok === false || entry?.isError || error ? 'error' : undefined),
+      delivery: firstText(entry?.delivery),
+      autoNotify: entry?.autoNotify ?? (entry?.status === 'running' ? result?.autoNotify : undefined),
+      output: firstText(entry?.output, typeof entry?.autoNotify !== 'boolean' ? entry?.message : undefined,
+        typeof data.output === 'string' && result == null && (childId || name || model) ? data.output : undefined),
+    };
+  }).filter((entry) => Object.values(entry).some((value) => value !== undefined && value !== ''))
+    .map((entry) => ({ ...entry, status: entry.status || data.status }));
+}
+
+function subagentButton(t, childId, parentSessionId, openSubagent) {
+  if (!childId || typeof openSubagent !== 'function') return null;
+  return jsx(Button, {
+    size: 'sm',
+    className: 'dab-tool-subagent-btn',
+    onClick: (event) => {
+      event.stopPropagation();
+      openSubagent({ parentSessionId, childId });
+    },
+    children: t('tool.openSubagent'),
+  });
+}
+
+function SubagentSummary({ entry, action, t }) {
+  const { childId, name, model, status, delivery, autoNotify, output, error } = entry;
+  const statusKey = { running: 'tool.statusRunning', completed: 'tool.statusCompleted', failed: 'tool.statusFailed', error: 'tool.statusFailed' };
+  const note = autoNotify === true ? t('tool.subagent.autoNotify') : autoNotify === false ? t('tool.subagent.noAutoNotify') : '';
+  const deliveryText = delivery === 'parent' || delivery === 'caller' ? t('tool.subagent.delivery.' + delivery) : delivery;
+  const rows = [
+    ['tool.subagent.name', name || childId],
+    ['tool.subagent.model', model],
+    ['tool.subagent.status', status && (Object.hasOwn(statusKey, status) ? t(statusKey[status]) : status)],
+    ['tool.subagent.delivery', [deliveryText, note].filter(Boolean).join(' · ')],
+    ['tool.sectionOutput', output?.length > 600 ? output.slice(0, 599) + '…' : output],
+    ['tool.sectionError', error],
+  ];
+  return jsxs('div', {
+    className: 'dab-subagent-summary',
+    children: [
+      jsx('dl', {
+        className: 'dab-subagent-summary-fields',
+        children: rows.filter(([, value]) => value).map(([label, value]) => jsxs(Fragment, {
+          children: [
+            jsx('dt', { children: t(label) }),
+            jsx('dd', { 'data-error': label === 'tool.sectionError' || undefined, children: value }),
+          ],
+        }, label)),
+      }),
+      action,
+    ],
+  });
+}
+
+function ExternalToolNodeView({ node, cwd, openFile, openSubagent, sessionId, fileLinks, useDisclosure }) {
   const { t } = useBridgeI18n();
   const data = node?.data || {};
   const nativeDisclosure = typeof useDisclosure === 'function' ? useDisclosure() : null;
@@ -1110,6 +1283,12 @@ function ExternalToolNodeView({ node, cwd, openFile, sessionId, fileLinks, useDi
   const isRunning = data.status === 'running';
   const isError = data.status === 'failed' || (typeof data.exitCode === 'number' && data.exitCode !== 0);
   const category = resolveToolCategory(data);
+  const isSubagent = category === 'spawn' || category === 'message' || category === 'wait';
+  const subagents = useMemo(
+    () => isSubagent ? parseSubagentToolResult(data) : [],
+    [isSubagent, data.input, data.output, data.error, data.status],
+  );
+  const parentSessionId = sessionId || data.sessionId;
   const rawTarget = NATIVE_ACTION_CATEGORIES.has(category) && typeof data.target === 'string'
     ? translateLegacyToolTarget(data.target)
     : normalizeDisplayPath(data.target, data.isRemote);
@@ -1172,6 +1351,17 @@ function ExternalToolNodeView({ node, cwd, openFile, sessionId, fileLinks, useDi
       : []),
     [open, diffBlocks.length, category, data.output, isError]
   );
+  const resultCard = useMemo(() => {
+    if (!open || isRunning || isError || data.error || !data.output) return null;
+    if (category === 'search' || category === 'glob') {
+      const result = parseSearchToolOutput(data.output);
+      if (result) return jsx(SearchBlock, { ...result, labels: buildSearchLabels(t), className: 'dab-tool-body-block' });
+    } else if (category === 'web') {
+      const result = parseWebToolOutput(data.output);
+      if (result) return jsx(WebBlock, { ...result, labels: buildWebLabels(t), className: 'dab-tool-body-block' });
+    }
+    return null;
+  }, [open, isRunning, isError, data.error, data.output, category, t]);
 
   const collapsedContent = summaryText !== '' && jsxs(Fragment, {
     children: [
@@ -1264,6 +1454,16 @@ function ExternalToolNodeView({ node, cwd, openFile, sessionId, fileLinks, useDi
           className: 'dab-tool-body-block',
         }),
       });
+    } else if (subagents.length) {
+      expandedBody = jsx('div', {
+        className: 'dab-tool-body-wrap',
+        children: subagents.map((entry, index) => jsx(SubagentSummary, {
+          entry, t,
+          action: subagents.length > 1 ? subagentButton(t, entry.childId, parentSessionId, openSubagent) : null,
+        }, index)),
+      });
+    } else if (resultCard) {
+      expandedBody = jsx('div', { className: 'dab-tool-body-wrap', children: resultCard });
     } else {
       const inputText = data.input || rawTarget || '';
       const outText = data.output || '';
@@ -1324,6 +1524,7 @@ function ExternalToolNodeView({ node, cwd, openFile, sessionId, fileLinks, useDi
         keepContentWhenOpen: true,
         onToggle: toggleExpand,
         collapsedContent,
+        headerAccessory: subagents.length === 1 ? subagentButton(t, subagents[0].childId, parentSessionId, openSubagent) : null,
         children: expandedBody,
       }),
     ],

@@ -7,6 +7,8 @@ const {
   Button,
   Checkbox,
   IconCheckCircleOutlineRegular,
+  IconChevronDownOutlineRegular,
+  IconChevronUpOutlineRegular,
   IconCloseCircleFillRegular,
   IconFolderCloseRegular,
   Input,
@@ -16,6 +18,7 @@ const {
 const { apiCall, copyToClipboard } = require('./api.cjs');
 const { DriveOutlineIcon } = require('./icons.cjs');
 const { SshHostPicker, HostCard } = require('./hosts-ui.cjs');
+const { NativeMenuSelect } = require('./native-menu-select.cjs');
 const { useBridgeI18n, translateMessage } = require('./i18n.cjs');
 
 const ENGINES = { antigravity: 'Antigravity', codex: 'Codex' };
@@ -137,22 +140,20 @@ function EngineSettings({ id, engine, save, busy }) {
         className: 'dab-engine-settings-row',
         children: [
           jsx(Toggle, { label: ENGINES[id], checked: Boolean(engine.enabled), disabled: busy, onChange: (enabled) => save({ enabled }) }),
-          visible.length > 0 && jsx('select', {
-            className: 'dab-select',
-            'aria-label': t('settings.defaultModel', { engine: ENGINES[id] }),
-            value: selected?.id, disabled,
-            onChange: (e) => selectModel(e.target.value),
-            children: visible.map((model) => jsx('option', { value: model.id, children: model.name }, model.id)),
+          visible.length > 0 && jsx(NativeMenuSelect, {
+            label: t('settings.defaultModel', { engine: ENGINES[id] }),
+            selectedId: selected?.id, disabled,
+            onSelect: selectModel,
+            items: visible.map((model) => ({ id: model.id, label: model.name })),
           }),
-          efforts.length > 0 && jsx('select', {
-            className: 'dab-select',
-            'aria-label': t('settings.effort', { engine: ENGINES[id] }),
-            value: efforts.some((effort) => effort.id === engine.defaultEffort) ? engine.defaultEffort : defaultEffort,
+          efforts.length > 0 && jsx(NativeMenuSelect, {
+            label: t('settings.effort', { engine: ENGINES[id] }),
+            selectedId: efforts.some((effort) => effort.id === engine.defaultEffort) ? engine.defaultEffort : defaultEffort,
             disabled,
-            onChange: (e) => save({ defaultEffort: e.target.value }),
-            children: efforts.map((effort) => jsx('option', {
-              value: effort.id, children: EFFORTS.has(effort.id) ? t('effort.' + effort.id) : effort.name,
-            }, effort.id)),
+            onSelect: (defaultEffort) => save({ defaultEffort }),
+            items: efforts.map((effort) => ({
+              id: effort.id, label: EFFORTS.has(effort.id) ? t('effort.' + effort.id) : effort.name,
+            })),
           }),
           models.length > 0 && jsx('button', {
             type: 'button', className: 'dab-link-btn', 'aria-expanded': expanded,
@@ -499,6 +500,7 @@ function ExternalAgentsSection({ variant = 'modal', onSidebarPreference }) {
   const [savedDeferred, setSavedDeferred] = useState(false);
   const [banner, setBanner] = useState(null);
   const [addingHost, setAddingHost] = useState(false);
+  const [advancedOpen, setAdvancedOpen] = useState(false);
   const [quotaLoading, setQuotaLoading] = useState(() => new Map());
   const active = useRef(false);
   const reading = useRef(false);
@@ -927,12 +929,16 @@ function ExternalAgentsSection({ variant = 'modal', onSidebarPreference }) {
           }, host.id)),
         ],
       }),
-      state && jsxs('details', {
+      state && jsxs('div', {
         className: 'dab-advanced', 'data-advanced-settings': '1',
         children: [
-          jsx('summary', { children: t('settings.advanced') }),
+          jsxs(Button, {
+            size: 'sm', className: 'dab-settings-disclosure', 'aria-expanded': advancedOpen,
+            onClick: () => setAdvancedOpen((value) => !value),
+            children: [t('settings.advanced'), jsx(advancedOpen ? IconChevronUpOutlineRegular : IconChevronDownOutlineRegular, { size: 12 })],
+          }),
           jsxs('div', {
-            className: 'dab-card dab-list',
+            className: 'dab-card dab-list', hidden: !advancedOpen,
             children: [
               state.storage && jsx(LocalStorageSettings, {
                 storage: state.storage, busy,

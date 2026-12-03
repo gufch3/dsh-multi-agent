@@ -117,6 +117,9 @@ import {
   createContextWindowReporter,
   uncachedPromptTokens,
   formatToolTrajectoryEntry,
+  extractCommittedUserTurnHashes,
+  extractPriorUserTurnHashes,
+  isConversationRewound,
   extractLatestUserPrompt,
   extractPurposeTitle,
   extractTrustedDshMcpAction,
@@ -541,10 +544,12 @@ try {
       Menu: Symbol('Menu'),
       PathLabel: Symbol('PathLabel'),
       ReadBlock: Symbol('ReadBlock'),
+      SearchBlock: Symbol('SearchBlock'),
       Tag: Symbol('Tag'),
       TerminalBlock: Symbol('TerminalBlock'),
       TextShimmer: Symbol('TextShimmer'),
       Tooltip: Symbol('Tooltip'),
+      WebBlock: Symbol('WebBlock'),
       IconApiOutlineRegular: Symbol('IconApi'),
       IconBranchOutlineRegular: Symbol('IconBranch'),
       IconBrowseOutlineRegular: Symbol('IconBrowse'),
@@ -810,6 +815,97 @@ try {
       cwd: 'D:\\demo', openFile, fileLinks, useDisclosure: () => ({ expanded: true, toggle() {} }),
     }).view;
     assert.deepEqual(find(readRow, primitives.ReadBlock).props.lines, [{ number: 1, text: 'hello' }, { number: 2, text: 'world' }]);
+
+    const resultRow = (data, props) => find(render(tools.ExternalToolNodeView, {
+      node: { data: { status: 'completed', ...data } },
+      useDisclosure: () => ({ expanded: true, toggle() { assert.fail('Accessory must not toggle the row'); } }),
+      ...props,
+    }).view, primitives.DisclosureRow).props;
+    const childOpens = [];
+    const openSubagent = (info) => childOpens.push(info);
+    let stopped = 0;
+    const clickChild = (button) => button.props.onClick({ stopPropagation: () => stopped++ });
+    const spawn = resultRow({
+      name: 'dsh_spawn_subagent', sessionId: 'saved-parent',
+      input: JSON.stringify({ name: 'Input name', target: 'codex' }),
+      output: JSON.stringify({ ok: true, childId: 'child-1', label: 'Review', model: 'gpt-5', status: 'running', delivery: 'parent', autoNotify: true }),
+    }, { sessionId: 'live-parent', openSubagent });
+    assert.equal(spawn.headerAccessory.type, primitives.Button);
+    assert.equal(spawn.headerAccessory.props.className, 'dab-tool-subagent-btn');
+    assert.equal(spawn.headerAccessory.props.children, 'tool.openSubagent');
+    clickChild(spawn.headerAccessory);
+    const summaryNode = find(spawn.children, 'SubagentSummary');
+    assert.equal(summaryNode.props.action, null, 'single subagent uses headerAccessory without duplicate body button');
+    const summary = summaryNode.type(summaryNode.props);
+    const summaryText = JSON.stringify(summary);
+    for (const value of ['Review', 'codex / gpt-5', 'tool.statusRunning', 'tool.subagent.delivery.parent', 'tool.subagent.autoNotify']) {
+      assert.ok(summaryText.includes(value), value);
+    }
+    assert.doesNotMatch(summaryText, /"ok"|Input name|dab-tool-io-card/);
+    const stylesSrc = fs.readFileSync(path.join(REPO_ROOT, 'src', 'client', 'modules', 'styles.cjs'), 'utf8');
+    assert.match(stylesSrc, /\.dab-tool-subagent-btn\s*\{[^}]*white-space:\s*nowrap[^}]*\}/s);
+    assert.match(stylesSrc, /\.dab-tool-subagent-btn\s*\{[^}]*flex:\s*none[^}]*\}/s);
+    const message = resultRow({
+      name: 'dsh_send_subagent_message', sessionId: 'saved-parent',
+      input: JSON.stringify({ child_id: 'child-2', name: 'Follow-up' }), output: 'Message sent',
+    }, { openSubagent });
+    clickChild(message.headerAccessory);
+    assert.equal(find(message.children, 'SubagentSummary').props.entry.output, 'Message sent');
+    const wait = resultRow({
+      name: 'dsh_wait_subagent',
+      output: JSON.stringify({ content: [{ type: 'text', text: JSON.stringify({
+        autoNotify: true, results: [
+          { childId: 'child-1', status: 'running' },
+          { childId: 'child-2', status: 'completed', output: 'Review complete' },
+        ],
+      }) }] }),
+    }, { sessionId: 'live-parent', openSubagent });
+    assert.equal(wait.headerAccessory, null);
+    assert.deepEqual(wait.children.props.children.map(({ props }) => props.entry.autoNotify), [true, undefined]);
+    clickChild(wait.children.props.children[1].props.action);
+    assert.deepEqual(childOpens, [
+      { parentSessionId: 'live-parent', childId: 'child-1' },
+      { parentSessionId: 'saved-parent', childId: 'child-2' },
+      { parentSessionId: 'live-parent', childId: 'child-2' },
+    ]);
+    assert.equal(stopped, 3);
+    const failedChild = resultRow({ name: 'dsh_spawn_subagent', status: 'failed', output: JSON.stringify({
+      isError: true, content: [{ type: 'text', text: JSON.stringify({ ok: false, error: 'Unavailable' }) }],
+    }) });
+    assert.equal(find(failedChild.children, 'SubagentSummary').props.entry.error, 'Unavailable');
+    assert.equal(failedChild.headerAccessory, null);
+
+    const search = (category, output) => find(resultRow({ category, output }).children, primitives.SearchBlock).props;
+    const paths = search('glob', 'src/main.js\r\nC:\\work\\with spaces.js\r\n');
+    assert.deepEqual([paths.kind, paths.paths, paths.total, paths.truncated], ['paths', ['src/main.js', 'C:\\work\\with spaces.js'], 2, false]);
+    const capped = search('search', JSON.stringify({ paths: ['Makefile'], total: 4, truncated: true }));
+    assert.equal(capped.labels.pathsSummary(1, capped.total, capped.truncated), 'tool.search.pathsTruncated:1:4');
+    const matches = search('search', 'C:\\work\\a.js:7:  const x = "a:1";\nsrc/b.js:3\nC:\\work\\a.js:9:another');
+    assert.deepEqual([matches.kind, matches.total, matches.files], ['matches', 3, [
+      { path: 'C:\\work\\a.js', matches: [{ lineNumber: 7, line: '  const x = "a:1";' }, { lineNumber: 9, line: 'another' }] },
+      { path: 'src/b.js', matches: [{ lineNumber: 3, line: '' }] },
+    ]]);
+    assert.equal(matches.labels.matchesSummary(3, 3, 2, false), 'tool.search.matches:3:3:2');
+    const web = (output) => find(resultRow({ category: 'web', output }).children, primitives.WebBlock).props;
+    const sources = [{ url: 'https://example.com', title: 'Example', snippet: 'Source snippet' }];
+    const webSearch = web(JSON.stringify({ sources, answer: '**Answer**', truncated: true }));
+    assert.deepEqual([webSearch.kind, webSearch.sources, webSearch.answer, webSearch.truncated], ['search', sources, '**Answer**', true]);
+    assert.deepEqual(webSearch.labels.markdown, { code: { copyLabel: 'common.copy', copiedLabel: 'common.copied' }, footnotes: 'tool.web.footnotes' });
+    const fetch = web({ url: 'https://example.com/page', statusCode: 200, truncated: false });
+    assert.deepEqual([fetch.kind, fetch.url, fetch.statusCode, fetch.truncated], ['fetch', 'https://example.com/page', 200, false]);
+    for (const data of [
+      { category: 'glob', output: 'Still indexing.' },
+      { category: 'search', output: 'src/b.js:3\nUnrecognized summary' },
+      { category: 'search', output: 'src/b.js:3', error: 'Search failed' },
+      { category: 'web', output: 'Plain fetched page' },
+      { category: 'web', output: JSON.stringify({ sources: [{ title: 'No URL' }] }) },
+      { category: 'web', output: JSON.stringify({ sources }), status: 'failed' },
+      { name: 'dsh_spawn_subagent', output: 'Unexpected text' },
+    ]) {
+      const fallback = resultRow(data).children;
+      assert.ok(flatten(fallback).some(({ props }) => props.className === 'dab-tool-io-card'), data.output);
+      assert.equal(find(fallback, primitives.SearchBlock) || find(fallback, primitives.WebBlock), undefined);
+    }
 
     // 6. Scoped file:// click interceptor routes SSH -> Right Sidebar RemoteFileTab, Local -> native openFile
     function click(href, anchorScope, { textTarget, ...modifiers } = {}) {
@@ -2154,7 +2250,11 @@ try {
       sessionId: 'dsh-cx-1',
       model: 'gpt-6.2-sol',
       reasoningEffort: 'low',
-      messages: [{ role: 'user', content: 'after restart' }],
+      messages: [
+        { role: 'user', content: 'run ls' },
+        { role: 'assistant', content: 'Codex reply OK' },
+        { role: 'user', content: 'after restart' },
+      ],
     })) {}
     assert.equal(calls.some((c) => c.op === 'resumeThread' && c.opts.threadId === 'cx-thread-1'), true);
   });
@@ -2256,12 +2356,15 @@ try {
     });
     const windowFor = async (id) => (await driver.resolveModel(id)).context.contextWindow;
     const sessionId = 'batch-1-antigravity';
+    const history = [];
     const streamUsage = async (selectedModel) => {
       const chunks = [];
+      const user = { role: 'user', content: 'Test token usage' };
       for await (const chunk of driver.stream({
-        sessionId, model: selectedModel, messages: [{ role: 'user', content: 'Test token usage' }],
+        sessionId, model: selectedModel, messages: [...history, user],
       })) chunks.push(chunk);
       assert.equal(chunks.at(-1)?.reason?.kind, 'stop', chunks.at(-1)?.reason?.failure?.message);
+      history.push(user, { role: 'assistant', content: 'Usage reported' });
       return chunks.filter((chunk) => chunk.type === 'usage');
     };
 
@@ -2425,13 +2528,16 @@ try {
       },
     });
     const sessionId = 'batch-1-codex';
+    const history = new Map();
     const streamUsage = async ({ selectedModel = model, id = sessionId, finish = 'stop' } = {}) => {
+      const prior = history.get(id) || [];
+      const messages = [...prior, { role: 'user', content: 'Test token usage' }];
       const chunks = [];
       for await (const chunk of driver.stream({
-        sessionId: id, model: selectedModel, signal: abortController?.signal,
-        messages: [{ role: 'user', content: 'Test token usage' }],
+        sessionId: id, model: selectedModel, signal: abortController?.signal, messages,
       })) chunks.push(chunk);
       assert.equal(chunks.at(-1)?.reason?.kind, finish, chunks.at(-1)?.reason?.failure?.message);
+      if (finish === 'stop') history.set(id, [...messages, { role: 'assistant', content: 'Usage reported' }]);
       return chunks.filter((chunk) => chunk.type === 'usage');
     };
     usageUpdates = [{ total }, { modelContextWindow: 272000, last, total }, { total }];
@@ -6103,6 +6209,7 @@ try {
     const probes = [];
     const opened = [];
     let childReady = false;
+    let toolInjection;
     let stream;
     let plugin;
     let hookState;
@@ -6295,6 +6402,7 @@ try {
           return { dispose: () => { scope.disposed++; } };
         },
         register(meta, component) {
+          if (meta.name === 'conversation.chat.node') toolInjection = meta.inject();
           registered.set(meta.name, component);
           return () => registered.delete(meta.name);
         },
@@ -6338,7 +6446,7 @@ try {
     const settings = mount(modal.type);
     settings.render(modal.props);
     await flush();
-    const view = settings.render(modal.props);
+    let view = settings.render(modal.props);
     assert.equal(find(view, ({ type }) => type === 'h2'), undefined);
     stateReadError = 'Test network failure';
     const refresh = find(view, ({ type, props }) => type === mockPrimitives.Button && props.children === 'Refresh');
@@ -6346,8 +6454,17 @@ try {
     assert.equal(find(settings.render(modal.props), ({ props }) => props.role === 'alert').props.children[0],
       'Refresh failed: Test network failure');
     stateReadError = null;
-    const advanced = find(view, ({ props }) => props['data-advanced-settings']);
-    assert.equal(advanced.props.open, undefined);
+    const rawControl = ({ type }) => type === 'select' || type === 'details';
+    const disclosure = (tree) => find(tree, ({ props }) => props.className === 'dab-settings-disclosure');
+    const getAdvanced = (tree) => find(tree, ({ props }) => props['data-advanced-settings']);
+    assert.equal(find(view, rawControl), undefined);
+    assert.equal(disclosure(getAdvanced(view)).props['aria-expanded'], false);
+    assert.equal(find(getAdvanced(view), ({ props }) => props.hidden).props.hidden, true);
+    disclosure(getAdvanced(view)).props.onClick();
+    view = settings.render(modal.props);
+    const advanced = getAdvanced(view);
+    assert.equal(disclosure(advanced).props['aria-expanded'], true);
+    assert.equal(find(advanced, ({ props }) => props.className === 'dab-card dab-list').props.hidden, false);
     const maintenance = find(advanced, ({ type }) => type?.name === 'Maintenance');
     const maintenanceView = mount(maintenance.type);
     const restartButton = ({ props }) => props['data-host-restart-btn'];
@@ -6391,12 +6508,33 @@ try {
     assert.equal(chip(expanded, 'b').props.disabled, false);
     chip(expanded, 'b').props.onClick();
     chip(expanded, 'c').props.onClick();
-    const model = (tree) => find(tree, ({ type, props }) => type === 'select' && props['aria-label'].includes('model'));
-    const effort = (tree) => find(tree, ({ type, props }) => type === 'select' && props['aria-label'].includes('effort'));
-    assert.equal(model(renderEngine()).props.disabled, false);
-    assert.equal(effort(renderEngine()).props.disabled, false);
-    model(renderEngine()).props.onChange({ target: { value: 'd' } });
-    effort(renderEngine()).props.onChange({ target: { value: 'high' } });
+    assert.equal(find(expanded, rawControl), undefined);
+    const selector = (tree, label) => find(tree, ({ type, props }) => type?.name === 'NativeMenuSelect' && props.label.includes(label));
+    const model = (tree) => selector(tree, 'model');
+    const effort = (tree) => selector(tree, 'effort');
+    const modelView = mount(model(renderEngine()).type);
+    const effortView = mount(effort(renderEngine()).type);
+    const renderSelect = (mounted, node) => {
+      const menu = mounted.render(node.props);
+      assert.equal(menu.type, mockPrimitives.Menu);
+      assert.deepEqual([menu.props.portal, menu.props.align, menu.props.dense], [true, 'end', true]);
+      assert.equal(menu.props.anchor.type, 'button');
+      assert.equal(menu.props.anchor.props['aria-label'], node.props.label);
+      return menu.props;
+    };
+    const modelMenu = () => renderSelect(modelView, model(renderEngine()));
+    const effortMenu = () => renderSelect(effortView, effort(renderEngine()));
+    assert.equal(modelMenu().anchor.props.disabled, false);
+    assert.equal(effortMenu().anchor.props.disabled, false);
+    modelMenu().anchor.props.onClick();
+    assert.equal(modelMenu().open, true);
+    modelMenu().onClose();
+    assert.equal(modelMenu().open, false);
+    modelMenu().anchor.props.onClick();
+    modelMenu().onSelect('d');
+    assert.equal(modelMenu().open, false);
+    effortMenu().anchor.props.onClick();
+    effortMenu().onSelect('high');
     find(settings.render(modal.props), ({ props }) => props['data-subagent-bridge-card']).props.children.props.onChange(false);
     const automationToggle = find(settings.render(modal.props), ({ props }) => props['data-automation-bridge-card']).props.children;
     assert.equal(automationToggle.props.checked, false);
@@ -6415,8 +6553,8 @@ try {
       },
     ]);
     assert.equal(sidebarSwitch(settings.render(modal.props)).props.checked, false);
-    assert.equal(effort(renderEngine()).props.value, 'high', 'intermediate response must preserve pending changes');
-    assert.equal(model(renderEngine()).props.value, 'd');
+    assert.equal(effortMenu().selectedId, 'high', 'intermediate response must preserve pending changes');
+    assert.equal(modelMenu().selectedId, 'd');
     assert.equal(chip(renderEngine(), 'c').props['aria-pressed'], false);
     assert.equal(headerStatus(settings.render(modal.props)), 'Saving…');
     assert.equal(registered.has('main'), false);
@@ -6430,6 +6568,8 @@ try {
     assert.equal(state.ui.showSidebarEntry, false);
     assert.equal(state.subagents.enabled, false);
     assert.equal(state.automation.enabled, true);
+    modelView.dispose();
+    effortView.dispose();
     codex.dispose();
 
     const finishFailed = deferSave();
@@ -6473,7 +6613,7 @@ try {
     const hostNode = find(view, ({ type }) => type?.name === 'HostCard');
     const hostCard = mount(hostNode.type);
     const sshHost = {
-      id: 'ssh', type: 'ssh', name: 'Test SSH host',
+      id: 'ssh', type: 'ssh', name: 'Test SSH host', sshTarget: 'example',
       auth: { codex: { loggedIn: true } }, lastProbes: { codex: { ok: true } },
     };
     const mountRow = { id: 'workspace', inSidebar: false, anchorExists: true };
@@ -6483,17 +6623,41 @@ try {
     const mountsNode = () => find(hostCard.render(hostProps), ({ type }) => type?.name === 'HostMountsInline');
     const mountsView = mount(mountsNode().type);
     const renderMounts = () => mountsView.render(mountsNode().props);
-    assert.equal(renderMounts().props.open, true);
+    const mountsOpen = (tree = renderMounts()) => disclosure(tree).props['aria-expanded'];
+    assert.equal(find(hostCard.render(hostProps), rawControl), undefined);
+    assert.equal(find(renderMounts(), rawControl), undefined);
+    assert.equal(mountsOpen(), true);
     find(renderMounts(), ({ props }) => props['data-mount-reattach']).props.onClick();
     assert.equal(reattached, 'workspace');
     hostProps.mounts = [{ ...mountRow, inSidebar: true }];
-    assert.equal(renderMounts().props.open, true, 'repairing the mount keeps both the host and workspaces expanded');
-    renderMounts().props.onToggle({ currentTarget: { open: false } });
-    assert.equal(renderMounts().props.open, false);
+    assert.equal(mountsOpen(), true, 'repairing the mount keeps both the host and workspaces expanded');
+    const healthyMounts = mount(mountsNode().type);
+    assert.equal(mountsOpen(healthyMounts.render(mountsNode().props)), false);
+    healthyMounts.dispose();
+    disclosure(renderMounts()).props.onClick();
+    assert.equal(mountsOpen(), false);
     hostProps.mounts = [mountRow];
     renderMounts();
-    assert.equal(renderMounts().props.open, true, 'a newly broken mount opens the details again');
+    assert.equal(mountsOpen(), true, 'a newly broken mount reopens the mount list');
     mountsView.dispose();
+    let hostEdit;
+    hostProps.onSaveEdit = (payload) => { hostEdit = payload; };
+    const byButtonText = (label) => ({ type, props }) => type === mockPrimitives.Button && props.children === label;
+    find(hostCard.render(hostProps), byButtonText('Host settings')).props.onClick();
+    const editorNode = hostCard.render(hostProps);
+    assert.equal(editorNode.type.name, 'HostEditorForm');
+    const editorView = mount(editorNode.type);
+    const editor = editorView.render(editorNode.props);
+    assert.equal(find(editor, rawControl), undefined);
+    const platformNode = selector(editor, 'System icon');
+    const platformView = mount(platformNode.type);
+    const platform = renderSelect(platformView, platformNode);
+    assert.equal(platform.selectedId, 'auto');
+    platform.onSelect('darwin');
+    editorView.render(editorNode.props).props.onSubmit({ preventDefault() {} });
+    assert.equal(hostEdit.platform, 'darwin');
+    platformView.dispose();
+    editorView.dispose();
     hostCard.dispose();
 
     const localCard = mount(hostNode.type);
@@ -6502,9 +6666,14 @@ try {
     const loginRequests = [];
     const loginProps = { ...engineNode.props, onStartLogin: (...args) => loginRequests.push(args) };
     const loginTree = () => hostEngine.render(loginProps);
-    const byButtonText = (label) => ({ type, props }) => type === mockPrimitives.Button && props.children === label;
-    find(loginTree(), byButtonText('Sign in ▾')).props.onClick();
-    find(loginTree(), byButtonText('API Key')).props.onClick();
+    const byMenu = ({ type }) => type === mockPrimitives.Menu;
+    const loginMenu = () => find(loginTree(), byMenu).props;
+    const menuLabel = (menu) => menu.anchor.props.children.props.children[0];
+    assert.equal(menuLabel(loginMenu()), 'Sign in');
+    loginMenu().anchor.props.onClick();
+    assert.equal(loginMenu().open, true);
+    loginMenu().onSelect('apiKey');
+    assert.equal(loginMenu().open, false);
     const formNode = ({ type }) => type === 'form';
     const inputNode = ({ type }) => type === mockPrimitives.Input;
     let prevented = 0;
@@ -6529,6 +6698,32 @@ try {
     assert.deepEqual(oauthRequests, [['local', 'codex', 'flow', 'callback']]);
     assert.equal(prevented, 2);
     authFlow.dispose();
+    for (const id of ['antigravity', 'codex']) {
+      let logoutCalls = 0;
+      const engine = mount(engineNode.type);
+      const signedIn = { ...loginProps, id, onLogout: async () => { logoutCalls++; return true; },
+        host: { ...loginProps.host, auth: { [id]: { loggedIn: true } } } };
+      const tree = () => engine.render(signedIn);
+      const actionBar = find(tree(), (node) => node.props.className === 'dab-actions' && find(node, byMenu));
+      assert.equal(actionBar.props.children.filter(Boolean).length, 2);
+      assert.ok(find(actionBar, byButtonText('Test')));
+      const menu = () => find(tree(), byMenu).props;
+      assert.equal(menuLabel(menu()), 'Manage sign-in');
+      assert.deepEqual([menu().portal, menu().align, menu().dense], [true, 'end', true]);
+      menu().anchor.props.onClick();
+      assert.deepEqual(menu().items.map(({ id }) => id), id === 'antigravity' ? ['relogin', 'logout'] : ['oauth', 'device', 'apiKey', 'logout']);
+      menu().onSelect('logout');
+      assert.equal(menu().open, false);
+      assert.equal(logoutCalls, 0);
+      find(tree(), byButtonText('Cancel')).props.onClick();
+      assert.equal(find(tree(), byButtonText('Confirm sign-out')), undefined);
+      menu().anchor.props.onClick();
+      menu().onSelect('logout');
+      await find(tree(), byButtonText('Confirm sign-out')).props.onClick();
+      assert.equal(logoutCalls, 1);
+      assert.equal(find(tree(), byButtonText('Confirm sign-out')), undefined);
+      engine.dispose();
+    }
     hostEngine.dispose();
     localCard.dispose();
     settings.dispose();
@@ -6638,6 +6833,15 @@ try {
     assert.equal(sidebarListeners.size, 0);
     assert.equal(schedules.size, 0);
     assert.equal(intervals.size, 0);
+    const spawnRow = mount(toolRow);
+    const spawnTree = spawnRow.render({ ...toolInjection, sessionId: 'tool-parent', node: {
+      data: { name: 'dsh_spawn_subagent', status: 'completed', output: '{"ok":true,"childId":"child"}' },
+    } });
+    find(spawnTree, ({ type }) => type === mockPrimitives.DisclosureRow).props.headerAccessory.props.onClick({ stopPropagation() {} });
+    assert.equal(opened.length, 2);
+    assert.match(opened[1], /subagentchat\/session\/child/);
+    assert.equal(new URL(opened[1]).searchParams.get('parent'), 'tool-parent');
+    spawnRow.dispose();
     childReady = false;
     emit();
     assert.equal(sidebarListeners.size, 1);
@@ -6647,7 +6851,7 @@ try {
     assert.equal(schedules.size, 0);
     assert.equal(intervals.size, 0);
     assert.equal(styleNodes.size, 0);
-    assert.equal(opened.length, 1);
+    assert.equal(opened.length, 2);
 
     effects.length = 0;
     state.ui.showSidebarEntry = true;
@@ -8541,9 +8745,9 @@ try {
       'IconEditOutlineRegular', 'IconFolderCloseRegular', 'IconFolderOpenOutlineRegular',
       'IconGlobeOutlineRegular', 'IconInspectOutlineRegular', 'IconNowrapFillRegular',
       'IconPlusOutlineRegular', 'IconQuestionOutlineRegular', 'IconRefreshOutlineRegular',
-      'IconSearchOutlineRegular', 'IconSparkleRegular', 'IconWrapFillRegular',
-      'Input', 'Menu', 'Modal', 'PathLabel', 'Pill', 'ReadBlock', 'Switch', 'Tag',
-      'TerminalBlock', 'TextShimmer', 'Tooltip', 'languageForPath', 'useClipboardCopy',
+      'IconSearchOutlineRegular', 'IconSparkleRegular', 'IconUsersOutlineRegular', 'IconWrapFillRegular',
+      'Input', 'Menu', 'Modal', 'PathLabel', 'Pill', 'ReadBlock', 'SearchBlock', 'Switch', 'Tag',
+      'TerminalBlock', 'TextShimmer', 'Tooltip', 'WebBlock', 'languageForPath', 'useClipboardCopy',
       'useCodeHighlighter', 'writeClipboard',
     ]);
     const liveUiPrimitivesDir = path.join(REPO_ROOT, '.local', 'deepseek-harness', 'packages', 'client', 'ui-primitives', 'src');
@@ -8818,6 +9022,8 @@ try {
     assert.equal(store.getLink(sessionId)?.engine, 'antigravity');
     assert.equal(store.getLink(sessionId, 'antigravity')?.acpSessionId, 'acp-1');
     assert.equal(store.getLink(sessionId, 'codex')?.threadId, 'thr-1', 'Switching to Antigravity must preserve Codex threadId');
+    assert.equal(store.getLink(sessionId, 'codex').syncedUserTurns.count, 1);
+    assert.equal(store.getLink(sessionId, 'antigravity').syncedUserTurns.count, 2);
 
     // Turn 3: Switch back to Codex -> reuses thr-1 (no new thread!) and seeds Turn 2 context
     await drain(cx.stream({
@@ -8835,6 +9041,10 @@ try {
     assert.equal(codexResumes, 0);
     assert.match(codexPrompts[1], /<inherited_conversation_history>[\s\S]*ag-reply-1/);
     assert.equal(store.getLink(sessionId, 'antigravity')?.acpSessionId, 'acp-1', 'Switching back to Codex must preserve Antigravity acpSessionId');
+    const reloaded = new BridgeStore({ dataDir });
+    assert.equal(reloaded.getLink(sessionId).syncedUserTurns.count, 3);
+    assert.equal(reloaded.getLink(sessionId).byEngine.codex.syncedUserTurns.count, 3);
+    assert.equal(reloaded.getLink(sessionId, 'antigravity').syncedUserTurns.count, 2);
 
     // deleteLinksForHost with specific engine removes only that engine slot while preserving the other
     assert.equal(store.deleteLinksForHost('local', 'codex'), true);
@@ -8842,6 +9052,316 @@ try {
     assert.equal(store.getLink(sessionId, 'antigravity')?.acpSessionId, 'acp-1');
     assert.equal(store.getLink(sessionId)?.engine, 'antigravity');
   });
+
+  await test('TASK-21.2 Cut 3: Codex streams bounded command tails and clears throttle timers', async () => {
+    const sessionId = 'codex-live-output';
+    const store = new BridgeStore({ dataDir: path.join(tmpRoot, sessionId) });
+    const records = [];
+    const session = { header: { cwd: tmpRoot }, appendPluginRecord: (_type, data) => records.push(data) };
+    const ctx = {
+      agents: new Map([[sessionId, { session }]]),
+      agentPresets: { presetForSession: () => store.getPresetId() },
+      get() {},
+    };
+    const driver = new CodexDriver({
+      ctx, store, authManager: { isAuthorizedForRun: () => true },
+      mountManager: { resolveRouteForCwd: () => ({ ok: true, hostId: 'local', host: store.getLocalHost(), cwd: tmpRoot, label: 'Local' }) },
+    });
+    let listener;
+    let onTurn;
+    let nextThread = 0;
+    driver._getClient = async () => client;
+    const client = {
+      async startThread() { return { thread: { id: `live-${++nextThread}` } }; },
+      setThreadListener(_id, fn) { listener = fn; },
+      async startTurn({ threadId }) {
+        const turnId = 'live-turn';
+        listener('turn/started', { turn: { id: turnId } });
+        await onTurn({
+          start(itemId) {
+            listener('item/started', { item: { id: itemId, type: 'commandExecution', command: 'echo stream' } });
+          },
+          delta(itemId, delta) {
+            listener('item/commandExecution/outputDelta', { itemId, delta, threadId, turnId });
+          },
+          complete(itemId, aggregatedOutput) {
+            listener('item/completed', { item: { id: itemId, type: 'commandExecution', command: 'echo stream', aggregatedOutput } });
+          },
+          finish(status = 'completed') { listener('turn/completed', { turn: { id: turnId, status } }); },
+        });
+        return { turn: { id: turnId } };
+      },
+    };
+    const run = async (kind) => {
+      let reason;
+      for await (const event of driver.stream({
+        sessionId, messages: [{ role: 'user', content: 'Run command' }],
+      })) {
+        if (event.type === 'finish') reason = event.reason;
+      }
+      assert.equal(reason?.kind, kind, reason?.failure?.message);
+      assert.equal(listener, null);
+    };
+
+    const pending = new Set();
+    const cleared = new Set();
+    const realSetTimeout = globalThis.setTimeout;
+    const realClearTimeout = globalThis.clearTimeout;
+    const setMock = mock.method(globalThis, 'setTimeout', (fn, delay, ...args) => {
+      const timer = realSetTimeout(() => {
+        pending.delete(timer);
+        fn(...args);
+      }, delay);
+      if (delay <= 200) pending.add(timer);
+      return timer;
+    });
+    const clearMock = mock.method(globalThis, 'clearTimeout', (timer) => {
+      if (pending.delete(timer)) cleared.add(timer);
+      realClearTimeout(timer);
+    });
+
+    try {
+      const cap = 64 * 1024;
+      onTurn = async ({ start, delta, complete, finish }) => {
+        start('aggregate');
+        delta('aggregate', 'a'.repeat(cap));
+        assert.equal(records.at(-1).output, 'a'.repeat(cap));
+        assert.equal(records.at(-1).status, 'running');
+        assert.equal(records.at(-1).target, 'echo stream');
+        assert.equal(records.at(-1).label, '运行命令');
+        delta('aggregate', 'b'.repeat(cap + 9));
+        delta('aggregate', 'tail');
+        assert.equal(records.length, 2);
+        assert.equal(pending.size, 1);
+        assert.equal([...pending][0].hasRef(), false);
+        await new Promise((resolve) => realSetTimeout(resolve, 225));
+        assert.equal(records.at(-1).output, 'b'.repeat(cap - 4) + 'tail');
+
+        delta('aggregate', 'hidden by final aggregate');
+        const aggregateTimer = [...pending][0];
+        complete('aggregate', 'final aggregate');
+        assert.equal(records.at(-1).output, 'final aggregate');
+        assert.equal(cleared.has(aggregateTimer), true);
+
+        start('fallback');
+        delta('fallback', '界'.repeat(22000) + '!');
+        delta('fallback', ' latest');
+        const fallbackTimer = [...pending][0];
+        complete('fallback', '');
+        const final = records.at(-1);
+        assert.equal(final.callId, 'fallback');
+        assert.equal(final.status, 'completed');
+        assert.ok(Buffer.byteLength(final.output) <= cap);
+        assert.match(final.output, /^界+! latest$/);
+        assert.equal(cleared.has(fallbackTimer), true);
+        finish();
+      };
+      await run('stop');
+
+      for (const [status, kind] of [['completed', 'stop'], ['interrupted', 'aborted'], ['failed', 'error']]) {
+        let timer;
+        onTurn = async ({ start, delta, finish }) => {
+          start('unfinished');
+          delta('unfinished', 'first');
+          delta('unfinished', 'second');
+          [timer] = pending;
+          finish(status);
+        };
+        await run(kind);
+        assert.ok(timer && cleared.has(timer), `Turn ${status} must cancel its pending timer`);
+        assert.equal(pending.size, 0);
+        assert.equal(records.at(-1).output, 'firstsecond');
+      }
+    } finally {
+      for (const timer of pending) realClearTimeout(timer);
+      setMock.mock.restore();
+      clearMock.mock.restore();
+    }
+  });
+
+  await test('TASK-21.2 Cut 3: Antigravity streams output through partial and output-free ACP updates', async () => {
+    const sessionId = 'agy-live-output';
+    const store = new BridgeStore({ dataDir: path.join(tmpRoot, sessionId) });
+    const records = [];
+    const session = { header: { cwd: tmpRoot }, appendPluginRecord: (_type, data) => records.push(data) };
+    const driver = new AntigravityDriver({
+      ctx: {
+        agents: new Map([[sessionId, { session }]]),
+        agentPresets: { presetForSession: () => store.getPresetId() },
+        get() {},
+      },
+      store, authManager: { isAuthorizedForRun: () => true },
+      mountManager: { resolveRouteForCwd: () => ({ ok: true, hostId: 'local', host: store.getLocalHost(), cwd: tmpRoot, label: 'Local' }) },
+    });
+    let listener;
+    driver._getClient = async () => ({
+      async newSession() { return { sessionId: 'live-acp' }; },
+      async setModel() {},
+      async setMode(_id, mode) { return { ok: true, appliedMode: mode }; },
+      setUpdateListener(_id, fn) { listener = fn; },
+      async prompt() {
+        const toolCallId = 'command';
+        const update = (fields = {}) => listener({ sessionUpdate: 'tool_call_update', toolCallId, ...fields });
+        listener({ sessionUpdate: 'tool_call', toolCallId, name: 'run_command', status: 'in_progress' });
+        update({ status: 'in_progress', rawOutput: { stdout: 'first\n' } });
+        assert.equal(records.at(-1).output, 'first\n');
+        assert.equal(records.at(-1).status, 'running');
+
+        update({ rawOutput: 'first\nsecond\n' });
+        update({ content: [{ type: 'content', content: { type: 'text', text: 'third' } }] });
+        update({ status: 'in_progress', rawInput: { command: 'echo stream' } });
+        assert.equal(records.at(-1).output, 'first\n');
+        await new Promise((resolve) => setTimeout(resolve, 225));
+        assert.equal(records.at(-1).output, 'first\nsecond\nthird');
+
+        update({ rawOutput: 'y'.repeat(64 * 1024 + 1) + ' end' });
+        update({ status: 'completed' });
+        assert.equal(records.at(-1).output, 'y'.repeat(64 * 1024 - 4) + ' end');
+        assert.equal(records.at(-1).status, 'completed');
+        return { stopReason: 'end_turn' };
+      },
+    });
+    let reason;
+    for await (const event of driver.stream({
+      sessionId, model: 'gemini-4-neon', messages: [{ role: 'user', content: 'Run command' }],
+    })) {
+      if (event.type === 'finish') reason = event.reason;
+    }
+    assert.equal(reason?.kind, 'stop', reason?.failure?.message);
+    assert.equal(listener, null);
+  });
+
+  await test('TASK-21.2 Cut 4: user turn fingerprints filter synthetic input and compare bounded overlapping history', () => {
+    const user = (content, kind) => ({ role: 'user', content, ...(kind ? { source: { kind } } : {}) });
+    const messages = Array.from({ length: 66 }, (_, i) => user(`Turn ${i + 1}`));
+    const recorded = extractCommittedUserTurnHashes(messages);
+    assert.equal(recorded.count, 66);
+    assert.equal(recorded.tailHashes.length, 64);
+    assert.ok(recorded.tailHashes.every((hash) => /^[a-f0-9]{12}$/.test(hash)));
+    for (const kind of ['subagent-settled', 'schedule', 'tool-jobs', 'webhook', 'agent-instructions', 'system', 'plugin', 'plugin:extension', 'runtime-context', 'compact-checkpoint']) {
+      assert.deepEqual(extractPriorUserTurnHashes([...messages, user('synthetic', kind)]), recorded);
+    }
+    const extended = [...messages, user('Another prior turn'), user('Incoming', 'user')];
+    assert.equal(isConversationRewound(recorded, extractPriorUserTurnHashes(extended)), false);
+    extended[3] = user('Edited in overlapping history');
+    assert.equal(isConversationRewound(recorded, extractPriorUserTurnHashes(extended)), true);
+    assert.deepEqual(extractCommittedUserTurnHashes([user(' one\r\ntwo ')]),
+      extractCommittedUserTurnHashes([user([{ type: 'text', text: 'one\ntwo' }])]));
+    const attachments = (...names) => extractCommittedUserTurnHashes([
+      user(names.map((name) => ({ type: 'file', attachment: { name } }))),
+    ]);
+    assert.notDeepEqual(attachments('a.txt'), attachments('b.txt'));
+    assert.notDeepEqual(attachments('a.txt'), attachments('a.txt', 'a.txt'));
+  });
+
+  for (const engine of ['codex', 'antigravity']) {
+    await test(`TASK-21.2 Cut 4: ${engine} reuses normal, wakeup, compacted and legacy sessions and reseeds rewound histories`, async () => {
+      const isCodex = engine === 'codex';
+      const handle = isCodex ? 'threadId' : 'acpSessionId';
+      const model = isCodex ? 'gpt-6.2-sol' : 'gemini-4-neon';
+      const sessionId = `rewind-${engine}`;
+      const store = new BridgeStore({ dataDir: path.join(tmpRoot, sessionId) });
+      const agent = { id: sessionId, session: { header: { cwd: tmpRoot } } };
+      const ctx = {
+        agents: new Map([[sessionId, agent]]),
+        agentPresets: { presetForSession: () => store.getPresetId() },
+        get() {},
+      };
+      const Driver = isCodex ? CodexDriver : AntigravityDriver;
+      const driver = new Driver({
+        ctx, store, authManager: { isAuthorizedForRun: () => true },
+        mountManager: { resolveRouteForCwd: () => ({ ok: true, hostId: 'local', host: store.getLocalHost(), cwd: tmpRoot, label: 'Local' }) },
+      });
+      const listeners = new Map();
+      const prompts = [];
+      const loaded = [];
+      const compacted = [];
+      const closed = [];
+      let starts = 0;
+      let cancelled = false;
+      const setListener = (id, fn) => fn ? listeners.set(id, fn) : listeners.delete(id);
+      const client = isCodex ? {
+        setThreadListener: setListener,
+        async startThread() { return { thread: { id: `new-${++starts}` } }; },
+        async resumeThread({ threadId }) { loaded.push(threadId); return { thread: { id: threadId } }; },
+        async startTurn({ threadId, input }) {
+          prompts.push({ id: threadId, text: input[0].text });
+          listeners.get(threadId)('turn/completed', { turn: { status: cancelled ? 'interrupted' : 'completed' } });
+        },
+        async compactThread(id) {
+          compacted.push(id);
+          listeners.get(id)('item/completed', { item: { type: 'contextCompaction' } });
+        },
+      } : {
+        setUpdateListener: setListener,
+        async newSession() { return { sessionId: `new-${++starts}` }; },
+        async loadSession(id) { loaded.push(id); return { sessionId: id }; },
+        async closeSession(id) { closed.push(id); },
+        async setModel() {},
+        async setMode(_id, mode) { return { ok: true, appliedMode: mode }; },
+        async prompt(id, input) {
+          if (input[0].text === '/compact') compacted.push(id);
+          else prompts.push({ id, text: input[0].text });
+          return { stopReason: cancelled ? 'cancelled' : 'end_turn' };
+        },
+      };
+      driver._getClient = async () => client;
+      const run = async (messages, expectedId) => {
+        let reason;
+        for await (const event of driver.stream({ sessionId, model, messages })) {
+          if (event.type === 'finish') reason = event.reason;
+        }
+        assert.equal(reason?.kind, cancelled ? 'aborted' : 'stop', reason?.failure?.message);
+        assert.equal(prompts.at(-1)?.id, expectedId);
+        assert.equal(store.getLink(sessionId, engine)[handle], expectedId);
+        assert.equal(listeners.size, 0);
+        return prompts.at(-1).text;
+      };
+      const user = (content) => ({ role: 'user', source: { kind: 'user' }, content });
+      const assistant = (content) => ({ role: 'assistant', content });
+      const turn1 = user('Turn 1 original');
+      const turn2 = user('Turn 2 original');
+      const turn3 = user('Turn 3 original');
+      const history1 = [turn1, assistant('Reply 1')];
+      const history2 = [...history1, turn2, assistant('Reply 2')];
+      const wakeup = { role: 'user', source: { kind: 'subagent-settled' }, content: 'Subagent finished' };
+      const historyWithWakeup = [...history2, wakeup, assistant('Wakeup reply')];
+
+      store.setLink(sessionId, { engine, hostId: 'local', cwd: tmpRoot, [handle]: 'legacy' });
+      assert.equal(store.getLink(sessionId).syncedUserTurns, undefined);
+      await run([turn1], 'legacy');
+      assert.deepEqual(loaded, ['legacy']);
+      await run([...history1, turn2], 'legacy');
+      await run([...history2, wakeup], 'legacy');
+      const fingerprint = store.getLink(sessionId).syncedUserTurns;
+      assert.equal(fingerprint.count, 2);
+      await driver.runCompact({ agent });
+      assert.deepEqual(compacted, ['legacy']);
+      assert.deepEqual(store.getLink(sessionId).syncedUserTurns, fingerprint);
+      await run([...historyWithWakeup, turn3], 'legacy');
+      assert.equal(starts, 0);
+      assert.equal(store.getLink(sessionId).syncedUserTurns.count, 3);
+
+      const editedTurn2 = user('Turn 2 edited');
+      let prompt = await run([...history1, editedTurn2], 'new-1');
+      assert.match(prompt, /<inherited_conversation_history>[\s\S]*Turn 1 original[\s\S]*Reply 1[\s\S]*<\/inherited_conversation_history>[\s\S]*Turn 2 edited/);
+      assert.doesNotMatch(prompt, /Turn 2 original|Turn 3 original|Wakeup reply/);
+      assert.equal(driver.loadedInProc.has('local:legacy'), false);
+      assert.equal(store.getLink(sessionId).byEngine[engine].syncedUserTurns.count, 2);
+
+      const editedHistory = [user('Turn 1 edited in place'), history1[1], editedTurn2, assistant('New reply 2')];
+      prompt = await run([...editedHistory, turn3], 'new-2');
+      assert.match(prompt, /<inherited_conversation_history>[\s\S]*Turn 1 edited in place[\s\S]*Turn 2 edited/);
+      assert.doesNotMatch(prompt, /Turn 1 original/);
+      assert.equal(starts, 2);
+      if (!isCodex) assert.deepEqual(closed, ['legacy', 'new-1']);
+
+      cancelled = true;
+      await run([...editedHistory, turn3, assistant('Reply 3'), user('Cancelled turn')], 'new-2');
+      assert.equal(store.getLink(sessionId).syncedUserTurns.count, 3);
+      assert.doesNotMatch(fs.readFileSync(store.linksFile, 'utf8'), /Turn 1 edited|Turn 2 edited|Cancelled turn/);
+    });
+  }
 
   await test('v0.1.2 Cut 3: Codex /plan enforces real read-only plan state with and without host planMode service', async () => {
     const dataDir = path.join(tmpRoot, 'v012-cut3-codex-plan');

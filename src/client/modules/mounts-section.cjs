@@ -2,7 +2,9 @@
 
 const { useState, useEffect, useRef } = require('react');
 const { jsx, jsxs } = require('react/jsx-runtime');
-const { Button, Checkbox, Input } = require('@deepseek-ai/dsh-client-ui-primitives');
+const {
+  Button, Checkbox, IconChevronDownOutlineRegular, IconChevronUpOutlineRegular, Input,
+} = require('@deepseek-ai/dsh-client-ui-primitives');
 const { buildPosixCrumbs } = require('./api.cjs');
 const { useBridgeI18n, translateMessage } = require('./i18n.cjs');
 const { useRemoteDirListing, PosixBreadcrumbBar, RemoteDirList } = require('./remote-browser.cjs');
@@ -121,13 +123,16 @@ function HostMountsInline({ host, mounts, busyKey, onAddMount, onReattachMount, 
     previousBroken.current = broken;
   });
   const busy = Boolean(busyKey);
-  return jsxs('details', {
+  return jsxs('div', {
     className: 'dab-list-item dab-host-mounts', 'data-host-mounts': host.id,
-    open, onToggle: (event) => setOpen(event.currentTarget.open),
     children: [
-      jsx('summary', { children: t('mounts.count', { count: mounts.length }) }),
+      jsxs(Button, {
+        size: 'sm', className: 'dab-settings-disclosure', 'aria-expanded': open,
+        onClick: () => setOpen((value) => !value),
+        children: [t('mounts.count', { count: mounts.length }), jsx(open ? IconChevronUpOutlineRegular : IconChevronDownOutlineRegular, { size: 12 })],
+      }),
       jsxs('div', {
-        className: 'dab-mount-list',
+        className: 'dab-mount-list', hidden: !open,
         children: [
           ...mounts.map((mount) => {
             const needsReattach = !mount.inSidebar || !mount.anchorExists;

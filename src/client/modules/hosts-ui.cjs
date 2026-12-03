@@ -7,9 +7,11 @@ const {
   Button,
   Checkbox,
   IconCheckCircleOutlineRegular,
+  IconChevronDownOutlineRegular,
   IconCloseCircleFillRegular,
   IconRefreshOutlineRegular,
   Input,
+  Menu,
   Tag,
   Tooltip,
 } = require('@deepseek-ai/dsh-client-ui-primitives');
@@ -17,6 +19,7 @@ const { copyToClipboard, splitProxyAndExtraEnv, mergeProxyAndExtraEnv } = requir
 const { classifyOsPlatform, OsIcon } = require('./icons.cjs');
 
 const { HostMountsInline } = require('./mounts-section.cjs');
+const { NativeMenuSelect } = require('./native-menu-select.cjs');
 const { useBridgeI18n } = require('./i18n.cjs');
 
 function SshHostPicker({ sshConfig, defaultProxy, busyKey, onQuickAdd, onManualAdd, onRefreshSsh, onCancel }) {
@@ -384,18 +387,17 @@ function HostEditorForm({ initialHost, busy, onSave, onCancel }) {
               }),
             ],
           }),
-          !isLocal && jsx.jsxs('label', {
+          !isLocal && jsx.jsxs('div', {
             className: 'dab-field',
             children: [
               jsx.jsx('span', { className: 'dab-label', children: t('host.osIcon') }),
-              jsx.jsxs('select', {
-                className: 'dab-select',
-                value: platform,
-                onChange: (e) => setPlatform(e.target.value),
-                children: [
-                  jsx.jsx('option', { value: '', children: t('host.detect') }),
-                  jsx.jsx('option', { value: 'linux', children: 'Linux' }),
-                  jsx.jsx('option', { value: 'darwin', children: 'macOS' }),
+              jsx.jsx(NativeMenuSelect, {
+                label: t('host.osIcon'), selectedId: platform || 'auto', disabled: busy,
+                onSelect: (id) => setPlatform(id === 'auto' ? '' : id),
+                items: [
+                  { id: 'auto', label: t('host.detect') },
+                  { id: 'linux', label: 'Linux' },
+                  { id: 'darwin', label: 'macOS' },
                 ],
               }),
             ],
@@ -839,6 +841,9 @@ function HostEngine({ id, host, busyKey, quotaLoading, onRefreshQuota, onTest, o
   const probe = host.lastProbes?.[id] || (id === 'antigravity' ? host.lastProbe : null);
   const busy = Boolean(busyKey);
   const isCodex = id === 'codex';
+  useEffect(() => {
+    if (busy || flow) setShowLogin(false);
+  }, [busy, flow]);
   const resetLogin = () => {
     setShowLogin(false);
     setKeyDraft(null);
@@ -847,20 +852,22 @@ function HostEngine({ id, host, busyKey, quotaLoading, onRefreshQuota, onTest, o
   const start = async (opts) => {
     if (await onStartLogin(host.id, id, opts)) resetLogin();
   };
-  const logout = () => confirmLogout
-    ? hs('span', {
-        className: 'dab-actions',
-        children: [
-          hostButton(t('auth.confirmLogout'), async () => {
-            if (await onLogout(host.id, id)) resetLogin();
-          }, { disabled: busy, tone: 'danger' }),
-          hostButton(t('common.cancel'), () => setConfirmLogout(false)),
-        ],
-      })
-    : hostButton(t('auth.logout'), () => {
-        setKeyDraft(null);
-        setConfirmLogout(true);
-      }, { disabled: busy, tone: 'danger' });
+  const loginLabel = t(auth.loggedIn ? 'auth.manage' : 'auth.login');
+  const loginItems = isCodex ? [
+    { id: 'oauth', label: t('auth.browserOauth') },
+    { id: 'device', label: h('span', { title: t('auth.deviceSteps'), children: t('auth.deviceCode') }) },
+    { id: 'apiKey', label: 'API Key' },
+  ] : [{ id: 'relogin', label: t('auth.relogin') }];
+  if (auth.loggedIn) loginItems.push({ id: 'logout', label: t('auth.logout'), danger: true });
+  const chooseLoginAction = (action) => {
+    resetLogin();
+    switch (action) {
+      case 'logout': return setConfirmLogout(true);
+      case 'apiKey': return setKeyDraft('');
+      case 'relogin': return start();
+      default: return start({ method: action });
+    }
+  };
 
   return hs('div', {
     className: 'dab-list-item', 'data-host-engine': host.id + ':' + id,
@@ -892,15 +899,28 @@ function HostEngine({ id, host, busyKey, quotaLoading, onRefreshQuota, onTest, o
             className: 'dab-actions',
             children: [
               hostButton(t(busyKey === 'test:' + host.id + ':' + id ? 'host.probing' : 'host.probe'), () => onTest(host.id, id), { disabled: busy }),
-              !flow && (isCodex
-                ? hostButton(t(auth.loggedIn ? 'auth.manage' : 'auth.login') + ' ▾', () => {
-                    resetLogin();
-                    setShowLogin(!showLogin);
-                  }, { disabled: busy, tone: auth.loggedIn ? '' : 'primary', 'aria-expanded': showLogin })
-                : hostButton(t(auth.loggedIn ? 'auth.relogin' : 'auth.login'), () => start(), {
-                    disabled: busy, tone: auth.loggedIn ? '' : 'primary',
-                  })),
-              !isCodex && auth.loggedIn && !flow && logout(),
+              !flow && (isCodex || auth.loggedIn
+                ? h(Menu, {
+                    open: showLogin && !busy,
+                    onClose: () => setShowLogin(false),
+                    items: loginItems,
+                    onSelect: chooseLoginAction,
+                    portal: true, align: 'end', dense: true, autoFocus: true,
+                    anchor: hostButton(hs('span', {
+                      className: 'dab-row-left',
+                      children: [
+                        loginLabel,
+                        h(IconChevronDownOutlineRegular, { size: 12 }),
+                      ],
+                    }), () => {
+                      resetLogin();
+                      setShowLogin(!showLogin);
+                    }, {
+                      disabled: busy, tone: auth.loggedIn ? '' : 'primary',
+                      'aria-haspopup': 'menu', 'aria-expanded': showLogin && !busy,
+                    }),
+                  })
+                : hostButton(loginLabel, () => start(), { disabled: busy, tone: 'primary' })),
             ],
           }),
         ],
@@ -918,16 +938,13 @@ function HostEngine({ id, host, busyKey, quotaLoading, onRefreshQuota, onTest, o
               children: [h(IconCloseCircleFillRegular, { size: 14 }), [t('host.probeFailed'), probe.error, probe.cliPath].filter(Boolean).join(' · ')],
             })
       ),
-      isCodex && showLogin && !flow && hs('div', {
+      auth.loggedIn && confirmLogout && !flow && hs('div', {
         className: 'dab-actions',
         children: [
-          hostButton(t('auth.browserOauth'), () => start({ method: 'oauth' }), { disabled: busy }),
-          hostButton(t('auth.deviceCode'), () => start({ method: 'device' }), { disabled: busy, title: t('auth.deviceSteps') }),
-          hostButton('API Key', () => {
-            setKeyDraft(keyDraft === null ? '' : null);
-            setConfirmLogout(false);
-          }, { disabled: busy, 'aria-expanded': keyDraft !== null }),
-          auth.loggedIn && logout(),
+          hostButton(t('auth.confirmLogout'), async () => {
+            if (await onLogout(host.id, id)) resetLogin();
+          }, { disabled: busy, tone: 'danger' }),
+          hostButton(t('common.cancel'), () => setConfirmLogout(false)),
         ],
       }),
       keyDraft !== null && !flow && hs('form', {
