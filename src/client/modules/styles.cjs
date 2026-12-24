@@ -1307,6 +1307,9 @@ const CSS = `
   .dab-engine-settings-row {
     flex-wrap: wrap;
   }
+  .dab-engine-compact-row {
+    margin-top: 8px;
+  }
   .dab-account-label {
     max-width: 240px;
     overflow: hidden;

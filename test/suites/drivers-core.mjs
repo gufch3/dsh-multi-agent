@@ -31,6 +31,9 @@ import {
   classifyAntigravityError,
   inferAntigravityContextWindow,
   normalizeAntigravityTurnUsage,
+  parseAgyCompactOverride,
+  resolveAntigravityAutoCompactThreshold,
+  shouldAutoCompactAntigravity,
   createContextWindowReporter,
   uncachedPromptTokens,
   formatToolTrajectoryEntry,
@@ -680,6 +683,8 @@ export async function run({ test, tmpRoot, REPO_ROOT }) {
     }), { inputTokens: 0, outputTokens: 21, cacheWriteTokens: 36, totalTokens: 57 });
 
     const store = new BridgeStore({ dataDir: path.join(tmpRoot, 'batch-1-antigravity') });
+    // Keep this usage-projection test deterministic when switching from 900K Gemini (185K used) to inferred-200K Claude.
+    store.updateSettings({ engines: { antigravity: { autoCompact: false } } });
     const events = [];
     const route = { ok: true, hostId: 'local', host: store.getLocalHost(), cwd: tmpRoot, label: 'Local' };
     const driver = new AntigravityDriver({
@@ -2358,5 +2363,234 @@ export async function run({ test, tmpRoot, REPO_ROOT }) {
     assert.equal(extractPriorMessagesTranscript([u('q1'), { ...a('injected'), source: { kind: 'plugin:dsh-agent-bridge' } }, u('q2')]), '[User]\nq1');
     assert.equal(extractPriorMessagesTranscript([u('q1')]), '');
     assert.equal(extractPriorMessagesTranscript([]), '');
+  });
+
+  await test('Auto-compact & purpose guard: non-title purposes fail closed, Antigravity compacts reused bloated sessions with hysteresis', async () => {
+    // 1. Threshold parsing and resolution
+    assert.equal(parseAgyCompactOverride('700000', 1048576), 700000);
+    assert.equal(parseAgyCompactOverride('250K', 1048576), 250000);
+    assert.equal(parseAgyCompactOverride('0.5M', 1048576), 500000);
+    assert.equal(parseAgyCompactOverride('40%', 1048576), 419430);
+    assert.equal(parseAgyCompactOverride('99%', 200000), 190000);
+    assert.equal(parseAgyCompactOverride('invalid', 1048576), 0);
+    assert.equal(parseAgyCompactOverride('0%', 1048576), 0);
+
+    assert.equal(resolveAntigravityAutoCompactThreshold({ contextWindow: 1048576 }), 300000);
+    assert.equal(resolveAntigravityAutoCompactThreshold({ contextWindow: 200000 }), 160000);
+    assert.equal(resolveAntigravityAutoCompactThreshold({ contextWindow: 128000 }), 102400);
+    assert.equal(resolveAntigravityAutoCompactThreshold({ contextWindow: 1048576, engineConfig: { autoCompact: false } }), 0);
+    assert.equal(resolveAntigravityAutoCompactThreshold({ contextWindow: 1048576, engineConfig: { autoCompactThreshold: 220000 } }), 220000);
+    assert.equal(resolveAntigravityAutoCompactThreshold({ contextWindow: 200000, engineConfig: { autoCompactThreshold: 300000 } }), 180000);
+    assert.equal(
+      resolveAntigravityAutoCompactThreshold({
+        contextWindow: 1048576,
+        engineConfig: { autoCompactThreshold: 220000 },
+        hostEnv: { AGY_CLI_AUTO_COMPACT_OVERRIDE: '600K' },
+      }),
+      600000
+    );
+
+    assert.equal(shouldAutoCompactAntigravity({ usedTokens: 299999, thresholdTokens: 300000 }), false);
+    assert.equal(shouldAutoCompactAntigravity({ usedTokens: 300000, thresholdTokens: 300000 }), true);
+    assert.equal(shouldAutoCompactAntigravity({ usedTokens: 320000, thresholdTokens: 300000, lastCompactedAtUsed: 270000 }), false);
+    assert.equal(shouldAutoCompactAntigravity({ usedTokens: 345000, thresholdTokens: 300000, lastCompactedAtUsed: 270000 }), true);
+    assert.equal(shouldAutoCompactAntigravity({ usedTokens: 350000, thresholdTokens: 0 }), false);
+
+    // 2. Both drivers only intercept `session-title`; `compaction` and other purposes fail closed
+    const store = new BridgeStore({ dataDir: path.join(tmpRoot, 'auto-compact-driver') });
+    const route = { ok: true, hostId: 'local', host: store.getLocalHost(), cwd: tmpRoot, label: 'Local' };
+    const warnings = [];
+    const agDriver = new AntigravityDriver({
+      ctx: {},
+      store,
+      authManager: { isAuthorizedForRun: () => true },
+      mountManager: { resolveRouteForCwd: () => route },
+      logger: { warn: (m) => warnings.push(m), info() {}, error() {} },
+    });
+    const cxDriver = new CodexDriver({
+      ctx: {},
+      store,
+      authManager: { isAuthorizedForRun: () => true },
+      mountManager: { resolveRouteForCwd: () => route },
+    });
+
+    const drain = async (iter) => {
+      const out = [];
+      for await (const c of iter) out.push(c);
+      return out;
+    };
+
+    for (const [label, drv] of [['antigravity', agDriver], ['codex', cxDriver]]) {
+      const titleChunks = await drain(drv.stream({
+        purpose: 'session-title',
+        messages: [{ role: 'user', content: 'Fix compaction loop' }],
+      }));
+      assert.equal(titleChunks.at(-1)?.reason?.kind, 'stop', label);
+      assert.equal(titleChunks.find((c) => c.type === 'text-delta')?.text, 'Fix compaction loop', label);
+
+      const compactChunks = await drain(drv.stream({
+        purpose: 'compaction',
+        messages: [{ role: 'user', content: 'Long conversation history' }],
+      }));
+      assert.equal(compactChunks.at(-1)?.reason?.kind, 'error', label);
+      assert.equal(compactChunks.at(-1)?.reason?.failure?.code, 'INVALID_REQUEST', label);
+      assert.match(compactChunks.at(-1)?.reason?.failure?.message || '', /compacts its own/i, label);
+      assert.equal(compactChunks.some((c) => c.type === 'text-delta'), false, label);
+
+      const reviewChunks = await drain(drv.stream({
+        purpose: 'auto-review',
+        messages: [{ role: 'user', content: 'Review diff' }],
+      }));
+      assert.equal(reviewChunks.at(-1)?.reason?.kind, 'error', label);
+      assert.equal(reviewChunks.at(-1)?.reason?.failure?.code, 'INVALID_REQUEST', label);
+    }
+
+    // 3. End-to-end auto-`/compact` before turn, across simulated reload, with hysteresis & failure fallback
+    let listener = null;
+    const prompts = [];
+    let promptPlan = [];
+    let failNextCompact = false;
+    let cancelNextCompact = false;
+    let nextCompactAfterUsed = 90000;
+    let nextTurnUsed = 340000;
+    let loadCalls = 0;
+
+    agDriver.clients.set('local', {
+      isAlive: () => true,
+      async ensureStarted() {},
+      async newSession() { return { sessionId: 'acp-ac-1' }; },
+      async loadSession(id) { loadCalls++; return { sessionId: id }; },
+      async setModel() {},
+      async setMode(_id, mode) { return { ok: true, appliedMode: mode }; },
+      setUpdateListener(_id, fn) { listener = fn; },
+      async prompt(_id, blocks) {
+        const text = blocks?.[0]?.text || '';
+        prompts.push(text);
+        if (text === '/compact') {
+          if (failNextCompact) {
+            failNextCompact = false;
+            throw new Error('compact rpc boom');
+          }
+          if (cancelNextCompact) {
+            cancelNextCompact = false;
+            return { stopReason: 'cancelled' };
+          }
+          if (nextCompactAfterUsed > 0) {
+            listener?.({ sessionUpdate: 'usage_update', used: nextCompactAfterUsed, size: 1048576 });
+          }
+          listener?.({ sessionUpdate: 'agent_message_chunk', content: { text: 'internal summary prose' } });
+          return { stopReason: 'end_turn' };
+        }
+        const plan = promptPlan.shift();
+        const used = plan?.used ?? nextTurnUsed;
+        listener?.({ sessionUpdate: 'usage_update', used, size: 1048576 });
+        listener?.({ sessionUpdate: 'agent_message_chunk', content: { text: `reply:${text}` } });
+        return { stopReason: 'end_turn', usage: { inputTokens: 1000, outputTokens: 50, totalTokens: 1050 } };
+      },
+    });
+
+    const sid = 'auto-compact-sess';
+    const history = [];
+    const runTurn = async (text, opts = {}) => {
+      const userMsg = { role: 'user', content: text };
+      const chunks = await drain(agDriver.stream({
+        sessionId: sid,
+        model: 'gemini-4-neon-high',
+        messages: [...history, userMsg],
+        ...opts,
+      }));
+      if (chunks.at(-1)?.reason?.kind === 'stop') {
+        history.push(userMsg, { role: 'assistant', content: `reply:${text}` });
+      }
+      return chunks;
+    };
+
+    // Turn 1: fresh session -> no auto-compact, records lastUsedTokens = 340000
+    const t1 = await runTurn('turn-1');
+    assert.equal(t1.at(-1)?.reason?.kind, 'stop');
+    assert.deepEqual(prompts, ['turn-1']);
+    assert.equal(store.getLink(sid, 'antigravity').lastUsedTokens, 340000);
+
+    // Simulate idle eviction / DSH restart: link retains lastUsedTokens
+    agDriver.loadedInProc.clear();
+    prompts.length = 0;
+    promptPlan = [{ used: 120000 }];
+    nextCompactAfterUsed = 90000;
+    const t2 = await runTurn('turn-2');
+    assert.equal(loadCalls, 1);
+    assert.equal(t2.at(-1)?.reason?.kind, 'stop');
+    assert.deepEqual(prompts, ['/compact', 'turn-2']);
+    // Compact reply prose must not leak into assistant text block
+    assert.equal(t2.filter((c) => c.type === 'text-delta').map((c) => c.text).join(''), 'reply:turn-2');
+    assert.match(t2.filter((c) => c.type === 'reasoning-delta').map((c) => c.text).join(''), /Auto-compact.*340\.0K -> 90\.0K/);
+    assert.equal(store.getLink(sid, 'antigravity').lastUsedTokens, 120000);
+    assert.equal(store.getLink(sid, 'antigravity').lastCompactedAtUsed, 90000);
+
+    // Turn 3: below threshold -> no auto-compact
+    prompts.length = 0;
+    promptPlan = [{ used: 310000 }];
+    await runTurn('turn-3');
+    assert.deepEqual(prompts, ['turn-3']);
+
+    // Turn 4: hits 310K, compacts to 270K (near threshold)
+    prompts.length = 0;
+    nextCompactAfterUsed = 270000;
+    promptPlan = [{ used: 315000 }];
+    await runTurn('turn-4');
+    assert.deepEqual(prompts, ['/compact', 'turn-4']);
+    assert.equal(store.getLink(sid, 'antigravity').lastCompactedAtUsed, 270000);
+
+    // Turn 5: 315K >= 300K, but only +45K above compacted floor (270K + 75K = 345K) -> hysteresis skips compact
+    prompts.length = 0;
+    promptPlan = [{ used: 360000 }];
+    await runTurn('turn-5');
+    assert.deepEqual(prompts, ['turn-5']);
+
+    // Turn 6: 360K >= 345K, auto-compact fails -> warns and continues user turn without failing or looping
+    prompts.length = 0;
+    failNextCompact = true;
+    promptPlan = [{ used: 365000 }];
+    const t6 = await runTurn('turn-6');
+    assert.equal(t6.at(-1)?.reason?.kind, 'stop');
+    assert.deepEqual(prompts, ['/compact', 'turn-6']);
+    assert.equal(warnings.length, 1);
+    assert.equal(store.getLink(sid, 'antigravity').lastCompactedAtUsed, 360000);
+
+    // Turn 7: right after failure at 360K, 365K does not retry compact immediately
+    prompts.length = 0;
+    promptPlan = [{ used: 450000 }];
+    await runTurn('turn-7');
+    assert.deepEqual(prompts, ['turn-7']);
+
+    // Turn 8: disabled via config -> never compacts even at 450K
+    store.updateSettings({ engines: { antigravity: { autoCompact: false } } });
+    prompts.length = 0;
+    promptPlan = [{ used: 460000 }];
+    await runTurn('turn-8');
+    assert.deepEqual(prompts, ['turn-8']);
+
+    // Turn 9: re-enabled, cancelled during auto-compact -> stops cleanly without sending user prompt
+    store.updateSettings({ engines: { antigravity: { autoCompact: true } } });
+    prompts.length = 0;
+    cancelNextCompact = true;
+    const t9 = await runTurn('turn-9');
+    assert.equal(t9.at(-1)?.reason?.kind, 'aborted');
+    assert.deepEqual(prompts, ['/compact']);
+
+    // Turn 10: manual runCompact persists post-compact baseline
+    prompts.length = 0;
+    nextCompactAfterUsed = 80000;
+    await agDriver.runCompact({ agent: { id: sid } });
+    assert.deepEqual(prompts, ['/compact']);
+    assert.equal(store.getLink(sid, 'antigravity').lastUsedTokens, 80000);
+    assert.equal(store.getLink(sid, 'antigravity').lastCompactedAtUsed, 80000);
+
+    // Turn 11: availableCommands explicitly omits compact -> skipped
+    agDriver.availableCommands = [{ name: 'plan', description: 'Plan' }];
+    store.setLink(sid, { ...store.getLink(sid, 'antigravity'), lastUsedTokens: 500000, lastCompactedAtUsed: 0 });
+    prompts.length = 0;
+    promptPlan = [{ used: 505000 }];
+    await runTurn('turn-11');
+    assert.deepEqual(prompts, ['turn-11']);
   });
 }

@@ -8,6 +8,7 @@ export const DEFAULT_PRESET_ID = 'chat';
 const RETIRED_EXTERNAL_PRESET_ID = 'external-agent';
 export const DEFAULT_ANTIGRAVITY_MODEL = 'gemini-4-neon';
 export const DEFAULT_ANTIGRAVITY_EFFORT = 'high';
+export const DEFAULT_ANTIGRAVITY_AUTO_COMPACT_TOKENS = 300000;
 export const DEFAULT_CODEX_MODEL = 'gpt-6.2-sol';
 export const DEFAULT_CODEX_EFFORT = 'low';
 export const DEFAULT_REMOTE_AUTH_BASE = '~/.dsh-agent-bridge/auth';
@@ -87,6 +88,24 @@ function sanitizeIdleMinutes(value, fallback) {
   const n = Number(value);
   if (!Number.isFinite(n) || n < 0) return fallback;
   return Math.min(24 * 60, Math.round(n));
+}
+
+export function sanitizeAutoCompactThreshold(value, fallback = 0) {
+  if (value === '' || value === null) return 0;
+  if (typeof value === 'string') {
+    const trimmed = value.trim().toLowerCase();
+    if (!trimmed || trimmed === '0' || trimmed === 'auto') return 0;
+    const match = trimmed.match(/^(\d+(?:\.\d+)?)\s*(k|m)?$/);
+    if (!match) return fallback;
+    const mult = match[2] === 'm' ? 1000000 : (match[2] === 'k' ? 1000 : 1);
+    const n = Math.round(Number(match[1]) * mult);
+    if (!Number.isFinite(n) || n <= 0) return 0;
+    return Math.max(16000, Math.min(10000000, n));
+  }
+  const n = Number(value);
+  if (!Number.isFinite(n) || n < 0) return fallback;
+  if (n === 0) return 0;
+  return Math.max(16000, Math.min(10000000, Math.round(n)));
 }
 
 export function expandHome(inputPath, homeDir = os.homedir()) {
@@ -213,6 +232,8 @@ export function createDefaultConfig(overrides = {}) {
         defaultEffort: DEFAULT_ANTIGRAVITY_EFFORT,
         defaultCliPath: '',
         hiddenModels: [],
+        autoCompact: true,
+        autoCompactThreshold: 0,
         btwModel: '',
         btwEffort: '',
       },
@@ -407,6 +428,8 @@ export class BridgeStore {
             ? rawAg.defaultEffort.trim()
             : defaults.engines.antigravity.defaultEffort,
           hiddenModels: normalizeHiddenModels(rawAg.hiddenModels),
+          autoCompact: typeof rawAg.autoCompact === 'boolean' ? rawAg.autoCompact : true,
+          autoCompactThreshold: sanitizeAutoCompactThreshold(rawAg.autoCompactThreshold, 0),
         },
         codex: {
           ...defaults.engines.codex,
@@ -561,6 +584,10 @@ export class BridgeStore {
         if (typeof engPatch.defaultEffort === 'string') next.defaultEffort = engPatch.defaultEffort.trim();
         if (typeof engPatch.defaultCliPath === 'string') next.defaultCliPath = engPatch.defaultCliPath.trim();
         if (Array.isArray(engPatch.hiddenModels)) next.hiddenModels = normalizeHiddenModels(engPatch.hiddenModels);
+        if (engineId === 'antigravity' && typeof engPatch.autoCompact === 'boolean') next.autoCompact = engPatch.autoCompact;
+        if (engineId === 'antigravity' && engPatch.autoCompactThreshold !== undefined) {
+          next.autoCompactThreshold = sanitizeAutoCompactThreshold(engPatch.autoCompactThreshold, cur.autoCompactThreshold ?? 0);
+        }
         if (typeof engPatch.btwModel === 'string') next.btwModel = engPatch.btwModel.trim();
         if (typeof engPatch.btwEffort === 'string') next.btwEffort = engPatch.btwEffort.trim();
         candidate.engines[engineId] = next;

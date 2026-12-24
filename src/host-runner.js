@@ -322,6 +322,13 @@ export function buildAcpSpawnSpec({
 
   const safeExtra = Array.isArray(extraArgs) ? extraArgs.map(String) : [];
   const cleanInitialCwd = typeof initialCwd === 'string' ? initialCwd.trim() : '';
+  const sanitizedHostEnv = sanitizeEnvMap(host.env);
+  const rawCompactThreshold = !login && engine === 'antigravity' && engineConfig?.autoCompact !== false
+    ? Number(engineConfig?.autoCompactThreshold)
+    : 0;
+  const compactOverride = Number.isFinite(rawCompactThreshold) && rawCompactThreshold > 0 && !Object.hasOwn(sanitizedHostEnv, 'AGY_CLI_AUTO_COMPACT_OVERRIDE')
+    ? String(Math.round(rawCompactThreshold))
+    : '';
 
   if (host.type === 'local') {
     const command = resolveLocalCli(host, engineConfig, engine);
@@ -334,7 +341,8 @@ export function buildAcpSpawnSpec({
     ];
     const env = {
       ...process.env,
-      ...sanitizeEnvMap(host.env),
+      ...sanitizedHostEnv,
+      ...(compactOverride ? { AGY_CLI_AUTO_COMPACT_OVERRIDE: compactOverride } : {}),
       AGY_CLI_FORCE_FILE_TOKEN_STORAGE: '1',
     };
     let cwd;
@@ -348,7 +356,10 @@ export function buildAcpSpawnSpec({
 
   // SSH remote host
   const authExpr = posixPathExpr(authDir);
-  const envPrefix = buildRemoteEnvPrefix(host.env);
+  const envPrefix = buildRemoteEnvPrefix(sanitizedHostEnv);
+  const compactOverrideSnippet = compactOverride
+    ? `export AGY_CLI_AUTO_COMPACT_OVERRIDE=${shellQuote(compactOverride)};`
+    : '';
   const cliSnippet = buildRemoteCliResolutionSnippet(host, engineConfig, engine);
   const mcpStageSnippet = buildRemoteMcpStageSnippet(remoteMcpBridgeSource);
   const runtimeStageSnippet = buildRemoteRuntimeStageSnippet(remoteBridgeRuntime);
@@ -371,6 +382,7 @@ export function buildAcpSpawnSpec({
     markerSnippet,
     mcpStageSnippet,
     runtimeStageSnippet,
+    compactOverrideSnippet,
     envPrefix,
     'export AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1;',
     cliSnippet,
