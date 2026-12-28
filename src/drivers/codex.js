@@ -11,7 +11,7 @@ import { ENGINE_CAPABILITIES } from './capabilities.js';
 import {
   AsyncQueue,
   buildAgentTranscriptSnapshot,
-  buildUnsupportedPurposeFailure,
+  streamAuxiliary,
   btwParentAgent,
   createContextWindowReporter,
   disposeAllDriverHosts,
@@ -21,13 +21,11 @@ import {
   extractLatestUserPrompt,
   extractPriorMessagesTranscript,
   extractPriorUserTurnHashes,
-  extractPurposeTitle,
   filterVisibleCatalog,
   flushPendingHostDispose,
   getDriverRuntimeStatus,
   hasActiveTurnsForHost,
   isConversationRewound,
-  isTitlePurpose,
   pickDefaultModelSelection,
   readDriverLifecycleConfig,
   recordLearnedContextWindow,
@@ -962,7 +960,7 @@ export class CodexDriver {
       promotedViaFork: false,
       // Any brand-new unlinked or recovered Codex thread automatically seeds prior
       // visible turns from `options.messages` on turn 1 so native Fork / cold recovery never loses context.
-      needsTranscriptSeed: !rewound || currentPrior.count > 0,
+      needsTranscriptSeed: !rewound || currentPrior.count > 0 || messages?.some(m => m.source?.kind === 'compact-checkpoint'),
       seedReason: recoveringHistory ? 'recovered' : 'seeded',
       promoInfo: null,
     };
@@ -970,21 +968,7 @@ export class CodexDriver {
 
   async *stream(options) {
     if (options.purpose) {
-      if (isTitlePurpose(options.purpose)) {
-        const title = extractPurposeTitle(options.messages, 'Codex 对话');
-        yield { type: 'block-start', index: 0, blockType: 'text' };
-        yield { type: 'text-delta', index: 0, text: title };
-        yield { type: 'block-end', index: 0, block: { type: 'text', text: title } };
-        yield { type: 'finish', reason: { kind: 'stop' } };
-        return;
-      }
-      yield {
-        type: 'finish',
-        reason: {
-          kind: 'error',
-          failure: buildUnsupportedPurposeFailure(options.purpose, 'Codex'),
-        },
-      };
+      yield* streamAuxiliary(options, 'Codex', 'Codex 对话');
       return;
     }
 

@@ -6,7 +6,7 @@ import { ENGINE_CAPABILITIES } from './capabilities.js';
 import {
   AsyncQueue,
   buildAgentTranscriptSnapshot,
-  buildUnsupportedPurposeFailure,
+  streamAuxiliary,
   btwParentAgent,
   createContextWindowReporter,
   disposeAllDriverHosts,
@@ -22,7 +22,6 @@ import {
   getDriverRuntimeStatus,
   hasActiveTurnsForHost,
   isConversationRewound,
-  isTitlePurpose,
   pickDefaultModelSelection,
   readDriverLifecycleConfig,
   recordLearnedContextWindow,
@@ -1732,31 +1731,15 @@ export class AntigravityDriver {
       isBtwNode,
       isFreshPromoted,
       reusedExisting: false,
-      needsTranscriptSeed: !isBtwNode && (!rewound || currentPrior.count > 0),
+      needsTranscriptSeed: !isBtwNode && (!rewound || currentPrior.count > 0 || messages?.some(m => m.source?.kind === 'compact-checkpoint')),
       seedReason: recoveringHistory ? 'recovered' : (isFreshPromoted ? 'promoted' : 'seeded'),
       promoInfo,
     };
   }
 
   async *stream(options) {
-    // Handle session title generation deterministically; fail closed on other auxiliary
-    // purposes (especially `compaction`, which must never replace history with a short title).
     if (options.purpose) {
-      if (isTitlePurpose(options.purpose)) {
-        const title = extractPurposeTitle(options.messages);
-        yield { type: 'block-start', index: 0, blockType: 'text' };
-        yield { type: 'text-delta', index: 0, text: title };
-        yield { type: 'block-end', index: 0, block: { type: 'text', text: title } };
-        yield { type: 'finish', reason: { kind: 'stop' } };
-        return;
-      }
-      yield {
-        type: 'finish',
-        reason: {
-          kind: 'error',
-          failure: buildUnsupportedPurposeFailure(options.purpose, 'Antigravity'),
-        },
-      };
+      yield* streamAuxiliary(options, 'Antigravity', 'Antigravity 对话');
       return;
     }
 
@@ -2131,11 +2114,11 @@ export class AntigravityDriver {
           totalTokens: 0,
         };
 
+        let autoCompactFailed = false;
         // Trigger native `/compact` automatically before continuing a reused ACP session
         // whose recorded context occupancy exceeds the effective auto-compact threshold.
         if (ensured.reusedExisting && !ensured.isBtwNode && !ensured.needsTranscriptSeed) {
-          const canCompact = this.availableCommands.length === 0
-            || this.availableCommands.some((c) => String(c?.name || '').trim().toLowerCase() === 'compact');
+          const canCompact = client.supportsCommand?.(acpSessionId, 'compact') === true;
           const linkBeforeTurn = this.store.getLink(dshSessionId, 'antigravity');
           const preUsed = toNonNegInt(linkBeforeTurn?.lastUsedTokens);
           const lastCompactedAtUsed = toNonNegInt(linkBeforeTurn?.lastCompactedAtUsed);
@@ -2145,13 +2128,12 @@ export class AntigravityDriver {
             hostEnv: route.host?.env,
           });
           if (
-            canCompact
+            canCompact && !linkBeforeTurn?.skipNextAutoCompact
             && shouldAutoCompactAntigravity({ usedTokens: preUsed, thresholdTokens: compactThreshold, lastCompactedAtUsed })
           ) {
             let afterUsed = 0;
             let contextSize = 0;
             let compactCancelled = false;
-            let compactFailed = false;
             client.setUpdateListener(acpSessionId, (update) => {
               if (update?.sessionUpdate === 'usage_update') {
                 const used = toNonNegInt(update.used);
@@ -2176,10 +2158,12 @@ export class AntigravityDriver {
               if (compactRes?.stopReason === 'cancelled' || options.signal?.aborted) {
                 compactCancelled = true;
                 stopReason = 'cancelled';
+              } else if (compactRes?.stopReason !== 'end_turn') {
+                throw new Error('Unexpected /compact result: ' + (compactRes?.stopReason || 'missing stop reason'));
               }
             } catch (compactErr) {
               if (options.signal?.aborted) throw compactErr;
-              compactFailed = true;
+              autoCompactFailed = true;
               this.logger?.warn?.(
                 `[dsh-agent-bridge] Antigravity (${route.label}) auto-compact failed before turn; continuing without compacting: ${compactErr?.message || compactErr}`
               );
@@ -2187,7 +2171,7 @@ export class AntigravityDriver {
               client.setUpdateListener(acpSessionId, mainUpdateListener);
             }
 
-            if (!compactCancelled) {
+            if (!compactCancelled && !autoCompactFailed) {
               const currentLink = this.store.getLink(dshSessionId, 'antigravity');
               const recordedUsed = afterUsed > 0 ? afterUsed : preUsed;
               if (currentLink?.engine === 'antigravity' && currentLink.acpSessionId === acpSessionId) {
@@ -2197,19 +2181,16 @@ export class AntigravityDriver {
                   lastCompactedAtUsed: recordedUsed,
                 });
               }
-              if (afterUsed > 0) latestUsageUpdate.used = afterUsed;
-              if (!compactFailed) {
-                const fmtTok = (n) => (n >= 1000 ? `${(n / 1000).toFixed(1)}K` : String(n));
-                const note = afterUsed > 0 && contextSize > 0
-                  ? `[Auto-compact] ${fmtTok(preUsed)} -> ${fmtTok(afterUsed)} / ${fmtTok(contextSize)} tokens\n`
-                  : afterUsed > 0
-                    ? `[Auto-compact] ${fmtTok(preUsed)} -> ${fmtTok(afterUsed)} tokens\n`
-                    : `[Auto-compact] Compacted context (was ${fmtTok(preUsed)} tokens)\n`;
-                ensureReasoning();
-                reasoningText += note;
-                queue.push({ type: 'reasoning-delta', index: reasoningIndex, text: note });
-                closeOpenBlocks();
-              }
+              const fmtTok = (n) => (n >= 1000 ? `${(n / 1000).toFixed(1)}K` : String(n));
+              const note = afterUsed > 0 && contextSize > 0
+                ? `[Auto-compact] ${fmtTok(preUsed)} -> ${fmtTok(afterUsed)} / ${fmtTok(contextSize)} tokens\n`
+                : afterUsed > 0
+                  ? `[Auto-compact] ${fmtTok(preUsed)} -> ${fmtTok(afterUsed)} tokens\n`
+                  : `[Auto-compact] Compacted context (was ${fmtTok(preUsed)} tokens)\n`;
+              ensureReasoning();
+              reasoningText += note;
+              queue.push({ type: 'reasoning-delta', index: reasoningIndex, text: note });
+              closeOpenBlocks();
             }
           }
         }
@@ -2334,6 +2315,9 @@ export class AntigravityDriver {
               syncedUserTurns: extractCommittedUserTurnHashes(options.messages),
               ...(turnUsed > 0 ? { lastUsedTokens: turnUsed } : {}),
               lastCompactedAtUsed: nextCompacted,
+              // Back off one completed turn on failure, without inventing a
+              // successful baseline that may lie beyond the model window.
+              skipNextAutoCompact: autoCompactFailed,
             });
           }
           queue.push({ type: 'finish', reason: { kind: 'stop' } });
@@ -2452,13 +2436,21 @@ export class AntigravityDriver {
 
     const compactLine = instructions ? `/compact ${instructions}` : '/compact';
     try {
+      if (client.supportsCommand?.(acpSessionId, 'compact') === false) {
+        throw new Error('This Antigravity session does not support /compact.');
+      }
       const res = await client.prompt(acpSessionId, [{ type: 'text', text: compactLine }], signal);
+      if (signal?.aborted || res?.stopReason === 'cancelled') throw new Error('Antigravity /compact cancelled.');
+      if (res?.stopReason !== 'end_turn') {
+        throw new Error('Antigravity /compact failed: ' + (res?.stopReason || 'missing stop reason'));
+      }
       const latestLink = this.store.getLink(dshSessionId, 'antigravity');
       if (latestLink?.engine === 'antigravity' && latestLink.acpSessionId === acpSessionId) {
         const prevUsed = toNonNegInt(latestLink.lastUsedTokens);
         const nextCompacted = afterUsed !== null ? afterUsed : prevUsed;
         this.store.setLink(dshSessionId, {
           ...latestLink,
+          skipNextAutoCompact: false,
           ...(afterUsed !== null ? { lastUsedTokens: afterUsed } : {}),
           ...(nextCompacted > 0 ? { lastCompactedAtUsed: nextCompacted } : {}),
         });

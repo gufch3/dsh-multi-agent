@@ -2365,7 +2365,57 @@ export async function run({ test, tmpRoot, REPO_ROOT }) {
     assert.equal(extractPriorMessagesTranscript([]), '');
   });
 
-  await test('Auto-compact & purpose guard: non-title purposes fail closed, Antigravity compacts reused bloated sessions with hysteresis', async () => {
+  await test('ACP capabilities arrive before a turn and stay isolated per host and session', async () => {
+    const first = new AcpProcessClient({});
+    const second = new AcpProcessClient({});
+    const advertise = (client, sessionId, availableCommands) => client._handleLine(JSON.stringify({
+      method: 'session/update', params: { sessionId, update: { sessionUpdate: 'available_commands_update', availableCommands } },
+    }));
+    advertise(first, 'one', [{ name: 'compact' }]);
+    advertise(first, 'two', []);
+    advertise(second, 'one', [{ name: 'plan' }]);
+    assert.equal(first.supportsCommand('one', 'compact'), true);
+    assert.equal(first.supportsCommand('two', 'compact'), false);
+    assert.equal(second.supportsCommand('one', 'compact'), false);
+    assert.equal(second.supportsCommand('two', 'compact'), undefined);
+    await first.closeSession('one');
+    assert.equal(first.supportsCommand('one', 'compact'), undefined);
+    await first.dispose();
+    assert.equal(first.supportsCommand('two', 'compact'), undefined);
+  });
+
+  await test('DSH checkpoints retain task and progress without treating control messages as turns', async () => {
+    const user = content => ({ role: 'user', content });
+    const messages = [
+      { role: 'system', content: 'private system message' },
+      user('Preserve input files'),
+      { role: 'assistant', content: 'x'.repeat(30000) },
+      { ...user('hidden plugin output'), source: { kind: 'plugin:tool' } },
+      { ...user('runtime metadata'), source: { kind: 'runtime-context' } },
+      user('Use the release branch'),
+      { role: 'assistant', content: [{ type: 'text', text: 'Tests completed' }] },
+      user([{ type: 'text', text: 'You are performing a CONTEXT CHECKPOINT COMPACTION.' }]),
+    ];
+    for (const Driver of [CodexDriver, AntigravityDriver]) {
+      const drv = new Driver({ ctx: {}, store: new BridgeStore({ dataDir: path.join(tmpRoot, 'checkpoint') }) });
+      const options = { purpose: 'compaction', messages, maxTokens: 1024 };
+      const chunks = await Array.fromAsync(drv.stream(options));
+      assert.equal(chunks.at(-1).reason.kind, 'stop');
+      const text = chunks.find(c => c.type === 'text-delta').text;
+      assert.ok(text.length <= 1024);
+      assert.match(text, /Preserve input files[\s\S]*Use the release branch[\s\S]*Tests completed/);
+      assert.doesNotMatch(text, /private system|hidden plugin|runtime metadata|CONTEXT CHECKPOINT/);
+      const replay = [{ ...user(text), source: { kind: 'compact-checkpoint' } }, user('Continue')];
+      assert.equal(extractLatestUserPrompt(replay), 'Continue');
+      assert.match(extractPriorMessagesTranscript(replay), /Tests completed/);
+      assert.equal(extractPriorUserTurnHashes(replay).count, 0);
+      const abort = await Array.fromAsync(drv.stream({ ...options, signal: AbortSignal.abort() }));
+      assert.equal(abort.at(-1).reason.kind, 'aborted');
+      assert.equal(abort.length, 1);
+    }
+  });
+
+  await test('Auto-compact: guard auxiliary calls, compact reused sessions and isolate failed attempts', async () => {
     // 1. Threshold parsing and resolution
     assert.equal(parseAgyCompactOverride('700000', 1048576), 700000);
     assert.equal(parseAgyCompactOverride('250K', 1048576), 250000);
@@ -2396,7 +2446,7 @@ export async function run({ test, tmpRoot, REPO_ROOT }) {
     assert.equal(shouldAutoCompactAntigravity({ usedTokens: 345000, thresholdTokens: 300000, lastCompactedAtUsed: 270000 }), true);
     assert.equal(shouldAutoCompactAntigravity({ usedTokens: 350000, thresholdTokens: 0 }), false);
 
-    // 2. Both drivers only intercept `session-title`; `compaction` and other purposes fail closed
+    // 2. Reject unsupported calls and malformed checkpoints.
     const store = new BridgeStore({ dataDir: path.join(tmpRoot, 'auto-compact-driver') });
     const route = { ok: true, hostId: 'local', host: store.getLocalHost(), cwd: tmpRoot, label: 'Local' };
     const warnings = [];
@@ -2434,7 +2484,7 @@ export async function run({ test, tmpRoot, REPO_ROOT }) {
       }));
       assert.equal(compactChunks.at(-1)?.reason?.kind, 'error', label);
       assert.equal(compactChunks.at(-1)?.reason?.failure?.code, 'INVALID_REQUEST', label);
-      assert.match(compactChunks.at(-1)?.reason?.failure?.message || '', /compacts its own/i, label);
+      assert.match(compactChunks.at(-1)?.reason?.failure?.message || '', /DSH checkpoint/i, label);
       assert.equal(compactChunks.some((c) => c.type === 'text-delta'), false, label);
 
       const reviewChunks = await drain(drv.stream({
@@ -2451,12 +2501,15 @@ export async function run({ test, tmpRoot, REPO_ROOT }) {
     let promptPlan = [];
     let failNextCompact = false;
     let cancelNextCompact = false;
+    let refuseNextCompact = false;
+    let supported = true;
     let nextCompactAfterUsed = 90000;
     let nextTurnUsed = 340000;
     let loadCalls = 0;
 
     agDriver.clients.set('local', {
       isAlive: () => true,
+      supportsCommand: (id, name) => id === 'acp-ac-1' && name === 'compact' ? supported : false,
       async ensureStarted() {},
       async newSession() { return { sessionId: 'acp-ac-1' }; },
       async loadSession(id) { loadCalls++; return { sessionId: id }; },
@@ -2467,6 +2520,10 @@ export async function run({ test, tmpRoot, REPO_ROOT }) {
         const text = blocks?.[0]?.text || '';
         prompts.push(text);
         if (text === '/compact') {
+          if (refuseNextCompact) {
+            refuseNextCompact = false;
+            return { stopReason: 'refusal' };
+          }
           if (failNextCompact) {
             failNextCompact = false;
             throw new Error('compact rpc boom');
@@ -2554,7 +2611,8 @@ export async function run({ test, tmpRoot, REPO_ROOT }) {
     assert.equal(t6.at(-1)?.reason?.kind, 'stop');
     assert.deepEqual(prompts, ['/compact', 'turn-6']);
     assert.equal(warnings.length, 1);
-    assert.equal(store.getLink(sid, 'antigravity').lastCompactedAtUsed, 360000);
+    assert.equal(store.getLink(sid, 'antigravity').lastCompactedAtUsed, 270000);
+    assert.equal(store.getLink(sid, 'antigravity').skipNextAutoCompact, true);
 
     // Turn 7: right after failure at 360K, 365K does not retry compact immediately
     prompts.length = 0;
@@ -2586,11 +2644,34 @@ export async function run({ test, tmpRoot, REPO_ROOT }) {
     assert.equal(store.getLink(sid, 'antigravity').lastCompactedAtUsed, 80000);
 
     // Turn 11: availableCommands explicitly omits compact -> skipped
-    agDriver.availableCommands = [{ name: 'plan', description: 'Plan' }];
+    agDriver.availableCommands = [{ name: 'compact' }]; // another host
+    supported = false;
     store.setLink(sid, { ...store.getLink(sid, 'antigravity'), lastUsedTokens: 500000, lastCompactedAtUsed: 0 });
     prompts.length = 0;
     promptPlan = [{ used: 505000 }];
     await runTurn('turn-11');
     assert.deepEqual(prompts, ['turn-11']);
+    await assert.rejects(agDriver.runCompact({ agent: { id: sid } }), /does not support/);
+    supported = undefined;
+    prompts.length = 0;
+    await runTurn('unknown');
+    assert.deepEqual(prompts, ['unknown']);
+    supported = true;
+    const before = store.getLink(sid);
+    cancelNextCompact = true;
+    await assert.rejects(agDriver.runCompact({ agent: { id: sid } }), /cancelled/);
+    refuseNextCompact = true;
+    await assert.rejects(agDriver.runCompact({ agent: { id: sid } }), /refusal/);
+    assert.deepEqual(store.getLink(sid), before);
+    prompts.length = 0;
+    refuseNextCompact = true;
+    const refused = await runTurn('after-refusal');
+    assert.deepEqual(prompts, ['/compact', 'after-refusal']);
+    assert.ok(!refused.some(c => c.type === 'reasoning-delta' && c.text.includes('Auto-compact')));
+    assert.equal(store.getLink(sid).lastCompactedAtUsed, 0);
+    prompts.length = 0;
+    await runTurn('cooldown');
+    await runTurn('retry');
+    assert.deepEqual(prompts, ['cooldown', '/compact', 'retry']);
   });
 }

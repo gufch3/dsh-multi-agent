@@ -48,6 +48,7 @@ export class AcpProcessClient {
     this.startPromise = null;
     this._procGen = 0;
 
+    this.sessionCommands = new Map(); // missing = not advertised; [] = explicitly none
     this.updateListeners = new Map(); // acpSessionId -> fn(update)
     this.permissionHandler = null; // async (params) => outcome
     this.userInputHandler = null; // optional async (method, params) => result
@@ -195,6 +196,11 @@ export class AcpProcessClient {
       const sid = msg.params?.sessionId;
       const update = msg.params?.update;
       if (sid && update) {
+        // The server may advertise commands during session/new or session/load,
+        // before a turn listener exists. Never share capabilities across hosts.
+        if (update.sessionUpdate === 'available_commands_update' && Array.isArray(update.availableCommands)) {
+          this.sessionCommands.set(sid, update.availableCommands);
+        }
         const listener = this.updateListeners.get(sid);
         if (listener) {
           try {
@@ -310,12 +316,20 @@ export class AcpProcessClient {
 
   async loadSession(acpSessionId, cwd, mcpServers = []) {
     await this.ensureStarted();
+    this.sessionCommands.delete(acpSessionId);
     const res = await this.request('session/load', { sessionId: acpSessionId, cwd, mcpServers: Array.isArray(mcpServers) ? mcpServers : [] }, 35000);
     this._recordAvailableModes(res);
     return res;
   }
 
+  supportsCommand(acpSessionId, name) {
+    return this.sessionCommands.get(acpSessionId)?.some(
+      (c) => String(c?.name ?? '').trim().toLowerCase() === name
+    );
+  }
+
   async closeSession(acpSessionId) {
+    this.sessionCommands.delete(acpSessionId);
     if (!acpSessionId || !this.isAlive()) return;
     try {
       await this.request('session/close', { sessionId: acpSessionId }, 10000);
@@ -431,6 +445,7 @@ export class AcpProcessClient {
     this.proc = null;
     this.initialized = false;
     this.closed = true;
+    this.sessionCommands.clear();
     this.updateListeners.clear();
     this.availableModeIds = null;
     try { this.rl?.close(); } catch {}

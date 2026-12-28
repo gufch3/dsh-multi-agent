@@ -134,7 +134,7 @@ export function extractLatestUserPrompt(messages = []) {
   for (const m of trailing) {
     if (m?.role !== 'user') continue;
     const srcKind = String(m.source?.kind || '');
-    if (srcKind === 'runtime-context' || srcKind.startsWith('plugin:')) continue;
+    if (srcKind === 'runtime-context' || srcKind === 'compact-checkpoint' || srcKind.startsWith('plugin:')) continue;
     if (typeof m.content === 'string') {
       if (m.content.trim()) parts.push(m.content);
     } else if (Array.isArray(m.content)) {
@@ -151,7 +151,7 @@ export function extractLatestUserPrompt(messages = []) {
   for (let i = messages.length - 1; i >= 0; i--) {
     const m = messages[i];
     const srcKind = String(m?.source?.kind || '');
-    if (m?.role === 'user' && srcKind !== 'runtime-context' && !srcKind.startsWith('plugin:')) {
+    if (m?.role === 'user' && srcKind !== 'runtime-context' && srcKind !== 'compact-checkpoint' && !srcKind.startsWith('plugin:')) {
       if (typeof m.content === 'string') return m.content;
       if (Array.isArray(m.content)) {
         const t = m.content.filter((b) => b?.type === 'text').map((b) => b.text).join('\n');
@@ -200,7 +200,7 @@ export function extractPriorMessagesTranscript(messages = [], maxChars = 16000) 
   if (!Array.isArray(messages) || messages.length === 0) return '';
   let lastAssistantIdx = -1;
   for (let i = messages.length - 1; i >= 0; i--) {
-    if (messages[i]?.role === 'assistant') {
+    if (messages[i]?.role === 'assistant' || messages[i]?.source?.kind === 'compact-checkpoint') {
       lastAssistantIdx = i;
       break;
     }
@@ -210,28 +210,73 @@ export function extractPriorMessagesTranscript(messages = [], maxChars = 16000) 
   const entries = [];
   for (const m of messages.slice(0, lastAssistantIdx + 1)) {
     if (String(m?.source?.kind || '').startsWith('plugin:')) continue;
-    const line = transcriptLine(m, 2500);
+    const line = m.source?.kind === 'compact-checkpoint'
+      ? '[Checkpoint]\n' + contentText(m.content).slice(0, maxChars - 16)
+      : transcriptLine(m, 2500);
     if (line) entries.push(line);
   }
   return entries.length === 0 ? '' : recentWithin(entries, maxChars).join('\n\n');
 }
 
-export function isTitlePurpose(purpose) {
-  return String(purpose || '').trim().toLowerCase() === 'session-title';
+// DSH appends its own instruction to the shadowed span. Never treat it as
+// conversation, send it to an interactive thread, or forward history to a
+// different provider. DSH checks the framed size before landing a checkpoint.
+function localCheckpoint(messages, maxTokens) {
+  const last = messages.at(-1);
+  if (last?.role !== 'user' || !contentText(last.content).includes('CONTEXT CHECKPOINT COMPACTION')) return '';
+  const budget = Math.min(12000, Math.floor(maxTokens ?? 4096));
+  if (!Number.isFinite(budget) || budget < 512) return '';
+  const entries = [];
+  for (const msg of messages.slice(0, -1)) {
+    const prior = msg?.source?.kind === 'compact-checkpoint';
+    if (!prior && !isRealUserTurn(msg) && msg?.role !== 'assistant') continue;
+    if (String(msg?.source?.kind || '').startsWith('plugin')) continue;
+    const text = contentText(msg.content).replace(/<\/?compacted-summary>/gi, '').trim();
+    if (text) entries.push({ role: prior ? 'checkpoint' : msg.role, text });
+  }
+  if (!entries.some(e => e.role === 'user' || e.role === 'checkpoint')) return '';
+  const heading = 'Local transcript excerpts (older turns may be omitted; original roles shown):';
+  const selected = new Map();
+  let remaining = budget - heading.length;
+  // Reserve room for the original request, latest instruction and latest result.
+  const keep = (i, limit) => {
+    if (i < 0 || selected.has(i)) return;
+    const { role, text } = entries[i];
+    const label = '\n\n[' + role + ']\n';
+    const size = Math.min(limit, remaining - label.length);
+    if (size < 48) return;
+    const half = Math.floor((size - 7) / 2);
+    const excerpt = text.length <= size ? text : text.slice(0, half) + '\n[...]\n' + text.slice(-half);
+    selected.set(i, label + excerpt);
+    remaining -= label.length + excerpt.length;
+  };
+  const share = Math.floor(remaining / 4);
+  keep(entries.findIndex(e => e.role !== 'assistant'), share);
+  keep(entries.findLastIndex(e => e.role === 'user'), share);
+  keep(entries.findLastIndex(e => e.role === 'assistant'), share);
+  for (let i = entries.length - 1; i >= 0 && remaining > 60; i--) keep(i, 1000);
+  return selected.size ? heading + [...selected.keys()].sort((a, b) => a - b).map(i => selected.get(i)).join('') : '';
 }
 
-export function buildUnsupportedPurposeFailure(purpose, engineName = 'External agent') {
-  const kind = String(purpose || '').trim();
-  if (kind === 'compaction') {
-    return {
-      code: 'INVALID_REQUEST',
-      message: `${engineName} compacts its own conversation context; DSH surface summarization is skipped to prevent replacing history with a truncated title. Use /compact or engine auto-compaction instead.`,
-    };
+export function* streamAuxiliary({ purpose, messages = [], maxTokens, signal }, engineName, fallback) {
+  if (signal?.aborted) {
+    yield { type: 'finish', reason: { kind: 'aborted', failure: { code: 'ABORTED', message: 'Cancelled' } } };
+    return;
   }
-  return {
-    code: 'INVALID_REQUEST',
-    message: `${engineName} does not support auxiliary request purpose "${kind}".`,
-  };
+  const kind = String(purpose).trim().toLowerCase();
+  const text = kind === 'session-title' ? extractPurposeTitle(messages, fallback)
+    : kind === 'compaction' ? localCheckpoint(messages, maxTokens) : '';
+  if (!text) {
+    const message = kind === 'compaction'
+      ? engineName + ' could not extract a DSH checkpoint. Configure summarizationProvider and summarizationModel in dsh-compaction-basic.'
+      : engineName + ' does not support auxiliary purpose "' + kind + '".';
+    yield { type: 'finish', reason: { kind: 'error', failure: { code: 'INVALID_REQUEST', message } } };
+    return;
+  }
+  yield { type: 'block-start', index: 0, blockType: 'text' };
+  yield { type: 'text-delta', index: 0, text };
+  yield { type: 'block-end', index: 0, block: { type: 'text', text } };
+  yield { type: 'finish', reason: { kind: 'stop' } };
 }
 
 export function extractPurposeTitle(messages = [], fallback = 'Antigravity 对话') {
