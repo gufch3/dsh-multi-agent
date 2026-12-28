@@ -2844,32 +2844,26 @@ export async function run({ test, tmpRoot, bridgeRpc }) {
     assert.equal(emptyRes.kind, 'error');
     assert.doesNotMatch(emptyRes.text, /read-only|只读/i);
 
-    // 6. tool-trajectory.js resolves appendPluginRecord from @deepseek-ai/dsh-session-store ahead of @deepseek-ai/dsh-session
-    const fakeStorePkgDir = path.join(tmpRoot, 'fake-dsh-session-store');
-    const fakeLegacyPkgDir = path.join(tmpRoot, 'fake-dsh-session');
-    fs.mkdirSync(path.join(fakeStorePkgDir, 'lib'), { recursive: true });
-    fs.mkdirSync(path.join(fakeLegacyPkgDir, 'lib'), { recursive: true });
-    fs.writeFileSync(path.join(fakeStorePkgDir, 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh-session-store', type: 'module', main: 'lib/index.js' }));
-    fs.writeFileSync(path.join(fakeStorePkgDir, 'lib', 'index.js'), 'export function appendPluginRecord() { return "from-session-store"; }\n');
-    fs.writeFileSync(path.join(fakeLegacyPkgDir, 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh-session', type: 'module', main: 'lib/index.js' }));
-    fs.writeFileSync(path.join(fakeLegacyPkgDir, 'lib', 'index.js'), 'export function appendPluginRecord() { return "from-legacy-session"; }\n');
-
+    // 6. A linked plugin can resolve DSH's public session-store through the host.
+    const dir = path.join(tmpRoot, 'fake-dsh-session-store');
+    fs.mkdirSync(dir);
+    fs.writeFileSync(path.join(dir, 'entry.mjs'), 'export function appendPluginRecord() { return "from-session-store"; }\n');
     const freshTrajectory = await import('../../src/tool-trajectory.js?v=test-dsh-030');
+    const services = [];
     const resolvedFn = await freshTrajectory.resolveAppendPluginRecord({
       get(key) {
-        if (key === 'pluginPackages') {
-          return {
-            resolution: {
-              entries: [
-                { name: '@deepseek-ai/dsh-session', packageDir: fakeLegacyPkgDir },
-                { name: '@deepseek-ai/dsh-session-store', packageDir: fakeStorePkgDir },
-              ],
-            },
-          };
-        }
-        return undefined;
+        services.push(key);
+        if (key === 'profileContext') return { installAnchor: path.join(tmpRoot, 'host.js') };
+        if (key === 'pluginPackages') return {
+          packageOf(name, anchor) {
+            assert.equal(name, '@deepseek-ai/dsh-session-store');
+            assert.match(anchor, /^file:/);
+            return { name, dir, manifest: { main: 'entry.mjs' } };
+          },
+        };
       },
     });
+    assert.deepEqual(services, ['profileContext', 'pluginPackages']);
     assert.equal(typeof resolvedFn, 'function');
     assert.equal(resolvedFn(), 'from-session-store');
 

@@ -11,7 +11,7 @@ import {
   buildAcpSpawnSpec,
   buildCodexSpawnSpec,
 } from '../../src/host-runner.js';
-import { prepareMainChatAttachments, sanitizeAttachmentFilename, buildRemoteAttachmentSyncScript } from '../../src/attachments-bridge.js';
+import { extractLatestUserTurnBlocks, prepareMainChatAttachments, sanitizeAttachmentFilename, buildRemoteAttachmentSyncScript } from '../../src/attachments-bridge.js';
 import { AuthManager } from '../../src/auth-manager.js';
 import { MountManager } from '../../src/mount-manager.js';
 import { CommandsBridge } from '../../src/commands-bridge.js';
@@ -1056,7 +1056,7 @@ export async function run({ test, tmpRoot, REPO_ROOT }) {
     //    and deduplicates running -> pending -> running -> completed into 1 start + 1 end
     assert.match(EXTERNAL_TOOL_EVENT_TYPE, /^plugin:[a-z0-9][a-z0-9._-]*(?:\/[a-z0-9][a-z0-9._-]*)*$/u);
     const pkgManifest = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8'));
-    assert.ok(pkgManifest.peerDependencies?.['@deepseek-ai/dsh-session'], 'package.json must declare @deepseek-ai/dsh-session in peerDependencies for DSH linked-plugin singleton routing');
+    assert.ok(pkgManifest.peerDependencies?.['@deepseek-ai/dsh-session-store'], 'package.json must declare @deepseek-ai/dsh-session-store in peerDependencies for DSH linked-plugin singleton routing');
 
     // Fail-safe: without appendPluginRecord, never call raw session.append() (would omit ignorable: true)
     let rawAppendCalled = 0;
@@ -2056,6 +2056,14 @@ export async function run({ test, tmpRoot, REPO_ROOT }) {
       assert.equal(starts, 0);
       assert.equal(store.getLink(sessionId).syncedUserTurns.count, 3);
 
+      // A native model does not update either external engine's active link.
+      const gap = [...historyWithWakeup, turn3, assistant('Reply 3'), user('Preserve README'), assistant('Agreed')];
+      const resumed = await run([...gap, user('Continue')], 'legacy');
+      assert.match(resumed, /Preserve README[\s\S]*Agreed[\s\S]*Continue/);
+      assert.doesNotMatch(resumed, /Turn 1 original|Reply 3/);
+      const next = await run([...gap, user('Continue'), assistant('Done'), user('Next')], 'legacy');
+      assert.doesNotMatch(next, /inherited_conversation_history|Preserve README/);
+
       const editedTurn2 = user('Turn 2 edited');
       let prompt = await run([...history1, editedTurn2], 'new-1');
       assert.match(prompt, /<inherited_conversation_history>[\s\S]*Turn 1 original[\s\S]*Reply 1[\s\S]*<\/inherited_conversation_history>[\s\S]*Turn 2 edited/);
@@ -2382,6 +2390,26 @@ export async function run({ test, tmpRoot, REPO_ROOT }) {
     assert.equal(first.supportsCommand('one', 'compact'), undefined);
     await first.dispose();
     assert.equal(first.supportsCommand('two', 'compact'), undefined);
+  });
+
+  await test('Checkpoint text and attachments stay out of the live prompt', () => {
+    const checkpoint = { role: 'user', source: { kind: 'compact-checkpoint' }, content: [
+      { type: 'text', text: 'Old instructions' }, { type: 'file', attachment: { name: 'old' } },
+    ] };
+    const current = { role: 'user', content: 'Continue' };
+    assert.deepEqual(extractLatestUserTurnBlocks([checkpoint, current]), { text: 'Continue', imageBlocks: [], fileBlocks: [] });
+    assert.deepEqual(extractLatestUserTurnBlocks([checkpoint]), { text: '', imageBlocks: [], fileBlocks: [] });
+  });
+
+  await test('Long DSH checkpoints leave room for the latest exchange', () => {
+    const history = extractPriorMessagesTranscript([
+      { role: 'user', source: { kind: 'compact-checkpoint' }, content: 'Original task ' + 'x'.repeat(20000) },
+      { role: 'user', content: 'Keep README' }, { role: 'assistant', content: 'Agreed' },
+      { role: 'user', content: 'Continue' },
+    ]);
+    assert.match(history, /^\[Checkpoint\]\nOriginal task[\s\S]*Keep README[\s\S]*Agreed/);
+    assert.ok(history.length <= 16000);
+    assert.doesNotMatch(history, /Continue/);
   });
 
   await test('DSH checkpoints retain task and progress without treating control messages as turns', async () => {

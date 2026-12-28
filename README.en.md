@@ -54,6 +54,14 @@ You can also search for `@gufch3/dsh-multi-agent` in `dshmarket` ([DSH Plugin Ma
 2. Under **Hosts**, open Local or add an SSH host, click **Test**, and sign in (Codex supports browser OAuth, device code, and API key). Live quota meters appear below each signed-in engine.
 3. Click **Add workspace**, pick a local or SSH folder, and select an Antigravity or Codex model directly in **Standard** mode.
 
+### Long conversations and model switching
+
+Switch to DeepSeek to add instructions, then switch back to Codex or Antigravity in the same conversation. The plugin passes the intervening turns to the original thread. Handoffs are limited to about 16,000 characters and may omit older details.
+
+By default, Antigravity runs `/compact` before the next turn at 80% of the context window or 300,000 tokens, whichever comes first. This applies to existing main sessions that support the command. Adjust the threshold or turn it off in **Settings → External Agents → Antigravity**.
+
+When DSH selects either external engine for compaction, the plugin extracts the task, recent instructions and replies locally. For a model-written summary, set `summarizationProvider` and `summarizationModel` in DSH's `dsh-compaction-basic` configuration to a route that supports summarization.
+
 ## Requirements
 
 - Node.js `^24.22.3 || >=26.13.1` and DSH `>=0.3.0-rc.1 <0.4.0`.

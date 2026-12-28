@@ -624,6 +624,23 @@ export async function run({ test, tmpRoot, REPO_ROOT, mountTestPlugin }) {
     const { inputTokens, cacheReadTokens, cacheWriteTokens } = usages[0];
     assert.equal(inputTokens + cacheReadTokens + cacheWriteTokens, 210);
 
+    // Two prompts in one interactive turn are billed separately but share a context window.
+    promptHistory.length = 0;
+    const prompt = fakeClient.prompt;
+    fakeClient.prompt = async (...args) => {
+      const send = listener;
+      listener = update => { if (update.sessionUpdate !== 'usage_update') send(update); };
+      try { return await prompt(...args); } finally { listener = send; }
+    };
+    const noMeter = await Array.fromAsync(driver.stream({
+      sessionId: 'sess-ask-1', model: 'gemini-4-neon',
+      messages: [{ role: 'user', content: 'Retry without meter' }],
+    }));
+    fakeClient.prompt = prompt;
+    assert.equal(promptHistory.length, 2);
+    assert.equal(noMeter.find(c => c.type === 'usage').usage.totalTokens, 300);
+    assert.equal(store.getLink('sess-ask-1', 'antigravity').lastUsedTokens, 150);
+
     // 3. Subagent fallback: never calls userQuestions.ask on origin==='subagent'; renders readable Markdown instead
     promptHistory.length = 0;
     askCalls.length = 0;

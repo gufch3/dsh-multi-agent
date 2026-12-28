@@ -1,4 +1,3 @@
-import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import filePaths from './client/modules/file-paths.cjs';
@@ -14,7 +13,7 @@ const MAX_HUNK_EDITS = 200;
  * (Antigravity ACP & Codex app-server).
  *
  * Emits durable non-surface DSH plugin records (`plugin:agent-bridge/tool`,
- * marked `ignorable: true` via `@deepseek-ai/dsh-session`'s `appendPluginRecord`)
+ * marked `ignorable: true` via `@deepseek-ai/dsh-session-store`'s `appendPluginRecord`)
  * so `dsh-client-ui-conversation` + `conversation.chat.node` render native
  * monochrome single-line collapsible tool rows (matching DSH's own UI) while
  * remaining 100% compatible with DSH v4 fail-closed persistence replay.
@@ -23,115 +22,40 @@ const MAX_HUNK_EDITS = 200;
 export const EXTERNAL_TOOL_EVENT_TYPE = 'plugin:agent-bridge/tool';
 
 let cachedAppendPluginRecord = null;
-let negativeResolvedWithCtx = false;
 let pendingResolvePromise = null;
 let warnedMissingPluginRecordApi = false;
 
-/**
- * Resolve DSH's live host `appendPluginRecord` export.
- * DSH 0.3+ exports `appendPluginRecord` from `@deepseek-ai/dsh-session-store`
- * (DSH 0.2.x exported it from `@deepseek-ai/dsh-session`). Must resolve the exact
- * singleton loaded by the running DSH host because `appendPluginRecord` accesses
- * module-private Session commit state.
- */
-const SESSION_STORE_PACKAGES = ['@deepseek-ai/dsh-session-store', '@deepseek-ai/dsh-session'];
+// DSH 0.3+ owns the session commit state. Use the host's session-store peer,
+// including when a linked plugin has no node_modules of its own.
+const SESSION_STORE = '@deepseek-ai/dsh-session-store';
 
-export async function resolveAppendPluginRecord(ctx = null, logger = null) {
-  if (typeof cachedAppendPluginRecord === 'function') {
-    return cachedAppendPluginRecord;
+async function loadSessionStore(ctx) {
+  try {
+    return await import(SESSION_STORE);
+  } catch {
+    const anchor = ctx?.get?.('profileContext')?.installAnchor;
+    if (!anchor) return null;
+    const pkg = ctx.get('pluginPackages')?.packageOf(SESSION_STORE, pathToFileURL(anchor).href);
+    if (pkg?.name !== SESSION_STORE || !pkg.manifest?.main) return null;
+    return import(pathToFileURL(path.resolve(pkg.dir, pkg.manifest.main)).href);
   }
-  if (negativeResolvedWithCtx) {
-    return null;
-  }
-  if (pendingResolvePromise) {
-    return pendingResolvePromise;
-  }
-
-  pendingResolvePromise = (async () => {
-    // 1. Primary path: host runtime interception routes peerDependencies to the live singleton
-    for (const pkgName of SESSION_STORE_PACKAGES) {
-      try {
-        const mod = await import(pkgName);
-        if (typeof mod?.appendPluginRecord === 'function') {
-          cachedAppendPluginRecord = mod.appendPluginRecord;
-          return cachedAppendPluginRecord;
-        }
-      } catch {}
-    }
-
-    // 2. Fallback via Cordis pluginPackages runtime resolution table
-    let pluginPackages = null;
-    let entries = null;
-    let anchorUrl;
-    try {
-      pluginPackages = ctx?.get?.('pluginPackages') || null;
-      entries = pluginPackages?.resolution?.entries || null;
-      const installAnchor = ctx?.get?.('profileContext')?.installAnchor;
-      if (typeof installAnchor === 'string' && installAnchor.trim()) {
-        anchorUrl = pathToFileURL(installAnchor).href;
-      }
-    } catch {}
-    for (const pkgName of SESSION_STORE_PACKAGES) {
-      try {
-        const entry = Array.isArray(entries)
-          ? entries.find((item) => item?.name === pkgName && typeof item?.packageDir === 'string')
-          : null;
-        const pkgDir = entry?.packageDir
-          || pluginPackages?.packageOf?.(pkgName, anchorUrl)?.dir;
-        if (pkgDir) {
-          let entryFile = 'lib/index.js';
-          try {
-            const manifest = JSON.parse(fs.readFileSync(path.join(pkgDir, 'package.json'), 'utf8'));
-            if (typeof manifest?.main === 'string' && manifest.main.trim()) {
-              entryFile = manifest.main.trim();
-            }
-          } catch {}
-          const targetUrl = pathToFileURL(path.resolve(pkgDir, entryFile)).href;
-          const mod = await import(targetUrl);
-          if (typeof mod?.appendPluginRecord === 'function') {
-            cachedAppendPluginRecord = mod.appendPluginRecord;
-            return cachedAppendPluginRecord;
-          }
-        }
-      } catch {}
-    }
-
-    // 3. Fallback via Cordis Loader internal ESM importer anchored at the DSH install
-    let internal = null;
-    try {
-      internal = ctx?.get?.('loader')?.internal || null;
-    } catch {}
-    if (anchorUrl && typeof internal?.import === 'function') {
-      for (const pkgName of SESSION_STORE_PACKAGES) {
-        try {
-          const mod = await internal.import(pkgName, anchorUrl, {});
-          if (typeof mod?.appendPluginRecord === 'function') {
-            cachedAppendPluginRecord = mod.appendPluginRecord;
-            return cachedAppendPluginRecord;
-          }
-        } catch {}
-      }
-    }
-
-    if (pluginPackages || anchorUrl) {
-      negativeResolvedWithCtx = true;
-    }
-    if (!warnedMissingPluginRecordApi) {
-      warnedMissingPluginRecordApi = true;
-      logger?.warn?.(
-        '[dsh-agent-bridge] @deepseek-ai/dsh-session-store appendPluginRecord unavailable; falling back to plain tool trajectory to avoid writing non-ignorable session events'
-      );
-    }
-    return null;
-  })().finally(() => {
-    pendingResolvePromise = null;
-  });
-
-  return pendingResolvePromise;
 }
 
-export function getCachedAppendPluginRecord() {
-  return cachedAppendPluginRecord;
+export async function resolveAppendPluginRecord(ctx = null, logger = null) {
+  if (cachedAppendPluginRecord) return cachedAppendPluginRecord;
+  if (pendingResolvePromise) return pendingResolvePromise;
+  pendingResolvePromise = loadSessionStore(ctx).catch(() => null).then((store) => {
+    if (typeof store?.appendPluginRecord === 'function') {
+      cachedAppendPluginRecord = store.appendPluginRecord;
+    } else if (!warnedMissingPluginRecordApi && logger?.warn) {
+      warnedMissingPluginRecordApi = true;
+      logger.warn('[dsh-agent-bridge] DSH session-store unavailable; using plain tool output');
+    }
+    return cachedAppendPluginRecord;
+  }).finally(() => {
+    pendingResolvePromise = null;
+  });
+  return pendingResolvePromise;
 }
 
 export function primeAppendPluginRecord(ctx = null, logger = null) {

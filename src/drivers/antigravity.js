@@ -22,6 +22,7 @@ import {
   getDriverRuntimeStatus,
   hasActiveTurnsForHost,
   isConversationRewound,
+  resumeTranscript,
   pickDefaultModelSelection,
   readDriverLifecycleConfig,
   recordLearnedContextWindow,
@@ -1640,8 +1641,7 @@ export class AntigravityDriver {
           isBtwNode,
           isFreshPromoted: false,
           reusedExisting: true,
-          needsTranscriptSeed: Boolean(switchedFromOtherEngine && !isBtwNode),
-          seedReason: switchedFromOtherEngine ? 'seeded' : '',
+          ...resumeTranscript(existing.syncedUserTurns, currentPrior, switchedFromOtherEngine),
           promoInfo: null,
         };
       }
@@ -2078,7 +2078,7 @@ export class AntigravityDriver {
             }
           }
         } else if (ensured.isFreshPromoted || ensured.needsTranscriptSeed) {
-          const priorSeed = extractPriorMessagesTranscript(options.messages, 16000);
+          const priorSeed = extractPriorMessagesTranscript(options.messages, 16000, ensured.skipTurns);
           const parentSnap = ensured.promoInfo?.sourceBtwMeta?.parentContextText || '';
           const parts = [];
           if (parentSnap) {
@@ -2105,6 +2105,7 @@ export class AntigravityDriver {
         const MAX_ASK_ROUNDS = 6;
         let currentPromptText = wirePromptText;
         let stopReason = null;
+        let lastPromptTokens = 0;
         const aggUsage = {
           inputTokens: 0,
           outputTokens: 0,
@@ -2208,6 +2209,7 @@ export class AntigravityDriver {
               }
             }
           }
+          latestUsageUpdate.used = 0;
           const res = await client.prompt(
             acpSessionId,
             promptBlocks,
@@ -2222,7 +2224,10 @@ export class AntigravityDriver {
             const out = toNonNegInt(res.usage.outputTokens);
             const total = toNonNegInt(res.usage.totalTokens);
             const thoughtTokens = toNonNegInt(res.usage.thoughtTokens);
-            aggUsage.inputTokens += uncachedPromptTokens(rawIn, cachedRead, cachedWrite, out, total, thoughtTokens);
+            const uncached = uncachedPromptTokens(rawIn, cachedRead, cachedWrite, out, total, thoughtTokens);
+            // Billing accumulates across ask_question rounds. Context occupancy does not.
+            lastPromptTokens = uncached + cachedRead + cachedWrite;
+            aggUsage.inputTokens += uncached;
             aggUsage.outputTokens += out;
             aggUsage.cacheReadTokens += cachedRead;
             aggUsage.cacheWriteTokens += cachedWrite;
@@ -2302,10 +2307,7 @@ export class AntigravityDriver {
         } else {
           const link = this.store.getLink(dshSessionId);
           if (!ensured.isBtwNode && link?.engine === 'antigravity' && link.acpSessionId === acpSessionId) {
-            const turnUsed = toNonNegInt(latestUsageUpdate.used)
-              || (finalUsage
-                ? toNonNegInt(finalUsage.inputTokens) + toNonNegInt(finalUsage.cacheReadTokens) + toNonNegInt(finalUsage.cacheWriteTokens)
-                : 0);
+            const turnUsed = toNonNegInt(latestUsageUpdate.used) || lastPromptTokens;
             const prevCompacted = toNonNegInt(link.lastCompactedAtUsed);
             const nextCompacted = turnUsed > 0 && prevCompacted > 0 && turnUsed < prevCompacted
               ? 0

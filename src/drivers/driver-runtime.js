@@ -121,6 +121,21 @@ export function isConversationRewound(recorded, currentPrior) {
   return false;
 }
 
+// Host-generated wakeups can be live prompts, but must not count as user turns.
+export function isPromptMessage(message) {
+  const kind = String(message?.source?.kind || '');
+  return message?.role === 'user' && kind !== 'runtime-context' && kind !== 'compact-checkpoint' && !kind.startsWith('plugin:');
+}
+
+// Native DSH models leave the active external link unchanged. Count completed
+// user turns to find the gap even when the same external thread resumes.
+export function resumeTranscript(recorded, prior, switched) {
+  const count = recorded?.count;
+  const missed = prior && Number.isInteger(count) && count >= 0 && prior.count > count;
+  if (!prior || (!missed && !switched)) return { needsTranscriptSeed: false };
+  return { needsTranscriptSeed: true, seedReason: 'seeded', skipTurns: missed ? count : 0 };
+}
+
 export function extractLatestUserPrompt(messages = []) {
   let lastAssistantIdx = -1;
   for (let i = messages.length - 1; i >= 0; i--) {
@@ -132,9 +147,7 @@ export function extractLatestUserPrompt(messages = []) {
   const trailing = messages.slice(lastAssistantIdx + 1);
   const parts = [];
   for (const m of trailing) {
-    if (m?.role !== 'user') continue;
-    const srcKind = String(m.source?.kind || '');
-    if (srcKind === 'runtime-context' || srcKind === 'compact-checkpoint' || srcKind.startsWith('plugin:')) continue;
+    if (!isPromptMessage(m)) continue;
     if (typeof m.content === 'string') {
       if (m.content.trim()) parts.push(m.content);
     } else if (Array.isArray(m.content)) {
@@ -150,8 +163,7 @@ export function extractLatestUserPrompt(messages = []) {
 
   for (let i = messages.length - 1; i >= 0; i--) {
     const m = messages[i];
-    const srcKind = String(m?.source?.kind || '');
-    if (m?.role === 'user' && srcKind !== 'runtime-context' && srcKind !== 'compact-checkpoint' && !srcKind.startsWith('plugin:')) {
+    if (isPromptMessage(m)) {
       if (typeof m.content === 'string') return m.content;
       if (Array.isArray(m.content)) {
         const t = m.content.filter((b) => b?.type === 'text').map((b) => b.text).join('\n');
@@ -196,7 +208,7 @@ function recentWithin(entries, maxChars) {
  * Extract prior seeded conversation turns (before the latest user message) when
  * a forked/promoted standalone session runs its first turn on a fresh backend session.
  */
-export function extractPriorMessagesTranscript(messages = [], maxChars = 16000) {
+export function extractPriorMessagesTranscript(messages = [], maxChars = 16000, skipTurns = 0) {
   if (!Array.isArray(messages) || messages.length === 0) return '';
   let lastAssistantIdx = -1;
   for (let i = messages.length - 1; i >= 0; i--) {
@@ -208,14 +220,26 @@ export function extractPriorMessagesTranscript(messages = [], maxChars = 16000) 
   if (lastAssistantIdx < 0) return '';
 
   const entries = [];
+  let checkpoint = '';
+  let seen = 0;
   for (const m of messages.slice(0, lastAssistantIdx + 1)) {
+    if (isRealUserTurn(m)) seen++;
+    if (skipTurns && seen <= skipTurns) continue;
+    if (m?.source?.kind === 'compact-checkpoint') {
+      checkpoint = '[Checkpoint]\n' + contentText(m.content);
+      entries.length = 0;
+      continue;
+    }
     if (String(m?.source?.kind || '').startsWith('plugin:')) continue;
-    const line = m.source?.kind === 'compact-checkpoint'
-      ? '[Checkpoint]\n' + contentText(m.content).slice(0, maxChars - 16)
-      : transcriptLine(m, 2500);
+    const line = transcriptLine(m, 2500);
     if (line) entries.push(line);
   }
-  return entries.length === 0 ? '' : recentWithin(entries, maxChars).join('\n\n');
+  // Keep the checkpoint even when it alone would fill the handoff budget.
+  const reserved = Math.min(checkpoint.length, Math.floor(maxChars / 2));
+  const recent = recentWithin(entries, maxChars - reserved - (reserved ? 2 : 0)).join('\n\n').slice(0, maxChars);
+  if (!checkpoint || !recent) return (checkpoint || recent).slice(0, maxChars);
+  const room = maxChars - recent.length - 2;
+  return room > 0 ? checkpoint.slice(0, room) + '\n\n' + recent : recent;
 }
 
 // DSH appends its own instruction to the shadowed span. Never treat it as

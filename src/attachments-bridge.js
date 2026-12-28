@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { isPromptMessage } from './drivers/driver-runtime.js';
 import fs from 'node:fs';
 import { spawn } from 'node:child_process';
 import { buildSshBaseArgs, posixPathExpr, shellQuote } from './host-runner.js';
@@ -68,9 +69,7 @@ export function extractLatestUserTurnBlocks(messages = []) {
     const imageBlocks = [];
     const fileBlocks = [];
     for (const m of slice) {
-      if (m?.role !== 'user') continue;
-      const srcKind = String(m.source?.kind || '');
-      if (srcKind === 'runtime-context' || srcKind.startsWith('plugin:')) continue;
+      if (!isPromptMessage(m)) continue;
       if (typeof m.content === 'string') {
         if (m.content.trim()) textParts.push(m.content);
         continue;
@@ -101,8 +100,7 @@ export function extractLatestUserTurnBlocks(messages = []) {
 
   for (let i = messages.length - 1; i >= 0; i--) {
     const m = messages[i];
-    const srcKind = String(m?.source?.kind || '');
-    if (m?.role === 'user' && srcKind !== 'runtime-context' && !srcKind.startsWith('plugin:')) {
+    if (isPromptMessage(m)) {
       const fallback = collectFrom([m]);
       if (fallback.text || fallback.imageBlocks.length > 0 || fallback.fileBlocks.length > 0) {
         return fallback;

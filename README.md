@@ -54,6 +54,14 @@ dsh plugin --profile <profile> add https://github.com/gufch3/dsh-multi-agent/rel
 2. 在 **主机** 里展开本机或添加 SSH 主机，点击 **探测** 后完成登录（Codex 支持浏览器 OAuth、设备码和 API Key），登录后即可在卡片下方看到实时额度。
 3. 点左侧栏 **添加工作区** 选择本机或 SSH 目录，在 **标准模式** 下直接选择 Antigravity 或 Codex 模型即可开始使用。
 
+### 长对话与模型切换
+
+在同一会话切到 DeepSeek 补充要求，再切回 Codex 或 Antigravity，插件会把中间的对话补给原线程。交接文本最多约 16,000 个字符，较早的内容可能被截断。
+
+Antigravity 默认在上下文占用达到窗口的 80% 或 30 万 token 时，于下一轮开始前执行 `/compact`，以先达到的阈值为准。仅对支持该命令的已有主会话生效。可在 **设置 → 外部 Agent → Antigravity** 调整阈值或关闭自动压缩。
+
+DSH 压缩会话历史时，如果选用这两个外部引擎生成交接内容，插件会在本地摘录任务、近期要求和答复。需要模型撰写摘要时，可在 DSH 的 `dsh-compaction-basic` 中指定支持摘要的 `summarizationProvider` 和 `summarizationModel`。
+
 ## 前置条件
 
 - Node.js `^24.22.3 || >=26.13.1`，DSH `>=0.3.0-rc.1 <0.4.0`。

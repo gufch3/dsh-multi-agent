@@ -26,6 +26,7 @@ import {
   getDriverRuntimeStatus,
   hasActiveTurnsForHost,
   isConversationRewound,
+  resumeTranscript,
   pickDefaultModelSelection,
   readDriverLifecycleConfig,
   recordLearnedContextWindow,
@@ -735,8 +736,7 @@ export class CodexDriver {
           sel,
           isBtwNode,
           promotedViaFork: false,
-          needsTranscriptSeed: Boolean(switchedFromOtherEngine && !isBtwNode),
-          seedReason: switchedFromOtherEngine ? 'seeded' : '',
+          ...resumeTranscript(existing.syncedUserTurns, currentPrior, switchedFromOtherEngine),
           promoInfo: null,
         };
       }
@@ -1340,7 +1340,7 @@ export class CodexDriver {
             ? `[说明：本会话已由旁路/分支对话转为独立对话，当前处于只读/规划模式，请直接回应以下最新消息。]\n\n${promptText}`
             : `[说明：本会话已由旁路/分支对话转为独立主对话，现已恢复正常读写与命令权限，请直接回应以下最新消息。]\n\n${promptText}`;
         } else if (ensured.needsTranscriptSeed) {
-          const priorSeed = extractPriorMessagesTranscript(options.messages, 16000);
+          const priorSeed = extractPriorMessagesTranscript(options.messages, 16000, ensured.skipTurns);
           const parentSnap = ensured.promoInfo?.sourceBtwMeta?.parentContextText || '';
           const parts = [];
           if (parentSnap) {
