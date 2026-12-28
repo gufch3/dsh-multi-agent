@@ -23,6 +23,7 @@ const { useBridgeI18n, translateMessage } = require('./i18n.cjs');
 
 const ENGINES = { antigravity: 'Antigravity', codex: 'Codex' };
 const EFFORTS = new Set(['minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
+const AUTO_COMPACT_PRESETS = [150000, 200000, 250000, 300000, 400000, 500000];
 let triedLocalProbes = false;
 let settingsBusyKey = '';
 const settingsViews = new Set();
@@ -160,6 +161,35 @@ function EngineSettings({ id, engine, save, busy }) {
             onClick: () => setExpanded(!expanded),
             children: t('settings.modelCount', { visible: visible.length, total: models.length }) + (expanded ? ' ▴' : ' ▾'),
           }),
+        ],
+      }),
+      id === 'antigravity' && jsxs('div', {
+        className: 'dab-engine-settings-row dab-engine-compact-row',
+        children: [
+          jsx(Toggle, {
+            label: t('settings.autoCompact'),
+            title: t('settings.autoCompactHint'),
+            checked: engine.autoCompact !== false,
+            disabled,
+            onChange: (autoCompact) => save({ autoCompact }),
+          }),
+          engine.autoCompact !== false && (() => {
+            const currentThreshold = Number(engine.autoCompactThreshold) > 0 ? Math.round(Number(engine.autoCompactThreshold)) : 0;
+            const values = currentThreshold > 0 && !AUTO_COMPACT_PRESETS.includes(currentThreshold)
+              ? [...AUTO_COMPACT_PRESETS, currentThreshold].sort((a, b) => a - b)
+              : AUTO_COMPACT_PRESETS;
+            const formatThreshold = (tokens) => (tokens % 1000 === 0 ? `${tokens / 1000}K` : String(tokens));
+            return jsx(NativeMenuSelect, {
+              label: t('settings.autoCompactThreshold'),
+              selectedId: String(currentThreshold),
+              disabled,
+              onSelect: (nextId) => save({ autoCompactThreshold: Number(nextId) || 0 }),
+              items: [
+                { id: '0', label: t('settings.autoCompactAuto') },
+                ...values.map((tokens) => ({ id: String(tokens), label: formatThreshold(tokens) })),
+              ],
+            });
+          })(),
         ],
       }),
       expanded && jsxs('div', {

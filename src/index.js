@@ -1004,7 +1004,11 @@ function mountPlugin(ctx, config = {}, { detectRestartCapability, scheduleRestar
         } else if (agHiddenChanged) {
           ctx.emit?.('llm/models-updated', ANTIGRAVITY_PROVIDER_ID);
         }
-        if (prevAntigravity.defaultCliPath !== nextAntigravity.defaultCliPath) {
+        if (
+          prevAntigravity.defaultCliPath !== nextAntigravity.defaultCliPath
+          || prevAntigravity.autoCompact !== nextAntigravity.autoCompact
+          || prevAntigravity.autoCompactThreshold !== nextAntigravity.autoCompactThreshold
+        ) {
           await disposeDriverSafely(antigravity);
         }
 

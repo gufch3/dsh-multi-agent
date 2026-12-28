@@ -216,6 +216,24 @@ export function extractPriorMessagesTranscript(messages = [], maxChars = 16000) 
   return entries.length === 0 ? '' : recentWithin(entries, maxChars).join('\n\n');
 }
 
+export function isTitlePurpose(purpose) {
+  return String(purpose || '').trim().toLowerCase() === 'session-title';
+}
+
+export function buildUnsupportedPurposeFailure(purpose, engineName = 'External agent') {
+  const kind = String(purpose || '').trim();
+  if (kind === 'compaction') {
+    return {
+      code: 'INVALID_REQUEST',
+      message: `${engineName} compacts its own conversation context; DSH surface summarization is skipped to prevent replacing history with a truncated title. Use /compact or engine auto-compaction instead.`,
+    };
+  }
+  return {
+    code: 'INVALID_REQUEST',
+    message: `${engineName} does not support auxiliary request purpose "${kind}".`,
+  };
+}
+
 export function extractPurposeTitle(messages = [], fallback = 'Antigravity 对话') {
   const unwrapJsonText = (raw) => {
     const s = String(raw || '').trim();

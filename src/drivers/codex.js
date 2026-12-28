@@ -11,6 +11,7 @@ import { ENGINE_CAPABILITIES } from './capabilities.js';
 import {
   AsyncQueue,
   buildAgentTranscriptSnapshot,
+  buildUnsupportedPurposeFailure,
   btwParentAgent,
   createContextWindowReporter,
   disposeAllDriverHosts,
@@ -26,6 +27,7 @@ import {
   getDriverRuntimeStatus,
   hasActiveTurnsForHost,
   isConversationRewound,
+  isTitlePurpose,
   pickDefaultModelSelection,
   readDriverLifecycleConfig,
   recordLearnedContextWindow,
@@ -968,11 +970,21 @@ export class CodexDriver {
 
   async *stream(options) {
     if (options.purpose) {
-      const title = extractPurposeTitle(options.messages, 'Codex 对话');
-      yield { type: 'block-start', index: 0, blockType: 'text' };
-      yield { type: 'text-delta', index: 0, text: title };
-      yield { type: 'block-end', index: 0, block: { type: 'text', text: title } };
-      yield { type: 'finish', reason: { kind: 'stop' } };
+      if (isTitlePurpose(options.purpose)) {
+        const title = extractPurposeTitle(options.messages, 'Codex 对话');
+        yield { type: 'block-start', index: 0, blockType: 'text' };
+        yield { type: 'text-delta', index: 0, text: title };
+        yield { type: 'block-end', index: 0, block: { type: 'text', text: title } };
+        yield { type: 'finish', reason: { kind: 'stop' } };
+        return;
+      }
+      yield {
+        type: 'finish',
+        reason: {
+          kind: 'error',
+          failure: buildUnsupportedPurposeFailure(options.purpose, 'Codex'),
+        },
+      };
       return;
     }
 

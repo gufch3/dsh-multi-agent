@@ -1799,6 +1799,9 @@ window.__ModuleLoader__.load({
         .dab-engine-settings-row {
           flex-wrap: wrap;
         }
+        .dab-engine-compact-row {
+          margin-top: 8px;
+        }
         .dab-account-label {
           max-width: 240px;
           overflow: hidden;
@@ -2391,6 +2394,10 @@ window.__ModuleLoader__.load({
         'settings.modelCount': '模型 {visible}/{total}',
         'settings.keepModel': '至少保留一个可见模型',
         'settings.showAllModels': '全部显示',
+        'settings.autoCompact': '自动压缩上下文',
+        'settings.autoCompactHint': '在下一轮开始前自动执行 /compact，并在手动指定阈值时同步传给 agy acp 的 AGY_CLI_AUTO_COMPACT_OVERRIDE。',
+        'settings.autoCompactThreshold': '压缩阈值',
+        'settings.autoCompactAuto': '默认 (≤300K / 80%)',
         'settings.saved': '已保存',
         'settings.savedDeferred': '已保存，将在当前运行中的任务结束后生效',
         'settings.native': '跨引擎子对话',
@@ -2760,6 +2767,10 @@ window.__ModuleLoader__.load({
         'settings.modelCount': 'Models {visible}/{total}',
         'settings.keepModel': 'Keep at least one model visible',
         'settings.showAllModels': 'Show all',
+        'settings.autoCompact': 'Auto-compact context',
+        'settings.autoCompactHint': 'Run /compact before the next turn when context grows large, and forward explicit thresholds to agy acp via AGY_CLI_AUTO_COMPACT_OVERRIDE.',
+        'settings.autoCompactThreshold': 'Compact threshold',
+        'settings.autoCompactAuto': 'Auto (≤300K / 80%)',
         'settings.saved': 'Saved',
         'settings.savedDeferred': 'Saved — applies after active tasks finish',
         'settings.native': 'Cross-engine child conversations',
@@ -4774,6 +4785,7 @@ window.__ModuleLoader__.load({
 
       const ENGINES = { antigravity: 'Antigravity', codex: 'Codex' };
       const EFFORTS = new Set(['minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
+      const AUTO_COMPACT_PRESETS = [150000, 200000, 250000, 300000, 400000, 500000];
       let triedLocalProbes = false;
       let settingsBusyKey = '';
       const settingsViews = new Set();
@@ -4911,6 +4923,35 @@ window.__ModuleLoader__.load({
                   onClick: () => setExpanded(!expanded),
                   children: t('settings.modelCount', { visible: visible.length, total: models.length }) + (expanded ? ' ▴' : ' ▾'),
                 }),
+              ],
+            }),
+            id === 'antigravity' && jsxs('div', {
+              className: 'dab-engine-settings-row dab-engine-compact-row',
+              children: [
+                jsx(Toggle, {
+                  label: t('settings.autoCompact'),
+                  title: t('settings.autoCompactHint'),
+                  checked: engine.autoCompact !== false,
+                  disabled,
+                  onChange: (autoCompact) => save({ autoCompact }),
+                }),
+                engine.autoCompact !== false && (() => {
+                  const currentThreshold = Number(engine.autoCompactThreshold) > 0 ? Math.round(Number(engine.autoCompactThreshold)) : 0;
+                  const values = currentThreshold > 0 && !AUTO_COMPACT_PRESETS.includes(currentThreshold)
+                    ? [...AUTO_COMPACT_PRESETS, currentThreshold].sort((a, b) => a - b)
+                    : AUTO_COMPACT_PRESETS;
+                  const formatThreshold = (tokens) => (tokens % 1000 === 0 ? `${tokens / 1000}K` : String(tokens));
+                  return jsx(NativeMenuSelect, {
+                    label: t('settings.autoCompactThreshold'),
+                    selectedId: String(currentThreshold),
+                    disabled,
+                    onSelect: (nextId) => save({ autoCompactThreshold: Number(nextId) || 0 }),
+                    items: [
+                      { id: '0', label: t('settings.autoCompactAuto') },
+                      ...values.map((tokens) => ({ id: String(tokens), label: formatThreshold(tokens) })),
+                    ],
+                  });
+                })(),
               ],
             }),
             expanded && jsxs('div', {

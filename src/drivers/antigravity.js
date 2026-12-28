@@ -1,10 +1,12 @@
 import os from 'node:os';
 import { createFileLinkStreamFilter } from '../file-links.js';
+import { DEFAULT_ANTIGRAVITY_AUTO_COMPACT_TOKENS } from '../store.js';
 import { AcpProcessClient, DEFAULT_ANTIGRAVITY_MODELS } from './acp-client.js';
 import { ENGINE_CAPABILITIES } from './capabilities.js';
 import {
   AsyncQueue,
   buildAgentTranscriptSnapshot,
+  buildUnsupportedPurposeFailure,
   btwParentAgent,
   createContextWindowReporter,
   disposeAllDriverHosts,
@@ -20,6 +22,7 @@ import {
   getDriverRuntimeStatus,
   hasActiveTurnsForHost,
   isConversationRewound,
+  isTitlePurpose,
   pickDefaultModelSelection,
   readDriverLifecycleConfig,
   recordLearnedContextWindow,
@@ -303,6 +306,56 @@ export function inferAntigravityContextWindow(modelId, explicitWindow = null) {
   if (/gpt-oss/.test(id)) return 128000;
   if (/^gpt-/.test(id)) return 400000;
   return 1048576; // Gemini and unknown Antigravity models
+}
+
+export function parseAgyCompactOverride(raw, contextWindow = 0) {
+  const text = String(raw ?? '').trim().toLowerCase();
+  if (!text) return 0;
+  const win = toNonNegInt(contextWindow);
+  let tokens = 0;
+  if (text.endsWith('%')) {
+    const pct = Number(text.slice(0, -1).trim());
+    if (!Number.isFinite(pct) || pct <= 0 || pct > 100 || win <= 0) return 0;
+    tokens = Math.floor((win * pct) / 100);
+  } else {
+    const m = text.match(/^(\d+(?:\.\d+)?)\s*(k|m)?$/);
+    if (!m) return 0;
+    const mult = m[2] === 'm' ? 1000000 : (m[2] === 'k' ? 1000 : 1);
+    tokens = Math.round(Number(m[1]) * mult);
+  }
+  if (!Number.isFinite(tokens) || tokens <= 0) return 0;
+  return win > 0 ? Math.min(tokens, Math.floor(win * 0.95)) : tokens;
+}
+
+export function resolveAntigravityAutoCompactThreshold({ contextWindow = 0, engineConfig = {}, hostEnv = {} } = {}) {
+  if (engineConfig?.autoCompact === false) return 0;
+  const win = toNonNegInt(contextWindow);
+  const envRaw = hostEnv?.AGY_CLI_AUTO_COMPACT_OVERRIDE;
+  if (typeof envRaw === 'string' && envRaw.trim()) {
+    const fromEnv = parseAgyCompactOverride(envRaw, win);
+    if (fromEnv > 0) return fromEnv;
+  }
+  const configured = toNonNegInt(engineConfig?.autoCompactThreshold);
+  if (configured > 0) {
+    return win > 0 ? Math.min(configured, Math.floor(win * 0.9)) : configured;
+  }
+  if (win <= 0) return DEFAULT_ANTIGRAVITY_AUTO_COMPACT_TOKENS;
+  return Math.min(Math.floor(win * 0.8), DEFAULT_ANTIGRAVITY_AUTO_COMPACT_TOKENS);
+}
+
+export function shouldAutoCompactAntigravity({ usedTokens = 0, thresholdTokens = 0, lastCompactedAtUsed = 0 } = {}) {
+  const used = toNonNegInt(usedTokens);
+  const threshold = toNonNegInt(thresholdTokens);
+  const compactedAt = toNonNegInt(lastCompactedAtUsed);
+  if (threshold <= 0 || used <= 0 || used < threshold) return false;
+  if (compactedAt > 0) {
+    const minGrowth = Math.min(
+      Math.max(32000, Math.round(threshold * 0.25)),
+      Math.round(threshold * 0.5)
+    );
+    if (used < compactedAt + minGrowth) return false;
+  }
+  return true;
 }
 
 export function buildGroupedCatalog(rawModels) {
@@ -1587,6 +1640,7 @@ export class AntigravityDriver {
           sel: desiredModelKey ? sel : this.resolveAcpModelSelection(rec.model, rec.thoughtLevel),
           isBtwNode,
           isFreshPromoted: false,
+          reusedExisting: true,
           needsTranscriptSeed: Boolean(switchedFromOtherEngine && !isBtwNode),
           seedReason: switchedFromOtherEngine ? 'seeded' : '',
           promoInfo: null,
@@ -1677,6 +1731,7 @@ export class AntigravityDriver {
       sel: resolvedSel,
       isBtwNode,
       isFreshPromoted,
+      reusedExisting: false,
       needsTranscriptSeed: !isBtwNode && (!rewound || currentPrior.count > 0),
       seedReason: recoveringHistory ? 'recovered' : (isFreshPromoted ? 'promoted' : 'seeded'),
       promoInfo,
@@ -1684,13 +1739,24 @@ export class AntigravityDriver {
   }
 
   async *stream(options) {
-    // Handle lightweight metadata purposes (e.g., auto session title generation) deterministically
+    // Handle session title generation deterministically; fail closed on other auxiliary
+    // purposes (especially `compaction`, which must never replace history with a short title).
     if (options.purpose) {
-      const title = extractPurposeTitle(options.messages);
-      yield { type: 'block-start', index: 0, blockType: 'text' };
-      yield { type: 'text-delta', index: 0, text: title };
-      yield { type: 'block-end', index: 0, block: { type: 'text', text: title } };
-      yield { type: 'finish', reason: { kind: 'stop' } };
+      if (isTitlePurpose(options.purpose)) {
+        const title = extractPurposeTitle(options.messages);
+        yield { type: 'block-start', index: 0, blockType: 'text' };
+        yield { type: 'text-delta', index: 0, text: title };
+        yield { type: 'block-end', index: 0, block: { type: 'text', text: title } };
+        yield { type: 'finish', reason: { kind: 'stop' } };
+        return;
+      }
+      yield {
+        type: 'finish',
+        reason: {
+          kind: 'error',
+          failure: buildUnsupportedPurposeFailure(options.purpose, 'Antigravity'),
+        },
+      };
       return;
     }
 
@@ -1873,7 +1939,7 @@ export class AntigravityDriver {
         const answeredAskCallIds = new Set();
         const latestUsageUpdate = {};
 
-        client.setUpdateListener(acpSessionId, (update) => {
+        const mainUpdateListener = (update) => {
           const kind = update?.sessionUpdate;
           if (kind === 'usage_update') {
             const used = toNonNegInt(update.used);
@@ -1983,7 +2049,9 @@ export class AntigravityDriver {
               }
             }
           }
-        });
+        };
+
+        client.setUpdateListener(acpSessionId, mainUpdateListener);
 
         let wirePromptText = promptText;
         if (ensured.isBtwNode) {
@@ -2063,7 +2131,90 @@ export class AntigravityDriver {
           totalTokens: 0,
         };
 
-        for (let askRound = 0; askRound <= MAX_ASK_ROUNDS; askRound++) {
+        // Trigger native `/compact` automatically before continuing a reused ACP session
+        // whose recorded context occupancy exceeds the effective auto-compact threshold.
+        if (ensured.reusedExisting && !ensured.isBtwNode && !ensured.needsTranscriptSeed) {
+          const canCompact = this.availableCommands.length === 0
+            || this.availableCommands.some((c) => String(c?.name || '').trim().toLowerCase() === 'compact');
+          const linkBeforeTurn = this.store.getLink(dshSessionId, 'antigravity');
+          const preUsed = toNonNegInt(linkBeforeTurn?.lastUsedTokens);
+          const lastCompactedAtUsed = toNonNegInt(linkBeforeTurn?.lastCompactedAtUsed);
+          const compactThreshold = resolveAntigravityAutoCompactThreshold({
+            contextWindow: this.resolveContextWindow(options.model || sel.baseModel),
+            engineConfig: this.store.getEngineConfig('antigravity'),
+            hostEnv: route.host?.env,
+          });
+          if (
+            canCompact
+            && shouldAutoCompactAntigravity({ usedTokens: preUsed, thresholdTokens: compactThreshold, lastCompactedAtUsed })
+          ) {
+            let afterUsed = 0;
+            let contextSize = 0;
+            let compactCancelled = false;
+            let compactFailed = false;
+            client.setUpdateListener(acpSessionId, (update) => {
+              if (update?.sessionUpdate === 'usage_update') {
+                const used = toNonNegInt(update.used);
+                if (used > 0) afterUsed = used;
+                const size = toNonNegInt(update.size);
+                if (size > 0) {
+                  contextSize = size;
+                  reportContextWindow(size);
+                  this._recordLearnedContextWindow(sel.baseModel, size);
+                }
+              } else if (update?.sessionUpdate === 'available_commands_update' && Array.isArray(update.availableCommands)) {
+                this.availableCommands = update.availableCommands;
+                try { this.onAvailableCommands?.(update.availableCommands); } catch {}
+              }
+            });
+            try {
+              const compactRes = await client.prompt(
+                acpSessionId,
+                [{ type: 'text', text: '/compact' }],
+                options.signal
+              );
+              if (compactRes?.stopReason === 'cancelled' || options.signal?.aborted) {
+                compactCancelled = true;
+                stopReason = 'cancelled';
+              }
+            } catch (compactErr) {
+              if (options.signal?.aborted) throw compactErr;
+              compactFailed = true;
+              this.logger?.warn?.(
+                `[dsh-agent-bridge] Antigravity (${route.label}) auto-compact failed before turn; continuing without compacting: ${compactErr?.message || compactErr}`
+              );
+            } finally {
+              client.setUpdateListener(acpSessionId, mainUpdateListener);
+            }
+
+            if (!compactCancelled) {
+              const currentLink = this.store.getLink(dshSessionId, 'antigravity');
+              const recordedUsed = afterUsed > 0 ? afterUsed : preUsed;
+              if (currentLink?.engine === 'antigravity' && currentLink.acpSessionId === acpSessionId) {
+                this.store.setLink(dshSessionId, {
+                  ...currentLink,
+                  lastUsedTokens: recordedUsed,
+                  lastCompactedAtUsed: recordedUsed,
+                });
+              }
+              if (afterUsed > 0) latestUsageUpdate.used = afterUsed;
+              if (!compactFailed) {
+                const fmtTok = (n) => (n >= 1000 ? `${(n / 1000).toFixed(1)}K` : String(n));
+                const note = afterUsed > 0 && contextSize > 0
+                  ? `[Auto-compact] ${fmtTok(preUsed)} -> ${fmtTok(afterUsed)} / ${fmtTok(contextSize)} tokens\n`
+                  : afterUsed > 0
+                    ? `[Auto-compact] ${fmtTok(preUsed)} -> ${fmtTok(afterUsed)} tokens\n`
+                    : `[Auto-compact] Compacted context (was ${fmtTok(preUsed)} tokens)\n`;
+                ensureReasoning();
+                reasoningText += note;
+                queue.push({ type: 'reasoning-delta', index: reasoningIndex, text: note });
+                closeOpenBlocks();
+              }
+            }
+          }
+        }
+
+        for (let askRound = 0; stopReason !== 'cancelled' && askRound <= MAX_ASK_ROUNDS; askRound++) {
           const promptBlocks = [{ type: 'text', text: currentPromptText }];
           if (askRound === 0 && preparedImages.length > 0) {
             for (const img of preparedImages) {
@@ -2170,7 +2321,20 @@ export class AntigravityDriver {
         } else {
           const link = this.store.getLink(dshSessionId);
           if (!ensured.isBtwNode && link?.engine === 'antigravity' && link.acpSessionId === acpSessionId) {
-            this.store.setLink(dshSessionId, { ...link, syncedUserTurns: extractCommittedUserTurnHashes(options.messages) });
+            const turnUsed = toNonNegInt(latestUsageUpdate.used)
+              || (finalUsage
+                ? toNonNegInt(finalUsage.inputTokens) + toNonNegInt(finalUsage.cacheReadTokens) + toNonNegInt(finalUsage.cacheWriteTokens)
+                : 0);
+            const prevCompacted = toNonNegInt(link.lastCompactedAtUsed);
+            const nextCompacted = turnUsed > 0 && prevCompacted > 0 && turnUsed < prevCompacted
+              ? 0
+              : prevCompacted;
+            this.store.setLink(dshSessionId, {
+              ...link,
+              syncedUserTurns: extractCommittedUserTurnHashes(options.messages),
+              ...(turnUsed > 0 ? { lastUsedTokens: turnUsed } : {}),
+              lastCompactedAtUsed: nextCompacted,
+            });
           }
           queue.push({ type: 'finish', reason: { kind: 'stop' } });
         }
@@ -2289,6 +2453,16 @@ export class AntigravityDriver {
     const compactLine = instructions ? `/compact ${instructions}` : '/compact';
     try {
       const res = await client.prompt(acpSessionId, [{ type: 'text', text: compactLine }], signal);
+      const latestLink = this.store.getLink(dshSessionId, 'antigravity');
+      if (latestLink?.engine === 'antigravity' && latestLink.acpSessionId === acpSessionId) {
+        const prevUsed = toNonNegInt(latestLink.lastUsedTokens);
+        const nextCompacted = afterUsed !== null ? afterUsed : prevUsed;
+        this.store.setLink(dshSessionId, {
+          ...latestLink,
+          ...(afterUsed !== null ? { lastUsedTokens: afterUsed } : {}),
+          ...(nextCompacted > 0 ? { lastCompactedAtUsed: nextCompacted } : {}),
+        });
+      }
       const usageTotal = toNonNegInt(res?.usage?.totalTokens);
       const formatTok = (n) => (n >= 1000 ? `${(n / 1000).toFixed(1)}K` : String(n));
       const detailParts = [];

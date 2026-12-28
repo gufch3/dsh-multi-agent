@@ -1732,4 +1732,85 @@ export async function run({ test, tmpRoot, REPO_ROOT, mountTestPlugin }) {
       await plugin.dispose();
     }
   });
+
+  await test('Auto-compact settings persist safely and buildAcpSpawnSpec forwards AGY_CLI_AUTO_COMPACT_OVERRIDE without clobbering host env', () => {
+    const dataDir = path.join(tmpRoot, 'auto-compact-store');
+    const store = new BridgeStore({ dataDir });
+    const defaults = store.getEngineConfig('antigravity');
+    assert.equal(defaults.autoCompact, true);
+    assert.equal(defaults.autoCompactThreshold, 0);
+
+    // Explicit shorthand/integer normalization and bounds clamping
+    store.updateSettings({ engines: { antigravity: { autoCompactThreshold: '250k' } } });
+    assert.equal(store.getEngineConfig('antigravity').autoCompactThreshold, 250000);
+    store.updateSettings({ engines: { antigravity: { autoCompactThreshold: 1000 } } });
+    assert.equal(store.getEngineConfig('antigravity').autoCompactThreshold, 16000);
+    store.updateSettings({ engines: { antigravity: { autoCompactThreshold: 'bad' } } });
+    assert.equal(store.getEngineConfig('antigravity').autoCompactThreshold, 16000);
+    store.updateSettings({ engines: { antigravity: { autoCompactThreshold: 'auto' } } });
+    assert.equal(store.getEngineConfig('antigravity').autoCompactThreshold, 0);
+
+    // Reload preserves explicit values
+    store.updateSettings({ engines: { antigravity: { autoCompact: false, autoCompactThreshold: 200000 } } });
+    const reloaded = new BridgeStore({ dataDir });
+    assert.equal(reloaded.getEngineConfig('antigravity').autoCompact, false);
+    assert.equal(reloaded.getEngineConfig('antigravity').autoCompactThreshold, 200000);
+
+    const localHost = { id: 'local', type: 'local', name: 'Local', cliPaths: { antigravity: '/usr/bin/agy' }, env: {} };
+    const sshHost = { id: 'gpu', type: 'ssh', name: 'GPU', sshTarget: 'gpu-box', cliPaths: {}, env: {} };
+
+    // Forwarded when enabled and explicit threshold > 0 (local + SSH)
+    const localWithOverride = buildAcpSpawnSpec({
+      host: localHost,
+      engineConfig: { autoCompact: true, autoCompactThreshold: 250000 },
+      authDir: '/tmp/auth',
+    });
+    assert.equal(localWithOverride.env.AGY_CLI_AUTO_COMPACT_OVERRIDE, '250000');
+
+    const sshWithOverride = buildAcpSpawnSpec({
+      host: sshHost,
+      engineConfig: { autoCompact: true, autoCompactThreshold: 250000 },
+      authDir: '~/.dsh-agent-bridge/auth/antigravity',
+    });
+    assert.match(sshWithOverride.args.at(-1), /export AGY_CLI_AUTO_COMPACT_OVERRIDE='250000';/);
+
+    // Host env always wins
+    const hostWinsLocal = buildAcpSpawnSpec({
+      host: { ...localHost, env: { AGY_CLI_AUTO_COMPACT_OVERRIDE: '500K' } },
+      engineConfig: { autoCompact: true, autoCompactThreshold: 250000 },
+      authDir: '/tmp/auth',
+    });
+    assert.equal(hostWinsLocal.env.AGY_CLI_AUTO_COMPACT_OVERRIDE, '500K');
+
+    const hostWinsSsh = buildAcpSpawnSpec({
+      host: { ...sshHost, env: { AGY_CLI_AUTO_COMPACT_OVERRIDE: '500K' } },
+      engineConfig: { autoCompact: true, autoCompactThreshold: 250000 },
+      authDir: '~/.dsh-agent-bridge/auth/antigravity',
+    });
+    assert.doesNotMatch(hostWinsSsh.args.at(-1), /250000/);
+    assert.match(hostWinsSsh.args.at(-1), /export AGY_CLI_AUTO_COMPACT_OVERRIDE='500K';/);
+
+    // Omitted when disabled, auto (0), or login
+    const disabledSpec = buildAcpSpawnSpec({
+      host: localHost,
+      engineConfig: { autoCompact: false, autoCompactThreshold: 250000 },
+      authDir: '/tmp/auth',
+    });
+    assert.equal(disabledSpec.env.AGY_CLI_AUTO_COMPACT_OVERRIDE, undefined);
+
+    const autoSpec = buildAcpSpawnSpec({
+      host: localHost,
+      engineConfig: { autoCompact: true, autoCompactThreshold: 0 },
+      authDir: '/tmp/auth',
+    });
+    assert.equal(autoSpec.env.AGY_CLI_AUTO_COMPACT_OVERRIDE, undefined);
+
+    const loginSpec = buildAcpSpawnSpec({
+      host: localHost,
+      engineConfig: { autoCompact: true, autoCompactThreshold: 250000 },
+      authDir: '/tmp/auth',
+      login: true,
+    });
+    assert.equal(loginSpec.env.AGY_CLI_AUTO_COMPACT_OVERRIDE, undefined);
+  });
 }
