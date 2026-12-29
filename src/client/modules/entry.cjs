@@ -19,6 +19,8 @@ const {
   SUBAGENT_CHAT_KIND,
   buildSubagentChatAddress,
   createBtwNodeClient,
+  createBtwToastStore,
+  BtwToastOverlay,
   BtwNodeActionDock,
 } = require('./btw-dock.cjs');
 const {
@@ -440,6 +442,22 @@ function apply(ctx) {
   });
   ctx.effect(() => () => btwClient.dispose(), 'dsh-agent-bridge: btw node event stream');
 
+  const btwToast = createBtwToastStore();
+  ctx.effect(() => () => btwToast.clear(), 'dsh-agent-bridge: btw toast');
+  ctx.slots.inject('shell.overlay', () =>
+    ctx.slots.register(
+      {
+        name: 'shell.overlay',
+        id: 'dsh-agent-bridge-btw-toast',
+        inject: () => ({
+          hooks: { btwToast: btwToast.state },
+          dismissToast: btwToast.dismiss,
+        }),
+      },
+      BtwToastOverlay
+    )
+  );
+
   ctx.inject(['sessions'], (sessCtx) => {
     sessionsSvc = sessCtx.sessions;
     sessCtx.slots.inject('conversation.input.dock', () =>
@@ -452,6 +470,8 @@ function apply(ctx) {
             ctx: sessCtx,
             sessions: sessCtx.sessions,
             btwClient,
+            showToast: btwToast.show,
+            clearToast: btwToast.clear,
           }),
         },
         BtwNodeActionDock

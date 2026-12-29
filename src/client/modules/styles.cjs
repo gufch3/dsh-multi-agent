@@ -11,6 +11,9 @@ const CSS = `
     font-size: 13px;
     line-height: 1.5;
   }
+  .dab-root strong {
+    font-weight: 500;
+  }
   .dab-main-view {
     box-sizing: border-box;
     width: 100%;
@@ -126,6 +129,9 @@ const CSS = `
     background: var(--dsw-alias-settings-card-fill);
     border: 0.5px solid var(--dsw-alias-settings-card-stroke);
   }
+  .dab-card-dashed {
+    border-style: dashed;
+  }
   .dab-row {
     display: flex;
     align-items: center;
@@ -215,6 +221,12 @@ const CSS = `
     cursor: pointer;
     text-align: left;
   }
+  .dab-link-btn-icon,
+  .dab-btn-inline-icon {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
   @media (hover: hover) {
     .dab-link-btn:hover {
       text-decoration: underline dotted;
@@ -286,6 +298,9 @@ const CSS = `
     flex-direction: column;
     min-width: 0;
     flex: 1 1 auto;
+  }
+  .dab-picker-alias {
+    font-weight: 500;
   }
   .dab-dir-browser {
     display: flex;

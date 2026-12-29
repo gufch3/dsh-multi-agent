@@ -811,7 +811,11 @@ export async function run({ test, tmpRoot, REPO_ROOT }) {
     const slotNames = registeredSlots.map((s) => s.meta.name);
     assert.equal(slotNames.includes('main'), false);
     assert.equal(slotNames.includes('sidebar.panellist'), false);
-    assert.equal(slotNames.includes('shell.overlay'), false, 'SSH remote preview uses right-sidebar tab, not shell.overlay modal');
+    assert.deepEqual(
+      registeredSlots.filter(({ meta }) => meta.name === 'shell.overlay').map(({ meta }) => meta.id),
+      ['dsh-agent-bridge-btw-toast'],
+      'shell.overlay hosts only the global BTW toast; SSH remote preview uses a right-sidebar tab'
+    );
     assert.ok(slotNames.includes('settings.section'));
     assert.ok(slotNames.includes('settings.section.icon'));
     assert.ok(slotNames.includes('conversation.chat.node'));
@@ -993,6 +997,8 @@ export async function run({ test, tmpRoot, REPO_ROOT }) {
     let childReady = false;
     const refreshes = [];
     let toolInjection;
+    let dockInjection;
+    let overlayInjection;
     let stream;
     let plugin;
     let hookState;
@@ -1186,6 +1192,8 @@ export async function run({ test, tmpRoot, REPO_ROOT }) {
         },
         register(meta, component) {
           if (meta.name === 'conversation.chat.node') toolInjection = meta.inject();
+          if (meta.name === 'conversation.input.dock') dockInjection = meta.inject();
+          if (meta.name === 'shell.overlay' && meta.id === 'dsh-agent-bridge-btw-toast') overlayInjection = meta.inject();
           registered.set(meta.name, component);
           return () => registered.delete(meta.name);
         },
@@ -1225,10 +1233,17 @@ export async function run({ test, tmpRoot, REPO_ROOT }) {
     assert.equal(styleNodes.size, 1);
 
     const dock = mount(registered.get('conversation.input.dock'));
+    const overlay = mount(registered.get('shell.overlay'));
+    const renderToast = () => find(overlay.render({
+      useBtwToast: (select) => select(overlayInjection.hooks.btwToast.getSnapshot()),
+      dismissToast: overlayInjection.dismissToast,
+    }), ({ type }) => type === mockPrimitives.Toast);
     const dockProps = {
       session: { sessionId: 'side', running: false, subagent: { address: { parentSessionId: 'parent' } } },
       useProjection: (key) => key === 'subagent' ? { label: '[BTW] Test' } : 'Renamed',
       btwClient: { sendBackBtwNode: async () => {} },
+      showToast: dockInjection.showToast,
+      clearToast: dockInjection.clearToast,
     };
     assert.equal(dock.render({
       ...dockProps, useProjection: (key) => key === 'subagent' ? { label: 'Ordinary child' } : '[BTW] Renamed',
@@ -1241,19 +1256,25 @@ export async function run({ test, tmpRoot, REPO_ROOT }) {
     const send = async () => {
       find(dock.render(dockProps), ({ props }) => props['data-dab-btw-sendback']).props.onClick();
       await flush();
-      return find(dock.render(dockProps), ({ type }) => type === mockPrimitives.Toast);
+      return renderToast();
     };
     const success = await send();
     assert.equal(success.props.text, 'Sent to the original conversation');
     assert.equal(success.props.tone, 'success');
+    assert.equal(success.props.icon, undefined);
     dockProps.btwClient.sendBackBtwNode = async () => { throw new Error('Parent unavailable'); };
     const failure = await send();
     assert.notEqual(failure.key, success.key);
     assert.equal(failure.props.text, 'Parent unavailable');
     assert.equal(failure.props.tone, undefined);
-    failure.props.onDone();
-    assert.equal(find(dock.render(dockProps), ({ type }) => type === mockPrimitives.Toast), undefined);
+    assert.equal(failure.props.icon?.type, mockPrimitives.IconWarningOutlineRegular);
+    assert.equal(failure.props.holdMs, 5000);
+    // Toast mounted in shell.overlay survives closing or switching away from the side dock.
     dock.dispose();
+    assert.equal(renderToast()?.props.text, 'Parent unavailable');
+    failure.props.onDone();
+    assert.equal(renderToast(), undefined);
+    overlay.dispose();
 
     const modal = registered.get('settings.section')();
     assert.equal(modal.props.variant, 'modal');

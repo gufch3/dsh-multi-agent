@@ -9,7 +9,7 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) an
 
 #### 长对话和模型切换
 - 从 Codex 或 Antigravity 切到 DeepSeek 补充要求，再切回原线程时，插件会补上中间的对话。DSH 压缩过的历史随交接内容传递，避免把旧摘要当作新指令。
-- Antigravity 支持在下一轮开始前自动执行 `/compact`。可在「设置 → 外部 Agent」关闭或调整阈值。连续提问时，压缩判断优先采用引擎报告的上下文占用，缺少该数据时采用最近一次请求的输入量。
+- Antigravity 支持在下一轮开始前自动执行 `/compact`。可在「设置 → 外部 Agent」关闭或调整阈值。连续提问时，压缩判断优先采用引擎报告的上下文占用，缺少该数据时采用最近一次请求的输入量（#1，感谢 @a86970012-debug）。
 - Codex 和 Antigravity 优先沿用 DSH 会话标题。Antigravity 的自动标题不会覆盖手动改名。
 - 切换模型时，插件会跳过 DSH 自动插入的时间提醒和技能列表，避免将它们当作用户追问。
 - 插件只读取当前格式的外部线程记录。升级后，旧会话可能会新建外部线程，DSH 中的原对话仍然保留。
@@ -25,7 +25,7 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) an
 
 #### Long conversations and model switching
 - When you switch to DeepSeek and back, Codex and Antigravity receive the intervening turns. DSH checkpoints stay in the conversation history, separate from the new prompt.
-- Antigravity can run `/compact` before the next turn. Change the threshold or disable it in Settings → External Agents. After follow-up questions, the threshold uses reported context occupancy or the latest prompt size.
+- Antigravity can run `/compact` before the next turn. Change the threshold or disable it in Settings → External Agents. After follow-up questions, the threshold uses reported context occupancy or the latest prompt size (#1, thanks @a86970012-debug).
 - Codex and Antigravity reuse DSH session titles. Antigravity no longer overwrites manual renames.
 - Switching models no longer treats DSH clock reminders or skill lists as follow-up questions.
 - The plugin reads only the current format for external thread records. Older conversations may start a new external thread after the upgrade. The original DSH conversation remains available.

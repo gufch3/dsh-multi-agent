@@ -156,10 +156,13 @@ function EngineSettings({ id, engine, save, busy }) {
               id: effort.id, label: EFFORTS.has(effort.id) ? t('effort.' + effort.id) : effort.name,
             })),
           }),
-          models.length > 0 && jsx('button', {
-            type: 'button', className: 'dab-link-btn', 'aria-expanded': expanded,
+          models.length > 0 && jsxs('button', {
+            type: 'button', className: 'dab-link-btn dab-link-btn-icon', 'aria-expanded': expanded,
             onClick: () => setExpanded(!expanded),
-            children: t('settings.modelCount', { visible: visible.length, total: models.length }) + (expanded ? ' ▴' : ' ▾'),
+            children: [
+              t('settings.modelCount', { visible: visible.length, total: models.length }),
+              jsx(expanded ? IconChevronUpOutlineRegular : IconChevronDownOutlineRegular, { size: 12 }),
+            ],
           }),
         ],
       }),

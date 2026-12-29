@@ -6,6 +6,7 @@ const { useState, useEffect, useCallback, useMemo, useRef } = React;
 const {
   Button,
   Checkbox,
+  IconChevronUpOutlineRegular,
   IconCloseOutlineRegular,
   IconFolderCloseRegular,
   IconFolderOpenOutlineRegular,
@@ -528,7 +529,7 @@ function UnifiedDirectoryFlow(props) {
                       onClick: () => isLocalTab
                         ? loadLocalDir(activeParentPath)
                         : (activeRemoteHost && loadRemoteDir(activeRemoteHost.id, activeParentPath, showHidden)),
-                      children: '↑',
+                      children: jsx.jsx(IconChevronUpOutlineRegular, { size: 14 }),
                     }),
                     jsx.jsx('div', {
                       className: 'dab-crumbs',

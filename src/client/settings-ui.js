@@ -503,6 +503,9 @@ window.__ModuleLoader__.load({
           font-size: 13px;
           line-height: 1.5;
         }
+        .dab-root strong {
+          font-weight: 500;
+        }
         .dab-main-view {
           box-sizing: border-box;
           width: 100%;
@@ -618,6 +621,9 @@ window.__ModuleLoader__.load({
           background: var(--dsw-alias-settings-card-fill);
           border: 0.5px solid var(--dsw-alias-settings-card-stroke);
         }
+        .dab-card-dashed {
+          border-style: dashed;
+        }
         .dab-row {
           display: flex;
           align-items: center;
@@ -707,6 +713,12 @@ window.__ModuleLoader__.load({
           cursor: pointer;
           text-align: left;
         }
+        .dab-link-btn-icon,
+        .dab-btn-inline-icon {
+          display: inline-flex;
+          align-items: center;
+          gap: 4px;
+        }
         @media (hover: hover) {
           .dab-link-btn:hover {
             text-decoration: underline dotted;
@@ -778,6 +790,9 @@ window.__ModuleLoader__.load({
           flex-direction: column;
           min-width: 0;
           flex: 1 1 auto;
+        }
+        .dab-picker-alias {
+          font-weight: 500;
         }
         .dab-dir-browser {
           display: flex;
@@ -3281,6 +3296,8 @@ window.__ModuleLoader__.load({
         Checkbox,
         IconCheckCircleOutlineRegular,
         IconChevronDownOutlineRegular,
+        IconChevronRightOutlineRegular,
+        IconChevronUpOutlineRegular,
         IconCloseCircleFillRegular,
         IconRefreshOutlineRegular,
         Input,
@@ -3343,9 +3360,8 @@ window.__ModuleLoader__.load({
         };
 
         return jsx.jsxs('div', {
-          className: 'dab-card',
+          className: 'dab-card dab-card-dashed',
           'data-ssh-picker': 'true',
-          style: { borderStyle: 'dashed' },
           children: [
             jsx.jsxs('div', {
               className: 'dab-row',
@@ -3429,7 +3445,7 @@ window.__ModuleLoader__.load({
                               jsx.jsxs('div', {
                                 className: 'dab-row-left',
                                 children: [
-                                  jsx.jsx('span', { style: { fontWeight: 600 }, children: h.alias }),
+                                  jsx.jsx('span', { className: 'dab-picker-alias', children: h.alias }),
                                   h.proxyJump && jsx.jsx(Tag, { tone: 'neutral', children: t('host.jumpHost', { host: h.proxyJump }) }),
                                   h.isGitHost && jsx.jsx(Tag, { tone: 'neutral', children: 'Git' }),
                                 ],
@@ -3512,11 +3528,15 @@ window.__ModuleLoader__.load({
                     }),
                   ],
                 }),
-                jsx.jsx('button', {
+                jsx.jsxs('button', {
                   type: 'button',
-                  className: 'dab-link-btn',
+                  className: 'dab-link-btn dab-link-btn-icon',
+                  'aria-expanded': showAdvanced,
                   onClick: () => setShowAdvanced((v) => !v),
-                  children: showAdvanced ? '▾ ' + t('settings.advanced') : '▸ ' + t('settings.advanced'),
+                  children: [
+                    jsx.jsx(showAdvanced ? IconChevronDownOutlineRegular : IconChevronRightOutlineRegular, { size: 12 }),
+                    t('settings.advanced'),
+                  ],
                 }),
                 showAdvanced && jsx.jsxs('div', {
                   className: 'dab-grid',
@@ -3626,9 +3646,8 @@ window.__ModuleLoader__.load({
         };
 
         return jsx.jsxs('form', {
-          className: 'dab-card',
+          className: 'dab-card dab-card-dashed',
           onSubmit: handleSubmit,
-          style: { borderStyle: 'dashed' },
           children: [
             jsx.jsx('div', {
               className: 'dab-host-name',
@@ -3690,13 +3709,15 @@ window.__ModuleLoader__.load({
               ],
             }),
 
-            jsx.jsx('button', {
+            jsx.jsxs('button', {
               type: 'button',
-              className: 'dab-link-btn',
+              className: 'dab-link-btn dab-link-btn-icon',
+              'aria-expanded': showAdvanced,
               onClick: () => setShowAdvanced((v) => !v),
-              children: showAdvanced
-                ? '▾ ' + t('settings.advanced')
-                : '▸ ' + t('settings.advanced'),
+              children: [
+                jsx.jsx(showAdvanced ? IconChevronDownOutlineRegular : IconChevronRightOutlineRegular, { size: 12 }),
+                t('settings.advanced'),
+              ],
             }),
 
             showAdvanced && jsx.jsxs('div', {
@@ -4316,7 +4337,13 @@ window.__ModuleLoader__.load({
                           ],
                         })
                       : hostButton(t('host.remove'), () => setConfirmDelete(true), { disabled: busy, tone: 'danger' })),
-                    ssh && hostButton(t(open ? 'common.collapse' : 'common.expand') + (open ? ' ▴' : ' ▾'), () => {
+                    ssh && hostButton(hs('span', {
+                      className: 'dab-btn-inline-icon',
+                      children: [
+                        t(open ? 'common.collapse' : 'common.expand'),
+                        h(open ? IconChevronUpOutlineRegular : IconChevronDownOutlineRegular, { size: 12 }),
+                      ],
+                    }), () => {
                       setConfirmDelete(false);
                       const nextOpen = !open;
                       setExpanded(nextOpen);
@@ -4893,10 +4920,13 @@ window.__ModuleLoader__.load({
                     id: effort.id, label: EFFORTS.has(effort.id) ? t('effort.' + effort.id) : effort.name,
                   })),
                 }),
-                models.length > 0 && jsx('button', {
-                  type: 'button', className: 'dab-link-btn', 'aria-expanded': expanded,
+                models.length > 0 && jsxs('button', {
+                  type: 'button', className: 'dab-link-btn dab-link-btn-icon', 'aria-expanded': expanded,
                   onClick: () => setExpanded(!expanded),
-                  children: t('settings.modelCount', { visible: visible.length, total: models.length }) + (expanded ? ' ▴' : ' ▾'),
+                  children: [
+                    t('settings.modelCount', { visible: visible.length, total: models.length }),
+                    jsx(expanded ? IconChevronUpOutlineRegular : IconChevronDownOutlineRegular, { size: 12 }),
+                  ],
                 }),
               ],
             }),
@@ -5755,6 +5785,7 @@ window.__ModuleLoader__.load({
       const {
         Button,
         Checkbox,
+        IconChevronUpOutlineRegular,
         IconCloseOutlineRegular,
         IconFolderCloseRegular,
         IconFolderOpenOutlineRegular,
@@ -6277,7 +6308,7 @@ window.__ModuleLoader__.load({
                             onClick: () => isLocalTab
                               ? loadLocalDir(activeParentPath)
                               : (activeRemoteHost && loadRemoteDir(activeRemoteHost.id, activeParentPath, showHidden)),
-                            children: '↑',
+                            children: jsx.jsx(IconChevronUpOutlineRegular, { size: 14 }),
                           }),
                           jsx.jsx('div', {
                             className: 'dab-crumbs',
@@ -6513,8 +6544,9 @@ window.__ModuleLoader__.load({
 
       const React = require('react');
       const jsx = require('react/jsx-runtime');
-      const { useState, useCallback, useRef } = React;
-      const { Button, Tag, Toast } = require('@deepseek-ai/dsh-client-ui-primitives');
+      const { useState, useCallback } = React;
+      const { createSnapshotStore } = require('@deepseek-ai/dsh-client-store');
+      const { Button, IconWarningOutlineRegular, Tag, Toast } = require('@deepseek-ai/dsh-client-ui-primitives');
       const { apiCall, copyToClipboard } = require('./api.cjs');
       const { t, useBridgeI18n, localizedError, translateMessage } = require('./i18n.cjs');
 
@@ -6622,11 +6654,43 @@ window.__ModuleLoader__.load({
         };
       }
 
+      function createBtwToastStore() {
+        const state = createSnapshotStore(null);
+        let nextId = 0;
+        return {
+          state,
+          show(kind, message) {
+            state.set({ id: ++nextId, kind, message });
+          },
+          dismiss(id) {
+            if (id === undefined || state.getSnapshot()?.id === id) state.set(null);
+          },
+          clear() {
+            state.set(null);
+          },
+        };
+      }
+
+      // Mounted in `shell.overlay` so notices outlive closing or switching away from
+      // a `[BTW]` side tab (for example right after promoting it to a standalone session).
+      function BtwToastOverlay({ useBtwToast, dismissToast }) {
+        useBridgeI18n();
+        const toast = useBtwToast((value) => value);
+        if (!toast) return null;
+        return jsx.jsx(Toast, {
+          text: translateMessage(toast.message),
+          tone: toast.kind === 'ok' ? 'success' : undefined,
+          icon: toast.kind === 'err' ? jsx.jsx(IconWarningOutlineRegular, {}) : undefined,
+          holdMs: toast.kind === 'err' ? 5000 : undefined,
+          onDone: () => dismissToast?.(toast.id),
+        }, toast.id);
+      }
+
       /**
        * Lightweight native dock rendered right above the composer ONLY inside `[BTW]`
        * native DSH child conversations (`subagentchat` tabs or focused BTW subagents).
        */
-      function BtwNodeActionDock({ session, useProjection, ctx, sessions, btwClient }) {
+      function BtwNodeActionDock({ session, useProjection, ctx, sessions, btwClient, showToast: notifyToast, clearToast }) {
         const { t } = useBridgeI18n();
         const { sessionId, running: isRunning } = session;
         const parentSessionId = session.subagent?.address.parentSessionId;
@@ -6636,16 +6700,14 @@ window.__ModuleLoader__.load({
         const title = useProjection('title');
         const isBtwNode = parentSessionId && /^\[BTW\b/i.test(label || '');
         const [busyAction, setBusyAction] = useState('');
-        const [feedback, setFeedback] = useState(null);
-        const feedbackId = useRef(0);
         const showToast = useCallback((kind, message) => {
-          setFeedback({ kind, message, sessionId, id: ++feedbackId.current });
-        }, [sessionId]);
+          notifyToast?.(kind, message);
+        }, [notifyToast]);
 
         const handleFillParent = useCallback(async () => {
           if (!sessionId || busyAction) return;
           setBusyAction('fill');
-          setFeedback(null);
+          clearToast?.();
           try {
             const res = await btwClient.extractBtwNode(sessionId, { mode: 'latest' });
             const targetParent = parentSessionId || res?.parentSessionId || '';
@@ -6663,12 +6725,12 @@ window.__ModuleLoader__.load({
           } finally {
             setBusyAction('');
           }
-        }, [sessionId, busyAction, btwClient, parentSessionId, ctx, sessions, showToast]);
+        }, [sessionId, busyAction, btwClient, parentSessionId, ctx, sessions, showToast, clearToast]);
 
         const handleSendBack = useCallback(async () => {
           if (!sessionId || busyAction) return;
           setBusyAction('send');
-          setFeedback(null);
+          clearToast?.();
           try {
             await btwClient.sendBackBtwNode(sessionId, {
               parentSessionId,
@@ -6680,7 +6742,7 @@ window.__ModuleLoader__.load({
           } finally {
             setBusyAction('');
           }
-        }, [sessionId, busyAction, btwClient, parentSessionId, showToast]);
+        }, [sessionId, busyAction, btwClient, parentSessionId, showToast, clearToast]);
 
         const handlePromote = useCallback(async () => {
           if (!sessionId || busyAction || isRunning) return;
@@ -6689,7 +6751,7 @@ window.__ModuleLoader__.load({
             return;
           }
           setBusyAction('promote');
-          setFeedback(null);
+          clearToast?.();
           try {
             const newId = await sessions.fork({ sessionId, increaseTitle: true });
             const cleanTitle = stripBtwPrefixTitle(title || label);
@@ -6716,7 +6778,7 @@ window.__ModuleLoader__.load({
           } finally {
             setBusyAction('');
           }
-        }, [sessionId, busyAction, isRunning, sessions, title, label, ctx, showToast]);
+        }, [sessionId, busyAction, isRunning, sessions, title, label, ctx, showToast, clearToast]);
 
         if (!isBtwNode) return null;
 
@@ -6731,12 +6793,6 @@ window.__ModuleLoader__.load({
                 className: 'dab-btw-dock-left',
                 children: [
                   jsx.jsx(Tag, { tone: 'neutral', children: t('btw.branchBadge') }),
-                  feedback && feedback.sessionId === sessionId && jsx.jsx(Toast, {
-                    text: translateMessage(feedback.message),
-                    tone: feedback.kind === 'ok' ? 'success' : undefined,
-                    holdMs: feedback.kind === 'err' ? 5000 : undefined,
-                    onDone: () => setFeedback(null),
-                  }, feedback.id),
                 ],
               }),
               jsx.jsxs('div', {
@@ -6783,6 +6839,8 @@ window.__ModuleLoader__.load({
         insertTextIntoSessionDraft,
         stripBtwPrefixTitle,
         createBtwNodeClient,
+        createBtwToastStore,
+        BtwToastOverlay,
         BtwNodeActionDock,
       };
     };
@@ -8303,6 +8361,8 @@ window.__ModuleLoader__.load({
         SUBAGENT_CHAT_KIND,
         buildSubagentChatAddress,
         createBtwNodeClient,
+        createBtwToastStore,
+        BtwToastOverlay,
         BtwNodeActionDock,
       } = require('./btw-dock.cjs');
       const {
@@ -8724,6 +8784,22 @@ window.__ModuleLoader__.load({
         });
         ctx.effect(() => () => btwClient.dispose(), 'dsh-agent-bridge: btw node event stream');
 
+        const btwToast = createBtwToastStore();
+        ctx.effect(() => () => btwToast.clear(), 'dsh-agent-bridge: btw toast');
+        ctx.slots.inject('shell.overlay', () =>
+          ctx.slots.register(
+            {
+              name: 'shell.overlay',
+              id: 'dsh-agent-bridge-btw-toast',
+              inject: () => ({
+                hooks: { btwToast: btwToast.state },
+                dismissToast: btwToast.dismiss,
+              }),
+            },
+            BtwToastOverlay
+          )
+        );
+
         ctx.inject(['sessions'], (sessCtx) => {
           sessionsSvc = sessCtx.sessions;
           sessCtx.slots.inject('conversation.input.dock', () =>
@@ -8736,6 +8812,8 @@ window.__ModuleLoader__.load({
                   ctx: sessCtx,
                   sessions: sessCtx.sessions,
                   btwClient,
+                  showToast: btwToast.show,
+                  clearToast: btwToast.clear,
                 }),
               },
               BtwNodeActionDock

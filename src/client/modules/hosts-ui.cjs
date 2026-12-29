@@ -8,6 +8,8 @@ const {
   Checkbox,
   IconCheckCircleOutlineRegular,
   IconChevronDownOutlineRegular,
+  IconChevronRightOutlineRegular,
+  IconChevronUpOutlineRegular,
   IconCloseCircleFillRegular,
   IconRefreshOutlineRegular,
   Input,
@@ -70,9 +72,8 @@ function SshHostPicker({ sshConfig, defaultProxy, busyKey, onQuickAdd, onManualA
   };
 
   return jsx.jsxs('div', {
-    className: 'dab-card',
+    className: 'dab-card dab-card-dashed',
     'data-ssh-picker': 'true',
-    style: { borderStyle: 'dashed' },
     children: [
       jsx.jsxs('div', {
         className: 'dab-row',
@@ -156,7 +157,7 @@ function SshHostPicker({ sshConfig, defaultProxy, busyKey, onQuickAdd, onManualA
                         jsx.jsxs('div', {
                           className: 'dab-row-left',
                           children: [
-                            jsx.jsx('span', { style: { fontWeight: 600 }, children: h.alias }),
+                            jsx.jsx('span', { className: 'dab-picker-alias', children: h.alias }),
                             h.proxyJump && jsx.jsx(Tag, { tone: 'neutral', children: t('host.jumpHost', { host: h.proxyJump }) }),
                             h.isGitHost && jsx.jsx(Tag, { tone: 'neutral', children: 'Git' }),
                           ],
@@ -239,11 +240,15 @@ function SshHostPicker({ sshConfig, defaultProxy, busyKey, onQuickAdd, onManualA
               }),
             ],
           }),
-          jsx.jsx('button', {
+          jsx.jsxs('button', {
             type: 'button',
-            className: 'dab-link-btn',
+            className: 'dab-link-btn dab-link-btn-icon',
+            'aria-expanded': showAdvanced,
             onClick: () => setShowAdvanced((v) => !v),
-            children: showAdvanced ? '▾ ' + t('settings.advanced') : '▸ ' + t('settings.advanced'),
+            children: [
+              jsx.jsx(showAdvanced ? IconChevronDownOutlineRegular : IconChevronRightOutlineRegular, { size: 12 }),
+              t('settings.advanced'),
+            ],
           }),
           showAdvanced && jsx.jsxs('div', {
             className: 'dab-grid',
@@ -353,9 +358,8 @@ function HostEditorForm({ initialHost, busy, onSave, onCancel }) {
   };
 
   return jsx.jsxs('form', {
-    className: 'dab-card',
+    className: 'dab-card dab-card-dashed',
     onSubmit: handleSubmit,
-    style: { borderStyle: 'dashed' },
     children: [
       jsx.jsx('div', {
         className: 'dab-host-name',
@@ -417,13 +421,15 @@ function HostEditorForm({ initialHost, busy, onSave, onCancel }) {
         ],
       }),
 
-      jsx.jsx('button', {
+      jsx.jsxs('button', {
         type: 'button',
-        className: 'dab-link-btn',
+        className: 'dab-link-btn dab-link-btn-icon',
+        'aria-expanded': showAdvanced,
         onClick: () => setShowAdvanced((v) => !v),
-        children: showAdvanced
-          ? '▾ ' + t('settings.advanced')
-          : '▸ ' + t('settings.advanced'),
+        children: [
+          jsx.jsx(showAdvanced ? IconChevronDownOutlineRegular : IconChevronRightOutlineRegular, { size: 12 }),
+          t('settings.advanced'),
+        ],
       }),
 
       showAdvanced && jsx.jsxs('div', {
@@ -1043,7 +1049,13 @@ function HostCard({
                     ],
                   })
                 : hostButton(t('host.remove'), () => setConfirmDelete(true), { disabled: busy, tone: 'danger' })),
-              ssh && hostButton(t(open ? 'common.collapse' : 'common.expand') + (open ? ' ▴' : ' ▾'), () => {
+              ssh && hostButton(hs('span', {
+                className: 'dab-btn-inline-icon',
+                children: [
+                  t(open ? 'common.collapse' : 'common.expand'),
+                  h(open ? IconChevronUpOutlineRegular : IconChevronDownOutlineRegular, { size: 12 }),
+                ],
+              }), () => {
                 setConfirmDelete(false);
                 const nextOpen = !open;
                 setExpanded(nextOpen);

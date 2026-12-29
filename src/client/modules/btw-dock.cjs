@@ -2,8 +2,9 @@
 
 const React = require('react');
 const jsx = require('react/jsx-runtime');
-const { useState, useCallback, useRef } = React;
-const { Button, Tag, Toast } = require('@deepseek-ai/dsh-client-ui-primitives');
+const { useState, useCallback } = React;
+const { createSnapshotStore } = require('@deepseek-ai/dsh-client-store');
+const { Button, IconWarningOutlineRegular, Tag, Toast } = require('@deepseek-ai/dsh-client-ui-primitives');
 const { apiCall, copyToClipboard } = require('./api.cjs');
 const { t, useBridgeI18n, localizedError, translateMessage } = require('./i18n.cjs');
 
@@ -111,11 +112,43 @@ function createBtwNodeClient({ onOpenSubagentRequest } = {}) {
   };
 }
 
+function createBtwToastStore() {
+  const state = createSnapshotStore(null);
+  let nextId = 0;
+  return {
+    state,
+    show(kind, message) {
+      state.set({ id: ++nextId, kind, message });
+    },
+    dismiss(id) {
+      if (id === undefined || state.getSnapshot()?.id === id) state.set(null);
+    },
+    clear() {
+      state.set(null);
+    },
+  };
+}
+
+// Mounted in `shell.overlay` so notices outlive closing or switching away from
+// a `[BTW]` side tab (for example right after promoting it to a standalone session).
+function BtwToastOverlay({ useBtwToast, dismissToast }) {
+  useBridgeI18n();
+  const toast = useBtwToast((value) => value);
+  if (!toast) return null;
+  return jsx.jsx(Toast, {
+    text: translateMessage(toast.message),
+    tone: toast.kind === 'ok' ? 'success' : undefined,
+    icon: toast.kind === 'err' ? jsx.jsx(IconWarningOutlineRegular, {}) : undefined,
+    holdMs: toast.kind === 'err' ? 5000 : undefined,
+    onDone: () => dismissToast?.(toast.id),
+  }, toast.id);
+}
+
 /**
  * Lightweight native dock rendered right above the composer ONLY inside `[BTW]`
  * native DSH child conversations (`subagentchat` tabs or focused BTW subagents).
  */
-function BtwNodeActionDock({ session, useProjection, ctx, sessions, btwClient }) {
+function BtwNodeActionDock({ session, useProjection, ctx, sessions, btwClient, showToast: notifyToast, clearToast }) {
   const { t } = useBridgeI18n();
   const { sessionId, running: isRunning } = session;
   const parentSessionId = session.subagent?.address.parentSessionId;
@@ -125,16 +158,14 @@ function BtwNodeActionDock({ session, useProjection, ctx, sessions, btwClient })
   const title = useProjection('title');
   const isBtwNode = parentSessionId && /^\[BTW\b/i.test(label || '');
   const [busyAction, setBusyAction] = useState('');
-  const [feedback, setFeedback] = useState(null);
-  const feedbackId = useRef(0);
   const showToast = useCallback((kind, message) => {
-    setFeedback({ kind, message, sessionId, id: ++feedbackId.current });
-  }, [sessionId]);
+    notifyToast?.(kind, message);
+  }, [notifyToast]);
 
   const handleFillParent = useCallback(async () => {
     if (!sessionId || busyAction) return;
     setBusyAction('fill');
-    setFeedback(null);
+    clearToast?.();
     try {
       const res = await btwClient.extractBtwNode(sessionId, { mode: 'latest' });
       const targetParent = parentSessionId || res?.parentSessionId || '';
@@ -152,12 +183,12 @@ function BtwNodeActionDock({ session, useProjection, ctx, sessions, btwClient })
     } finally {
       setBusyAction('');
     }
-  }, [sessionId, busyAction, btwClient, parentSessionId, ctx, sessions, showToast]);
+  }, [sessionId, busyAction, btwClient, parentSessionId, ctx, sessions, showToast, clearToast]);
 
   const handleSendBack = useCallback(async () => {
     if (!sessionId || busyAction) return;
     setBusyAction('send');
-    setFeedback(null);
+    clearToast?.();
     try {
       await btwClient.sendBackBtwNode(sessionId, {
         parentSessionId,
@@ -169,7 +200,7 @@ function BtwNodeActionDock({ session, useProjection, ctx, sessions, btwClient })
     } finally {
       setBusyAction('');
     }
-  }, [sessionId, busyAction, btwClient, parentSessionId, showToast]);
+  }, [sessionId, busyAction, btwClient, parentSessionId, showToast, clearToast]);
 
   const handlePromote = useCallback(async () => {
     if (!sessionId || busyAction || isRunning) return;
@@ -178,7 +209,7 @@ function BtwNodeActionDock({ session, useProjection, ctx, sessions, btwClient })
       return;
     }
     setBusyAction('promote');
-    setFeedback(null);
+    clearToast?.();
     try {
       const newId = await sessions.fork({ sessionId, increaseTitle: true });
       const cleanTitle = stripBtwPrefixTitle(title || label);
@@ -205,7 +236,7 @@ function BtwNodeActionDock({ session, useProjection, ctx, sessions, btwClient })
     } finally {
       setBusyAction('');
     }
-  }, [sessionId, busyAction, isRunning, sessions, title, label, ctx, showToast]);
+  }, [sessionId, busyAction, isRunning, sessions, title, label, ctx, showToast, clearToast]);
 
   if (!isBtwNode) return null;
 
@@ -220,12 +251,6 @@ function BtwNodeActionDock({ session, useProjection, ctx, sessions, btwClient })
           className: 'dab-btw-dock-left',
           children: [
             jsx.jsx(Tag, { tone: 'neutral', children: t('btw.branchBadge') }),
-            feedback && feedback.sessionId === sessionId && jsx.jsx(Toast, {
-              text: translateMessage(feedback.message),
-              tone: feedback.kind === 'ok' ? 'success' : undefined,
-              holdMs: feedback.kind === 'err' ? 5000 : undefined,
-              onDone: () => setFeedback(null),
-            }, feedback.id),
           ],
         }),
         jsx.jsxs('div', {
@@ -272,5 +297,7 @@ module.exports = {
   insertTextIntoSessionDraft,
   stripBtwPrefixTitle,
   createBtwNodeClient,
+  createBtwToastStore,
+  BtwToastOverlay,
   BtwNodeActionDock,
 };
