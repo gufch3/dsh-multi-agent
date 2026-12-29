@@ -175,7 +175,7 @@ export function classifyExternalTool(rawName = '', rawKind = '') {
     return { category: 'mcp', label: 'MCP 工具' };
   }
 
-  return { category: 'tool', label: '工具调用' };
+  return { category: 'tool', label: '' };
 }
 
 function cleanTargetForDisplay(name, target) {
@@ -631,7 +631,7 @@ export function buildAcpToolEvent(update, meta = {}) {
   const rawTarget = extractAcpToolTarget(update) || diffs[0]?.path || '';
   const target = normalizeDisplayPath(cleanTargetForDisplay(rawName, rawTarget
     || (!delta && (category === 'mcp' || category === 'tool') ? rawName : '')), meta.isRemote);
-  const callId = String(update?.toolCallId || `${rawName}:${rawTarget || label}`);
+  const callId = String(update?.toolCallId || `${rawName}:${rawTarget || category}`);
   const input = extractAcpToolInput(update);
   const { output, error, exitCode } = extractAcpToolOutput(update, diffs.length > 0, status === 'running');
   if (status === 'completed' && typeof exitCode === 'number' && exitCode !== 0) {

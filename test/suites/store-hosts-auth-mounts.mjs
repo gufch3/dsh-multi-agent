@@ -103,6 +103,19 @@ export async function run({ test, tmpRoot, REPO_ROOT, mountTestPlugin }) {
     assert.equal(reloaded.getHosts().length, 2);
     assert.equal(reloaded.getHost(added.id)?.sshTarget, 'gpu-box');
     assert.equal(reloaded.getLink('sess-1')?.acpSessionId, 'acp-abc');
+
+    // Removing either the active or the inactive host keeps the local thread.
+    const local = { engine: 'codex', hostId: 'local', threadId: 'local-thread' };
+    const remote = reloaded.getLink('sess-1');
+    reloaded.setLink('sess-1', local);
+    reloaded.setLink('sess-2', local);
+    reloaded.setLink('sess-2', remote);
+    assert.equal(reloaded.deleteHost(added.id), true);
+    const afterDelete = new BridgeStore({ dataDir });
+    for (const id of ['sess-1', 'sess-2']) {
+      assert.equal(afterDelete.getLink(id)?.threadId, 'local-thread');
+      assert.equal(afterDelete.getLink(id, 'antigravity'), null);
+    }
     assert.deepEqual(sanitizeEnvMap('HTTP_PROXY=http://127.0.0.1:7890\n# comment\nNO_PROXY=localhost'), {
       HTTP_PROXY: 'http://127.0.0.1:7890',
       NO_PROXY: 'localhost',

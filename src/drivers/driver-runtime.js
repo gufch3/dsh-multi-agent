@@ -10,10 +10,6 @@ const DEFAULT_LIFECYCLE_CONFIG = Object.freeze({
 
 // DSH writes passive context after the prompt, also with role 'user'.
 const HOST_CONTEXT = new Set(['runtime-context', 'time-context', 'skill-catalog', 'ptc-mode']);
-const PREVIOUS_NON_USER_SOURCES = new Set([
-  'subagent-settled', 'schedule', 'tool-jobs', 'webhook', 'agent-instructions', 'system', 'plugin',
-  'runtime-context', 'compact-checkpoint',
-]);
 const MAX_SYNCED_TURN_HASHES = 64;
 
 export class AsyncQueue {
@@ -84,16 +80,12 @@ export function isConversationInput(message) {
   return message?.role === 'user' && (!kind || kind === 'user' || kind === 'agent-message');
 }
 
-export function extractCommittedUserTurnHashes(messages = []) {
-  return turnHashes(messages, isConversationInput);
-}
-
-function turnHashes(messages, include) {
+export function extractCommittedUserTurnHashes(messages = [], end = messages.length) {
   let count = 0;
   const tailHashes = [];
-  for (let i = messages.length - 1; i >= 0; i--) {
+  for (let i = end - 1; i >= 0; i--) {
     const message = messages[i];
-    if (!include(message)) continue;
+    if (!isConversationInput(message)) continue;
     count++;
     if (tailHashes.length === MAX_SYNCED_TURN_HASHES) continue;
     const blocks = Array.isArray(message.content) ? message.content : [];
@@ -112,15 +104,11 @@ function turnHashes(messages, include) {
   return { count, tailHashes: tailHashes.reverse() };
 }
 
-function priorMessages(messages) {
+export function extractPriorUserTurnHashes(messages = []) {
   let end = messages.length;
   while (end && HOST_CONTEXT.has(messages[end - 1]?.source?.kind)) end--;
   if (end && isConversationInput(messages[end - 1])) end--;
-  return messages.slice(0, end);
-}
-
-export function extractPriorUserTurnHashes(messages = []) {
-  return extractCommittedUserTurnHashes(priorMessages(messages));
+  return extractCommittedUserTurnHashes(messages, end);
 }
 
 export function isConversationRewound(recorded, currentPrior) {
@@ -132,23 +120,6 @@ export function isConversationRewound(recorded, currentPrior) {
     if (recorded.tailHashes[i - recordedStart] !== currentPrior.tailHashes[i - currentStart]) return true;
   }
   return false;
-}
-
-// Earlier releases counted skill and clock records. Only translate a saved
-// position when its original hashes still match the same prefix exactly.
-export function matchSyncedTurns(recorded, prior, messages) {
-  if (!recorded?.tailHashes?.length || !isConversationRewound(recorded, prior)) return recorded;
-  const prefix = [];
-  for (const message of priorMessages(messages)) {
-    const kind = String(message?.source?.kind || '');
-    if (message?.role !== 'user' || PREVIOUS_NON_USER_SOURCES.has(kind) || kind.startsWith('plugin:')) continue;
-    prefix.push(message);
-    if (prefix.length === recorded.count) break;
-  }
-  if (prefix.length !== recorded.count || prefix.every(isConversationInput)) return recorded;
-  const original = turnHashes(prefix, () => true);
-  if (original.tailHashes.length !== recorded.tailHashes.length || isConversationRewound(recorded, original)) return recorded;
-  return extractCommittedUserTurnHashes(prefix);
 }
 
 // Host-generated wakeups can be live prompts, but must not count as user turns.
@@ -362,34 +333,21 @@ export function extractPurposeTitle(messages = [], fallback = 'Antigravity å¯¹è¯
   return Array.from(text.replace(/\s+/g, ' ').trim()).slice(0, 28).join('') || fallback;
 }
 
-/** Visible user/assistant turns of a DSH session: read from `session.deriveMessages()`, else `snapshotEvents()`. */
-export function extractAgentTranscriptEntries(agent, maxEntryChars = 2000) {
-  const entries = [];
-  const push = (msg) => {
-    const line = transcriptLine(msg, maxEntryChars);
-    if (line) entries.push(line);
-  };
-  try {
-    const session = agent?.session;
-    const msgs = typeof session?.deriveMessages === 'function'
-      ? session.deriveMessages()
-      : (typeof session?.messages === 'function' ? session.messages() : null);
-    if (Array.isArray(msgs)) {
-      for (const m of msgs) push(m);
-    }
-  } catch {}
-  if (entries.length === 0) {
-    const session = agent?.session;
-    const events = typeof session?.snapshotEvents === 'function'
-      ? session.snapshotEvents()
-      : (Array.isArray(session?.log) ? session.log : []);
-    for (const ev of events || []) {
-      if (ev?.type !== 'user/message' && ev?.type !== 'assistant/message') continue;
-      const msg = ev.data?.message || ev.data;
-      push({ ...msg, role: msg?.role || (ev.type === 'user/message' ? 'user' : 'assistant') });
-    }
+// Live sessions already expose the current branch. A persisted DSH event
+// stores the user message directly and the assistant message inside its step.
+export function sessionMessages(session, events) {
+  const messages = session?.deriveMessages?.();
+  if (messages) return messages;
+  const result = [];
+  for (const event of events ?? session?.snapshotEvents?.() ?? []) {
+    if (event.type === 'user/message') result.push(event.data);
+    if (event.type === 'assistant/message') result.push(event.data.message);
   }
-  return entries;
+  return result;
+}
+
+export function extractAgentTranscriptEntries(agent, maxEntryChars = 2000) {
+  return sessionMessages(agent?.session).map(msg => transcriptLine(msg, maxEntryChars)).filter(Boolean);
 }
 
 /** Tail of a session transcript that fits in maxChars, starting after startIndex earlier entries. */

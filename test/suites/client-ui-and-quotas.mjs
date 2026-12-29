@@ -141,7 +141,7 @@ export async function run({ test, tmpRoot, REPO_ROOT }) {
       ['@deepseek-ai/dsh-client-ui-primitives', primitives],
       ['@deepseek-ai/dsh-client-store', clientStore],
       ['./file-paths.cjs', filePaths],
-      ['./i18n.cjs', { useBridgeI18n: () => ({ t }), isBuiltinDefaultToolLabel: () => false, translateLegacyToolTarget: (v) => v }],
+      ['./i18n.cjs', { useBridgeI18n: () => ({ t }), translateToolTarget: (v) => v }],
       ['./api.cjs', {
         basenameOfPath(p) {
           const clean = String(p || '').replace(/[\\/]+$/, '');
@@ -1550,13 +1550,13 @@ export async function run({ test, tmpRoot, REPO_ROOT }) {
       [{ category: 'mcp', name: 'mcp_dsh-subagents_dsh_schedule', target: '创建定时任务 · Morning review' }, 'Schedule'],
       [{ category: 'command', name: 'dsh-subagents/dsh_job' }, 'Background job'],
       [{ category: 'tool', name: 'mcp_dsh-subagents_dsh_spawn_subagent' }, 'Start child conversation'],
-      [{ category: 'tool', name: 'update_steps', label: '工具调用' }, 'Tool call'],
-      [{ category: 'tool', name: 'github/create_issue', label: '工具调用' }, 'MCP tool'],
-      [{ category: 'tool', name: 'unknown', label: '定时任务' }, 'Tool call'],
+      [{ category: 'tool', name: 'update_steps', label: '' }, 'Tool call'],
+      [{ category: 'tool', name: 'github/create_issue' }, 'MCP tool'],
+      [{ category: 'tool', name: 'unknown' }, 'Tool call'],
       [{ name: 'tool', label: 'Custom operation' }, 'Custom operation'],
     ]) {
       const row = mount(toolRow);
-      const props = { node: { data: { label: '工具调用', ...data } }, useDisclosure: () => ({ expanded: false, toggle() {} }) };
+      const props = { node: { data }, useDisclosure: () => ({ expanded: false, toggle() {} }) };
       const getTitle = (tree) => find(tree, ({ type }) => type === mockPrimitives.DisclosureRow).props.title;
       const rendered = row.render(props);
       assert.equal(getTitle(rendered), label);

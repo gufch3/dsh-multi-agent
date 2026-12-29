@@ -884,9 +884,7 @@ export class BridgeStore {
     const probes = { ...(this.config.probes || {}) };
     delete probes[hostId];
     const candidate = { ...this.config, hosts: this.config.hosts.filter((h) => h.id !== hostId), auth, probes };
-    const linkEntries = Object.entries(this.links);
-    const remainingLinks = linkEntries.filter(([, link]) => link?.hostId !== hostId);
-    const links = remainingLinks.length === linkEntries.length ? this.links : Object.fromEntries(remainingLinks);
+    const links = this._linksWithoutHost(hostId);
     // Keep the host available for retry if link cleanup fails. Restore links if config cannot commit.
     if (links !== this.links) atomicWriteJson(this.linksFile, links);
     try {
@@ -1073,26 +1071,18 @@ export class BridgeStore {
     return next;
   }
 
-  getLink(dshSessionId, engine = null) {
-    const rec = this.links[dshSessionId] || null;
-    if (!rec) return null;
-    if (!engine || rec.engine === engine) return rec;
-    return rec.byEngine?.[engine] || null;
+  getLink(dshSessionId, engine) {
+    const session = this.links[dshSessionId];
+    return session?.byEngine?.[engine ?? session.engine] ?? null;
   }
 
   setLink(dshSessionId, record) {
-    const strip = ({ byEngine: _, ...rest } = {}) => rest;
-    const prev = this.links[dshSessionId];
-    const now = new Date().toISOString();
-    const clean = strip(record);
-    const byEngine = Object.fromEntries(
-      Object.entries(prev?.byEngine || {}).filter(([, s]) => s && typeof s === 'object').map(([k, s]) => [k, strip(s)])
-    );
-    if (prev?.engine && !byEngine[prev.engine]) byEngine[prev.engine] = strip(prev);
-    if (clean.engine) byEngine[clean.engine] = { ...clean, updatedAt: now };
-    this.links[dshSessionId] = { ...clean, updatedAt: now, ...(Object.keys(byEngine).length ? { byEngine } : {}) };
+    const { engine } = record;
+    const link = { ...record, updatedAt: new Date().toISOString() };
+    const byEngine = { ...this.links[dshSessionId]?.byEngine, [engine]: link };
+    this.links[dshSessionId] = { engine, byEngine };
     this.saveLinks();
-    return this.links[dshSessionId];
+    return link;
   }
 
   deleteLink(dshSessionId) {
@@ -1129,29 +1119,29 @@ export class BridgeStore {
     return nextEntry;
   }
 
-  deleteLinksForHost(hostId, engine = null) {
-    const matches = (r, eng) => r?.hostId === hostId && (!engine || (r.engine || eng) === engine);
-    let changed = false;
-    for (const [sid, rec] of Object.entries(this.links)) {
-      if (!rec || typeof rec !== 'object') continue;
-      const topMatches = matches(rec, rec.engine);
-      const remaining = {};
-      let slotsChanged = false;
-      for (const [eng, slot] of Object.entries(rec.byEngine || {})) {
-        if (matches(slot, eng)) slotsChanged = true;
-        else if (slot && typeof slot === 'object') remaining[eng] = slot;
+  // Keep other engines on the same DSH session when a host is removed.
+  _linksWithoutHost(hostId, engine) {
+    let links = this.links;
+    for (const [id, session] of Object.entries(this.links)) {
+      const entries = Object.entries(session?.byEngine ?? {});
+      const kept = entries.filter(([key, link]) => link.hostId !== hostId || (engine && key !== engine));
+      if (kept.length === entries.length) continue;
+      if (links === this.links) links = { ...this.links };
+      if (!kept.length) {
+        delete links[id];
+        continue;
       }
-      if (!topMatches && !slotsChanged) continue;
-      changed = true;
-      const fallback = Object.values(remaining).sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')))[0];
-      if (topMatches) {
-        if (fallback) this.links[sid] = { ...fallback, byEngine: remaining };
-        else delete this.links[sid];
-      } else {
-        this.links[sid] = { ...rec, byEngine: remaining };
-      }
+      const byEngine = Object.fromEntries(kept);
+      links[id] = { engine: byEngine[session.engine] ? session.engine : kept[0][0], byEngine };
     }
-    if (changed) this.saveLinks();
-    return changed;
+    return links;
+  }
+
+  deleteLinksForHost(hostId, engine) {
+    const links = this._linksWithoutHost(hostId, engine);
+    if (links === this.links) return false;
+    atomicWriteJson(this.linksFile, links);
+    this.links = links;
+    return true;
   }
 }

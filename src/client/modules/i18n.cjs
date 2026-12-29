@@ -857,26 +857,15 @@ function t(key, params) {
   return interpolate(tpl, params);
 }
 
-// Earlier JSONL entries stored these built-in labels as display text.
-const builtinDefaultToolLabels = new Set([
-  ZH_DICT['tool.defaultLabel'], EN_DICT['tool.defaultLabel'],
-  '定时任务', '后台监控', '子代理', '运行命令', '读取图片', '读取', '编辑', '写入',
-  '搜索文件内容', '查找文件', '网页搜索', '网页获取', '向用户提问', 'MCP 工具',
-]);
-
-function isBuiltinDefaultToolLabel(label) {
-  return builtinDefaultToolLabels.has(label);
-}
-
-// Earlier JSONL entries stored these native action descriptions as display text.
-const legacyToolActions = new Map(Object.entries(ZH_DICT)
+// The current ACP and Codex tool events include localized action text.
+const toolActions = new Map(Object.entries(ZH_DICT)
   .filter(([key]) => key.startsWith('tool.action.'))
   .map(([key, value]) => [value, key]));
 
-function translateLegacyToolTarget(target) {
+function translateToolTarget(target) {
   const separator = target.indexOf(' · ');
   const head = separator < 0 ? target : target.slice(0, separator);
-  const key = legacyToolActions.get(head);
+  const key = toolActions.get(head);
   return key ? t(key) + (separator < 0 ? '' : target.slice(separator)) : target;
 }
 
@@ -911,7 +900,6 @@ module.exports = {
   t,
   localizedError,
   translateMessage,
-  isBuiltinDefaultToolLabel,
-  translateLegacyToolTarget,
+  translateToolTarget,
   useBridgeI18n,
 };

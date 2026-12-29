@@ -56,7 +56,6 @@ import {
 } from '../../src/drivers/codex.js';
 import {
   buildAgentTranscriptSnapshot,
-  matchSyncedTurns,
   extractAgentTranscriptEntries,
   extractPriorMessagesTranscript,
 } from '../../src/drivers/driver-runtime.js';
@@ -277,10 +276,10 @@ export async function run({ test, tmpRoot, REPO_ROOT }) {
       { type: 'permission/preset', data: { preset: 'workspace-write' } },
       { type: 'approval/policy', data: { policy: 'ask' } },
     ];
-    const origin = { id: 'dsh-origin-1', session: { id: 'dsh-origin-1', header: { cwd: tmpRoot, origin: 'user' }, log: permissions() } };
+    const origin = { id: 'dsh-origin-1', session: { id: 'dsh-origin-1', header: { cwd: tmpRoot, origin: 'user' }, snapshotEvents: () => permissions() } };
     const side = (id, parentSession) => ({
       id,
-      session: { id, header: { cwd: tmpRoot, origin: 'subagent', parentSession }, log: permissions() },
+      session: { id, header: { cwd: tmpRoot, origin: 'subagent', parentSession }, snapshotEvents: () => permissions() },
     });
     const agents = new Map([
       ['dsh-origin-1', origin],
@@ -469,7 +468,7 @@ export async function run({ test, tmpRoot, REPO_ROOT }) {
 
     const fakeAgent = {
       id: 'dsh-cx-1',
-      session: { id: 'dsh-cx-1', header: { cwd: tmpRoot }, messages: () => [{ role: 'user', content: 'run ls' }] },
+      session: { id: 'dsh-cx-1', header: { cwd: tmpRoot }, deriveMessages: () => [{ role: 'user', content: 'run ls' }] },
       model: { current: () => ({ provider: 'codex', model: 'gpt-6.2-sol', reasoningEffort: 'medium' }) },
     };
 
@@ -541,7 +540,7 @@ export async function run({ test, tmpRoot, REPO_ROOT }) {
     const sideThread = (n, parentSessionId, [preset, approval] = ['read-only', 'ask']) => {
       agents.set(`dsh-cx-btw-${n}`, {
         id: `dsh-cx-btw-${n}`,
-        session: { id: `dsh-cx-btw-${n}`, header: { cwd: tmpRoot, origin: 'subagent', parentSession: parentSessionId }, log: permissions(preset, approval) },
+        session: { id: `dsh-cx-btw-${n}`, header: { cwd: tmpRoot, origin: 'subagent', parentSession: parentSessionId }, snapshotEvents: () => permissions(preset, approval) },
       });
       store.setLink(`dsh-cx-btw-${n}`, { engine: 'codex', hostId: 'local', threadId: `cx-btw-side-${n}`, parentSessionId, role: 'btw' });
       driver.btwSideThreads.add(`cx-btw-side-${n}`);
@@ -984,7 +983,7 @@ export async function run({ test, tmpRoot, REPO_ROOT }) {
     //    and in Standard Mode auto-approves read-only tools while prompting for run_command
     let currentPreset = 'danger-full-access';
     let askCount = 0;
-    const mockAgent = { id: 'sess-perm', session: { id: 'sess-perm', header: { cwd: tmpRoot }, log: [] } };
+    const mockAgent = { id: 'sess-perm', session: { id: 'sess-perm', header: { cwd: tmpRoot }, snapshotEvents: () => [] } };
     const mockCtx = {
       agents: new Map([['sess-perm', mockAgent]]),
       permissionPresets: {
@@ -1100,6 +1099,7 @@ export async function run({ test, tmpRoot, REPO_ROOT }) {
     assert.equal(appended[0].data.category, 'subagent');
     assert.equal(appended[0].data.label, '子代理');
     assert.equal(appended[0].data.target, '查询可用目标');
+    assert.equal(buildAcpToolEvent({ name: 'update_steps' }).label, '');
     assert.equal(appended[1].data.phase, 'end');
     assert.equal(appended[1].data.status, 'completed');
     assert.equal(appended[1].data.output, 'ok');
@@ -1667,11 +1667,6 @@ export async function run({ test, tmpRoot, REPO_ROOT }) {
       get() { return undefined; },
     };
 
-    // Historical flat link (without byEngine) stays readable
-    store.links['legacy-sid'] = { engine: 'codex', hostId: 'local', threadId: 'legacy-thr', cwd: tmpRoot };
-    assert.equal(store.getLink('legacy-sid', 'codex')?.threadId, 'legacy-thr');
-    assert.equal(store.getLink('legacy-sid', 'antigravity'), null);
-
     // Fake Codex & Antigravity clients tracking start/resume/prompt calls
     let codexStarts = 0;
     let codexResumes = 0;
@@ -1768,7 +1763,10 @@ export async function run({ test, tmpRoot, REPO_ROOT }) {
     assert.equal(store.getLink(sessionId, 'antigravity')?.acpSessionId, 'acp-1', 'Switching back to Codex must preserve Antigravity acpSessionId');
     const reloaded = new BridgeStore({ dataDir });
     assert.equal(reloaded.getLink(sessionId).syncedUserTurns.count, 3);
-    assert.equal(reloaded.getLink(sessionId).byEngine.codex.syncedUserTurns.count, 3);
+    assert.equal(reloaded.getLink(sessionId, 'codex').syncedUserTurns.count, 3);
+    const saved = JSON.parse(fs.readFileSync(store.linksFile, 'utf8'))[sessionId];
+    assert.deepEqual(Object.keys(saved).sort(), ['byEngine', 'engine']);
+    assert.deepEqual(Object.keys(saved.byEngine).sort(), ['antigravity', 'codex']);
     assert.equal(reloaded.getLink(sessionId, 'antigravity').syncedUserTurns.count, 2);
 
     // deleteLinksForHost with specific engine removes only that engine slot while preserving the other
@@ -1965,10 +1963,7 @@ export async function run({ test, tmpRoot, REPO_ROOT }) {
     const incoming = [user, ...context];
     const history = [...incoming, answer, { ...user, content: 'Continue' }];
     assert.equal(extractPriorUserTurnHashes(incoming).count, 0);
-    const old = extractCommittedUserTurnHashes(incoming.map(({ content }) => ({ role: 'user', content })));
-    const prior = extractPriorUserTurnHashes(history);
-    assert.deepEqual(matchSyncedTurns(old, prior, history), prior);
-    assert.equal(matchSyncedTurns(old, prior, [{ ...user, content: 'Edited' }, ...history.slice(1)]), old);
+    assert.deepEqual(extractPriorUserTurnHashes(history), extractCommittedUserTurnHashes([user]));
     assert.equal(extractLatestUserPrompt(incoming), user.content);
     assert.equal(extractLatestUserTurnBlocks(incoming).text, user.content);
     assert.equal(extractPriorMessagesTranscript(history), '[User]\nKeep the tests\n\n[Assistant]\nAgreed');
@@ -2003,7 +1998,7 @@ export async function run({ test, tmpRoot, REPO_ROOT }) {
   });
 
   for (const engine of ['codex', 'antigravity']) {
-    await test(`TASK-21.2 Cut 4: ${engine} reuses normal, wakeup, compacted and legacy sessions and reseeds rewound histories`, async () => {
+    await test(`TASK-21.2 Cut 4: ${engine} resumes after clock records, wakeups and compaction and reseeds edited histories`, async () => {
       const isCodex = engine === 'codex';
       const handle = isCodex ? 'threadId' : 'acpSessionId';
       const model = isCodex ? 'gpt-6.2-sol' : 'gemini-4-neon';
@@ -2075,54 +2070,49 @@ export async function run({ test, tmpRoot, REPO_ROOT }) {
       const wakeup = { role: 'user', source: { kind: 'subagent-settled' }, content: 'Subagent finished' };
       const historyWithWakeup = [...history2, wakeup, assistant('Wakeup reply')];
 
-      store.setLink(sessionId, { engine, hostId: 'local', cwd: tmpRoot, [handle]: 'legacy' });
-      assert.equal(store.getLink(sessionId).syncedUserTurns, undefined);
-      await run([turn1], 'legacy');
-      assert.deepEqual(loaded, ['legacy']);
-      // Before 0.1.5 the saved position could include a DSH time record.
       const clock = { ...user('Host time'), source: { kind: 'time-context' } };
-      store.setLink(sessionId, {
-        ...store.getLink(sessionId, engine),
-        syncedUserTurns: extractCommittedUserTurnHashes([turn1, user(clock.content)]),
-      });
-      const continued = await run([turn1, clock, history1[1], turn2, clock], 'legacy');
+      await run([turn1, clock], 'new-1');
+      assert.equal(store.getLink(sessionId).syncedUserTurns.count, 1);
+      driver.loadedInProc.clear();
+      const continued = await run([turn1, clock, history1[1], turn2, clock], 'new-1');
+      assert.deepEqual(loaded, ['new-1']);
       assert.match(continued, /Turn 2 original/);
       assert.doesNotMatch(continued, /Host time|Turn 1 original|inherited_conversation_history/);
       assert.equal(store.getLink(sessionId).syncedUserTurns.count, 2);
-      await run([...history2, wakeup], 'legacy');
+      await run([...history2, wakeup], 'new-1');
       const fingerprint = store.getLink(sessionId).syncedUserTurns;
       assert.equal(fingerprint.count, 2);
       await driver.runCompact({ agent });
-      assert.deepEqual(compacted, ['legacy']);
+      assert.deepEqual(compacted, ['new-1']);
       assert.deepEqual(store.getLink(sessionId).syncedUserTurns, fingerprint);
-      await run([...historyWithWakeup, turn3], 'legacy');
-      assert.equal(starts, 0);
+      await run([...historyWithWakeup, turn3], 'new-1');
+      assert.equal(starts, 1);
       assert.equal(store.getLink(sessionId).syncedUserTurns.count, 3);
 
       // A native model does not update either external engine's active link.
       const gap = [...historyWithWakeup, turn3, assistant('Reply 3'), user('Preserve README'), assistant('Agreed')];
-      const resumed = await run([...gap, user('Continue')], 'legacy');
+      const resumed = await run([...gap, user('Continue')], 'new-1');
       assert.match(resumed, /Preserve README[\s\S]*Agreed[\s\S]*Continue/);
       assert.doesNotMatch(resumed, /Turn 1 original|Reply 3/);
-      const next = await run([...gap, user('Continue'), assistant('Done'), user('Next')], 'legacy');
+      const next = await run([...gap, user('Continue'), assistant('Done'), user('Next')], 'new-1');
       assert.doesNotMatch(next, /inherited_conversation_history|Preserve README/);
 
       const editedTurn2 = user('Turn 2 edited');
-      let prompt = await run([...history1, editedTurn2], 'new-1');
+      let prompt = await run([...history1, editedTurn2], 'new-2');
       assert.match(prompt, /<inherited_conversation_history>[\s\S]*Turn 1 original[\s\S]*Reply 1[\s\S]*<\/inherited_conversation_history>[\s\S]*Turn 2 edited/);
       assert.doesNotMatch(prompt, /Turn 2 original|Turn 3 original|Wakeup reply/);
-      assert.equal(driver.loadedInProc.has('local:legacy'), false);
-      assert.equal(store.getLink(sessionId).byEngine[engine].syncedUserTurns.count, 2);
+      assert.equal(driver.loadedInProc.has('local:new-1'), false);
+      assert.equal(store.getLink(sessionId, engine).syncedUserTurns.count, 2);
 
       const editedHistory = [user('Turn 1 edited in place'), history1[1], editedTurn2, assistant('New reply 2')];
-      prompt = await run([...editedHistory, turn3], 'new-2');
+      prompt = await run([...editedHistory, turn3], 'new-3');
       assert.match(prompt, /<inherited_conversation_history>[\s\S]*Turn 1 edited in place[\s\S]*Turn 2 edited/);
       assert.doesNotMatch(prompt, /Turn 1 original/);
-      assert.equal(starts, 2);
-      if (!isCodex) assert.deepEqual(closed, ['legacy', 'new-1']);
+      assert.equal(starts, 3);
+      if (!isCodex) assert.deepEqual(closed, ['new-1', 'new-2']);
 
       cancelled = true;
-      await run([...editedHistory, turn3, assistant('Reply 3'), user('Cancelled turn')], 'new-2');
+      await run([...editedHistory, turn3, assistant('Reply 3'), user('Cancelled turn')], 'new-3');
       assert.equal(store.getLink(sessionId).syncedUserTurns.count, 3);
       assert.doesNotMatch(fs.readFileSync(store.linksFile, 'utf8'), /Turn 1 edited|Turn 2 edited|Cancelled turn/);
     });
@@ -2148,7 +2138,7 @@ export async function run({ test, tmpRoot, REPO_ROOT }) {
     const cxA = new CodexDriver({ ctx: ctxWithPlan, store, hostRunner, authManager: { isAuthorizedForRun: () => true }, mountManager });
     const agentA = {
       id: 'sess-cx-plan-a',
-      session: { id: 'sess-cx-plan-a', log: [] },
+      session: { id: 'sess-cx-plan-a', snapshotEvents: () => [] },
       model: { current: () => ({ provider: 'codex' }) },
       steer: (msg) => steered.push({ msg, planActiveAtSteer: planActive }),
       ctx: {
@@ -2180,7 +2170,7 @@ export async function run({ test, tmpRoot, REPO_ROOT }) {
     const cxB = new CodexDriver({ ctx: ctxNoPlan, store, hostRunner, authManager: { isAuthorizedForRun: () => true }, mountManager });
     const agentB = {
       id: 'sess-cx-plan-b',
-      session: { id: 'sess-cx-plan-b', log: logB, append: (type, data) => logB.push({ type, data }) },
+      session: { id: 'sess-cx-plan-b', snapshotEvents: () => logB, append: (type, data) => logB.push({ type, data }) },
       model: { current: () => ({ provider: 'codex' }) },
       steer: (msg) => steeredB.push(msg),
       ctx: {
@@ -2375,31 +2365,27 @@ export async function run({ test, tmpRoot, REPO_ROOT }) {
     const u = (text, extra = {}) => ({ role: 'user', content: [{ type: 'text', text }], ...extra });
     const a = (text) => ({ role: 'assistant', content: [{ type: 'text', text }] });
 
-    // 1. session.messages() is preferred; runtime-context and textless records are dropped, long text is clipped
+    // 1. Use the current branch and clip long text.
     const fromMessages = extractAgentTranscriptEntries({
       session: {
-        messages: () => [u('first question'), a('  '), { role: 'user', source: { kind: 'runtime-context' }, content: 'cwd: /tmp' }, a('x'.repeat(5000))],
-        log: [{ type: 'user/message', data: u('from log') }],
+        deriveMessages: () => [u('first question'), a('  '), { role: 'user', source: { kind: 'runtime-context' }, content: 'cwd: /tmp' }, a('x'.repeat(5000))],
+        snapshotEvents: () => [{ type: 'user/message', data: u('from log') }],
       },
     }, 100);
     assert.deepEqual(fromMessages, ['[User]\nfirst question', `[Assistant]\n${'x'.repeat(100)}`]);
 
-    // 2. Without messages() the event log is scanned; a record without a role takes it from the event
-    const fromLog = extractAgentTranscriptEntries({
-      session: {
-        log: [
-          { type: 'permission/preset', data: { preset: 'read-only' } },
-          { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'hello' }] } } },
-          { type: 'user/message', data: { role: 'user', content: 'plain string' } },
-          { type: 'user/message' },
-        ],
-      },
-    });
-    assert.deepEqual(fromLog, ['[Assistant]\nhello', '[User]\nplain string']);
+    // 2. DSH stores assistant messages inside the step payload.
+    const snapshotEvents = () => [
+      { type: 'permission/preset', data: { preset: 'read-only' } },
+      { type: 'user/message', data: u('hi') },
+      { type: 'assistant/message', data: { message: a('hello') } },
+    ];
+    assert.deepEqual(extractAgentTranscriptEntries({ session: { snapshotEvents } }), ['[User]\nhi', '[Assistant]\nhello']);
+    assert.deepEqual(extractAgentTranscriptEntries({ session: { deriveMessages: () => [], snapshotEvents } }), []);
     assert.deepEqual(extractAgentTranscriptEntries({ session: {} }), []);
 
     // 3. Snapshot keeps the newest entries that fit, honours startIndex, and reports the total
-    const agent = { session: { messages: () => [u('q1'), a('a1'), u('q2'), a('a2')] } };
+    const agent = { session: { deriveMessages: () => [u('q1'), a('a1'), u('q2'), a('a2')] } };
     assert.deepEqual(buildAgentTranscriptSnapshot(agent, 1000, 0), {
       text: '[User]\nq1\n\n[Assistant]\na1\n\n[User]\nq2\n\n[Assistant]\na2',
       totalEntries: 4,
@@ -2407,7 +2393,7 @@ export async function run({ test, tmpRoot, REPO_ROOT }) {
     assert.deepEqual(buildAgentTranscriptSnapshot(agent, 24, 2), { text: '[Assistant]\na2', totalEntries: 4 });
     assert.deepEqual(buildAgentTranscriptSnapshot(agent, 24, 4), { text: '', totalEntries: 4 });
     // A single oversized entry is still kept rather than yielding nothing
-    assert.equal(buildAgentTranscriptSnapshot({ session: { messages: () => [u('x'.repeat(50))] } }, 10, 0).text, `[User]\n${'x'.repeat(50)}`);
+    assert.equal(buildAgentTranscriptSnapshot({ session: { deriveMessages: () => [u('x'.repeat(50))] } }, 10, 0).text, `[User]\n${'x'.repeat(50)}`);
 
     // 4. Prior-message seed stops before the latest user turn and skips plugin-sourced records
     assert.equal(extractPriorMessagesTranscript([u('q1'), a('a1'), u('q2')]), '[User]\nq1\n\n[Assistant]\na1');

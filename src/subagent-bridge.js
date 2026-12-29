@@ -1897,34 +1897,6 @@ export class SubagentBridge {
     });
   }
 
-  async getBtwNodeInfo(childId) {
-    const cid = String(childId || '').trim();
-    if (!cid) return { ok: true, isBtw: false, childId: '' };
-
-    const meta = this.getBtwChildMeta(cid);
-    const rec = this.activations.get(cid) || null;
-    const { turns, header, running } = await this._readChildSessionTurns(cid);
-
-    const rawTitle = String(meta?.label || rec?.label || header?.title || '').trim();
-    const isBtw = Boolean(meta || rec?.kind === 'btw' || (header?.origin === 'subagent' && /^\[BTW\b/i.test(rawTitle)));
-    const parentSessionId = String(meta?.parentSessionId || rec?.parentSessionId || header?.parentSession || '');
-    const hasAssistantTurn = turns.some((t) => t.role === 'assistant') || Boolean(rec?.output);
-
-    return {
-      ok: true,
-      isBtw,
-      childId: cid,
-      parentSessionId,
-      label: rawTitle || '[BTW]',
-      target: meta?.target || rec?.target || '',
-      provider: meta?.provider || rec?.provider || '',
-      model: meta?.model || rec?.model || '',
-      running: Boolean(running || rec?.status === 'running'),
-      hasAnswer: hasAssistantTurn,
-      turnsCount: turns.length,
-    };
-  }
-
   getLatestBtwNodeForParent(parentSessionId) {
     const pid = String(parentSessionId || '').trim();
     if (!pid) return null;

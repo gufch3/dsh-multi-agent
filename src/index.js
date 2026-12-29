@@ -1537,26 +1537,6 @@ function mountPlugin(ctx, config = {}, { detectRestartCapability, scheduleRestar
       },
     },
     {
-      path: `${API_PREFIX}/btw/events`,
-      methods: ['GET'],
-      handler: async (request) => {
-        // Compatibility alias for browser tabs that stay open across upgrade until refresh
-        const eventsRoute = routes.find((r) => r.path === `${API_PREFIX}/events`);
-        return eventsRoute.handler(request);
-      },
-    },
-    {
-      path: `${API_PREFIX}/btw-node/info`,
-      methods: ['GET'],
-      handler: async (request) => {
-        const url = new URL(request.url, 'http://localhost');
-        const childId = String(url.searchParams.get('childId') || '').trim();
-        if (!childId) return jsonResponse({ ok: true, isBtw: false, childId: '' });
-        const info = await subagentBridge.getBtwNodeInfo(childId);
-        return jsonResponse(info);
-      },
-    },
-    {
       path: `${API_PREFIX}/btw-node/extract`,
       methods: ['POST'],
       handler: async (request) => {

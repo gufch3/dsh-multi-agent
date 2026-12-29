@@ -154,9 +154,7 @@ export function readSessionPermissions(ctx, agent, logger = null) {
   if (!planRead || needLoggedPermissions) {
     let events = [];
     try {
-      events = typeof session.snapshotEvents === 'function'
-        ? (session.snapshotEvents() || [])
-        : (Array.isArray(session.log) ? session.log : []);
+      events = session.snapshotEvents?.() ?? [];
     } catch (err) {
       log?.warn?.(`[dsh-agent-bridge] failed to read session events: ${err?.message || err}`);
     }

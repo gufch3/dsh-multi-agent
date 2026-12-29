@@ -87,7 +87,7 @@ export async function run({ test, tmpRoot, REPO_ROOT, mountTestPlugin }) {
         throw new Error('cannot get property "permissionPresets" without inject');
       },
     };
-    const cordisPerm = resolveAcpModeForAgent(strictCordisCtx, { session: { log: [] } });
+    const cordisPerm = resolveAcpModeForAgent(strictCordisCtx, { session: { snapshotEvents: () => [] } });
     assert.equal(cordisPerm.planActive, false);
     assert.equal(cordisPerm.preset, 'danger-full-access');
     assert.equal(cordisPerm.mode, 'auto');
@@ -168,7 +168,7 @@ export async function run({ test, tmpRoot, REPO_ROOT, mountTestPlugin }) {
 
     assert.deepEqual(registeredProviders, ['antigravity', 'codex']);
     assert.ok(registeredAdapter);
-    assert.equal(registeredRoutes.size, 27);
+    assert.equal(registeredRoutes.size, 25);
     assert.ok(registeredRoutes.has('/api/agent-bridge/files/read'));
     assert.ok(registeredRoutes.has('/api/agent-bridge/hosts/quota'));
     assert.ok(registeredRoutes.has('/api/agent-bridge/state'));
@@ -185,21 +185,22 @@ export async function run({ test, tmpRoot, REPO_ROOT, mountTestPlugin }) {
     assert.ok(registeredRoutes.has('/api/agent-bridge/mounts/reattach'));
     assert.ok(registeredRoutes.has('/api/agent-bridge/mounts/remove'));
     assert.ok(registeredRoutes.has('/api/agent-bridge/events'));
-    assert.ok(registeredRoutes.has('/api/agent-bridge/btw/events'));
+    assert.equal(registeredRoutes.has('/api/agent-bridge/btw/events'), false);
     // Legacy self-built BTW sidebar APIs are retired in v1.5
     assert.equal(registeredRoutes.has('/api/agent-bridge/btw/state'), false);
     assert.equal(registeredRoutes.has('/api/agent-bridge/btw/config'), false);
     assert.equal(registeredRoutes.has('/api/agent-bridge/btw/ask'), false);
     assert.equal(registeredRoutes.has('/api/agent-bridge/btw/stop'), false);
     assert.equal(registeredRoutes.has('/api/agent-bridge/btw/clear'), false);
-    assert.ok(registeredRoutes.has('/api/agent-bridge/btw-node/info'));
+    assert.equal(registeredRoutes.has('/api/agent-bridge/btw-node/info'), false);
     assert.ok(registeredRoutes.has('/api/agent-bridge/btw-node/extract'));
     assert.ok(registeredRoutes.has('/api/agent-bridge/btw-node/send-back'));
     assert.ok(registeredRoutes.has('/api/agent-bridge/btw-node/spawn'));
     assert.ok(registeredRoutes.has('/api/agent-bridge/btw-node/promote-link'));
 
-    // Verify lightweight SSE event stream on /events and compatibility alias /btw/events
-    for (const ssePath of ['/api/agent-bridge/events', '/api/agent-bridge/btw/events']) {
+    // Verify the shared event stream.
+    {
+      const ssePath = '/api/agent-bridge/events';
       const sseAc = new AbortController();
       const sseRes = await registeredRoutes.get(ssePath).fetch(
         new Request(`http://dsh.internal${ssePath}?sessionId=sess-blank`, { signal: sseAc.signal })
@@ -812,7 +813,7 @@ export async function run({ test, tmpRoot, REPO_ROOT, mountTestPlugin }) {
         get planMode() { throw new Error('cannot get property "planMode" without inject'); },
         get permissionPresets() { throw new Error('cannot get property "permissionPresets" without inject'); },
       };
-      const customFull = resolveAcpModeForAgent(strictCtx, { session: { log: [] } });
+      const customFull = resolveAcpModeForAgent(strictCtx, { session: { snapshotEvents: () => [] } });
       assert.equal(customFull.planActive, false);
       assert.equal(customFull.preset, 'permissive-full');
       assert.equal(customFull.mode, 'auto');
@@ -831,7 +832,7 @@ export async function run({ test, tmpRoot, REPO_ROOT, mountTestPlugin }) {
           return undefined;
         },
       };
-      const fallbackSafe = resolveAcpModeForAgent(brokenResolveCtx, { session: { log: [] } });
+      const fallbackSafe = resolveAcpModeForAgent(brokenResolveCtx, { session: { snapshotEvents: () => [] } });
       assert.equal(fallbackSafe.planActive, false);
       assert.equal(fallbackSafe.sandbox, 'workspace-write');
       assert.equal(fallbackSafe.approval, 'ask');
@@ -840,7 +841,7 @@ export async function run({ test, tmpRoot, REPO_ROOT, mountTestPlugin }) {
 
       // 3. Isolated `planMode` mounted on `agent.ctx` is respected
       const isolatedAgent = {
-        session: { log: [] },
+        session: { snapshotEvents: () => [] },
         ctx: {
           get(name) {
             if (name === 'planMode') return { selectedActive: () => true };
@@ -856,7 +857,7 @@ export async function run({ test, tmpRoot, REPO_ROOT, mountTestPlugin }) {
     await test('v2.0.1: Antigravity MCP dsh_list_targets & dsh_spawn_subagent do not crash when automation bridge is mounted', async () => {
       const store = new BridgeStore({ dataDir: path.join(tmpRoot, 'v201-ag-mcp') });
       const mountManager = new MountManager({ store });
-      const agent = { id: 'sess-ag-mcp', session: { header: { cwd: tmpRoot }, log: [] } };
+      const agent = { id: 'sess-ag-mcp', session: { header: { cwd: tmpRoot }, snapshotEvents: () => [] } };
       const ctx = {
         agents: new Map([[agent.id, agent]]),
         get(name) {
@@ -903,7 +904,7 @@ export async function run({ test, tmpRoot, REPO_ROOT, mountTestPlugin }) {
     await test('v2.0.1: Approval contract, bilingual intent.display, concurrent FIFO queue, closeOpenBlocks, and abort vs cancel vs error', async () => {
       const store = new BridgeStore({ dataDir: path.join(tmpRoot, 'v201-approvals') });
       const mountManager = new MountManager({ store });
-      const agent = { id: 'sess-approval-q', session: { header: { cwd: tmpRoot }, log: [] } };
+      const agent = { id: 'sess-approval-q', session: { header: { cwd: tmpRoot }, snapshotEvents: () => [] } };
       let inFlight = 0;
       let maxConcurrent = 0;
       const askedRequests = [];
@@ -1055,7 +1056,7 @@ export async function run({ test, tmpRoot, REPO_ROOT, mountTestPlugin }) {
     await test('v2.0.1: Codex read-only allows user-approved commands while blocking fileChange, and /plan off exits without steering LLM', async () => {
       const store = new BridgeStore({ dataDir: path.join(tmpRoot, 'v201-codex-ro-plan') });
       const mountManager = new MountManager({ store });
-      const agent = { id: 'sess-ro-1', session: { header: { cwd: tmpRoot }, log: [] } };
+      const agent = { id: 'sess-ro-1', session: { header: { cwd: tmpRoot }, snapshotEvents: () => [] } };
       const asked = [];
       const ctx = {
         agents: new Map([[agent.id, agent]]),

@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { isConversationInput } from '../drivers/driver-runtime.js';
+import { isConversationInput, sessionMessages } from '../drivers/driver-runtime.js';
 
 export function extractTextFromContentBlocks(blocks) {
   if (!Array.isArray(blocks)) return '';
@@ -123,11 +123,10 @@ export function makeBtwLabel({ target = '', explicitTarget = false, question = '
  */
 export function extractSessionTurns(agent = null, rawEvents = null) {
   const turns = [];
-  const pushFromMessage = (msg) => {
-    if (!msg || typeof msg !== 'object') return;
-    const role = msg.role;
-    if (role !== 'assistant' && !isConversationInput(msg)) return;
-    if (String(msg.source?.kind || '').startsWith('plugin:')) return;
+  for (const msg of sessionMessages(agent?.session, rawEvents)) {
+    const { role } = msg;
+    if (role !== 'assistant' && !isConversationInput(msg)) continue;
+    if (msg.source?.kind?.startsWith('plugin:')) continue;
     let txt = '';
     if (typeof msg.content === 'string') {
       txt = msg.content;
@@ -138,37 +137,8 @@ export function extractSessionTurns(agent = null, rawEvents = null) {
       txt = extractTextFromContentBlocks(relay ? msg.content.slice(1) : msg.content);
     }
     txt = txt.trim();
-    if (!txt) return;
-    turns.push({ role, text: txt });
-  };
-
-  if (agent?.session) {
-    try {
-      const msgs = typeof agent.session.deriveMessages === 'function'
-        ? agent.session.deriveMessages()
-        : (typeof agent.session.messages === 'function' ? agent.session.messages() : null);
-      if (Array.isArray(msgs)) {
-        for (const m of msgs) pushFromMessage(m);
-      }
-    } catch {}
+    if (txt) turns.push({ role, text: txt });
   }
-
-  if (turns.length === 0) {
-    const events = Array.isArray(rawEvents)
-      ? rawEvents
-      : (typeof agent?.session?.snapshotEvents === 'function'
-          ? agent.session.snapshotEvents()
-          : (Array.isArray(agent?.session?.log) ? agent.session.log : []));
-    for (const ev of events || []) {
-      if (!ev || !ev.data) continue;
-      if (ev.type === 'user/message' || ev.type === 'assistant/message' || ev.type === 'message') {
-        const msg = ev.data.message || ev.data;
-        const role = msg.role || (ev.type === 'user/message' ? 'user' : ev.type === 'assistant/message' ? 'assistant' : '');
-        pushFromMessage(role ? { ...msg, role } : msg);
-      }
-    }
-  }
-
   return turns;
 }
 

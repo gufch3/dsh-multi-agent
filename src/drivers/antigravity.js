@@ -22,7 +22,6 @@ import {
   getDriverRuntimeStatus,
   hasActiveTurnsForHost,
   isConversationRewound,
-  matchSyncedTurns,
   resumeTranscript,
   pickDefaultModelSelection,
   readDriverLifecycleConfig,
@@ -1574,8 +1573,7 @@ export class AntigravityDriver {
     const isBtwNode = Boolean(btwMeta || existing?.role === 'btw' || activeLink?.role === 'btw');
     const reusable = existing?.engine === 'antigravity' && existing.hostId === route.hostId && existing.acpSessionId;
     const currentPrior = !isBtwNode && Array.isArray(messages) ? extractPriorUserTurnHashes(messages) : null;
-    const syncedTurns = reusable ? matchSyncedTurns(existing.syncedUserTurns, currentPrior, messages) : null;
-    const rewound = reusable && isConversationRewound(syncedTurns, currentPrior);
+    const rewound = reusable && isConversationRewound(existing.syncedUserTurns, currentPrior);
     if (rewound && this.activeTurns.has(existing.acpSessionId)) {
       throw new Error('Wait for the active Antigravity turn to finish before rewinding.');
     }
@@ -1643,7 +1641,7 @@ export class AntigravityDriver {
           isBtwNode,
           isFreshPromoted: false,
           reusedExisting: true,
-          ...resumeTranscript(syncedTurns, currentPrior, switchedFromOtherEngine),
+          ...resumeTranscript(existing.syncedUserTurns, currentPrior, switchedFromOtherEngine),
           promoInfo: null,
         };
       }

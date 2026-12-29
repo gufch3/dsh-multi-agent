@@ -42,7 +42,7 @@ const {
   useCodeHighlighter,
 } = require('@deepseek-ai/dsh-client-ui-primitives');
 const { basenameOfPath } = require('./api.cjs');
-const { useBridgeI18n, isBuiltinDefaultToolLabel, translateLegacyToolTarget } = require('./i18n.cjs');
+const { useBridgeI18n, translateToolTarget } = require('./i18n.cjs');
 const { normalizeDisplayPath } = require('./file-paths.cjs');
 const {
   buildDiffLabels,
@@ -1217,7 +1217,7 @@ function ExternalToolNodeView({ node, cwd, openFile, openSubagent, sessionId, fi
   );
   const parentSessionId = sessionId || data.sessionId;
   const rawTarget = NATIVE_ACTION_CATEGORIES.has(category) && typeof data.target === 'string'
-    ? translateLegacyToolTarget(data.target)
+    ? translateToolTarget(data.target)
     : normalizeDisplayPath(data.target, data.isRemote);
   const displayTarget = FILE_LINK_CATEGORIES.has(category) && rawTarget
     ? (relativizeToCwd(rawTarget, cwd) || rawTarget)
@@ -1244,8 +1244,7 @@ function ExternalToolNodeView({ node, cwd, openFile, openSubagent, sessionId, fi
     || '';
   const hasDetails = Boolean(data.input || data.output || data.error || data.hostLabel || diffBlocks.length);
   const open = expanded && hasDetails;
-  const customLabel = isBuiltinDefaultToolLabel(data.label) ? '' : data.label;
-  const labelText = category ? t('tool.cat.' + category) : (customLabel || t('tool.defaultLabel'));
+  const labelText = category ? t('tool.cat.' + category) : (data.label || t('tool.defaultLabel'));
   const statusText = isRunning
     ? t('tool.statusRunning')
     : (isError ? t('tool.statusFailed') : null);

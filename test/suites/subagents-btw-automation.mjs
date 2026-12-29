@@ -279,7 +279,9 @@ export async function run({ test, tmpRoot, bridgeRpc }) {
       { role: 'assistant', content: 'Follow-up answer' },
     ];
     const turns = extractSessionTurns({ session: { deriveMessages: () => messages } });
-    const log = messages.map((data) => ({ type: data.role + '/message', data }));
+    const log = messages.map(message => message.role === 'user'
+      ? { type: 'user/message', data: message }
+      : { type: 'assistant/message', data: { message } });
     assert.deepEqual(extractSessionTurns(null, log), turns);
     assert.deepEqual(turns.map((turn) => turn.text), ['Check the build', first.content, follow.content, 'Follow-up answer']);
     const initial = formatBtwBackMessage({ turns: turns.slice(0, 2) });
@@ -338,7 +340,7 @@ export async function run({ test, tmpRoot, bridgeRpc }) {
       session: {
         id: 'main-sess-1',
         header: { cwd: wsDir, delegationDepth: 0 },
-        messages: () => [
+        deriveMessages: () => [
           { role: 'user', content: '我们在排查 A 模块的内存问题' },
           { role: 'assistant', content: '已定位到 cache map 未清理。' },
         ],
@@ -384,7 +386,7 @@ export async function run({ test, tmpRoot, bridgeRpc }) {
             session: {
               id: spec.childId,
               header: { cwd: wsDir, origin: 'subagent', parentSession: 'main-sess-1', title: spec.label, delegationDepth: 1 },
-              messages: () => [
+              deriveMessages: () => [
                 { role: 'user', content: spec.prompt?.[0]?.text || '' },
                 { role: 'assistant', content: `BTW_ANSWER_FOR:${spec.label}` },
               ],
@@ -458,8 +460,8 @@ export async function run({ test, tmpRoot, bridgeRpc }) {
       parentFollowups.length = 0;
 
       // Extract & /btw-back sends formatted conclusion to parent conversation via followup
-      const info = await subBridge.getBtwNodeInfo(childId);
-      assert.equal(info.isBtw, true);
+      const info = await subBridge.extractBtwNodeSummary(childId);
+      assert.equal(info.parentSessionId, parentAgent.id);
       assert.equal(info.hasAnswer, true);
 
       const backRes = await registeredCmds.get('btw-back').handler({
@@ -478,7 +480,7 @@ export async function run({ test, tmpRoot, bridgeRpc }) {
         { type: 'permission/preset', data: { preset: 'danger-full-access' } },
         { type: 'approval/policy', data: { policy: 'never' } },
       ];
-      childAgents.get(childId).session.log = FULL_ACCESS;
+      childAgents.get(childId).session.snapshotEvents = () => FULL_ACCESS;
       store.setLink('main-sess-1', { engine: 'codex', hostId: 'local', threadId: 'parent-cx-1', cwd: wsDir, model: 'gpt-6.2-sol' });
       const cxCalls = [];
       const cxListeners = new Map();
@@ -551,7 +553,7 @@ export async function run({ test, tmpRoot, bridgeRpc }) {
       // AntigravityDriver: the BTW child runs in its origin conversation's mode and stays a side session with
       // neutralized slash commands; a promoted session gets the full inherited transcript in normal mode!
       const agBtwSpawn = await subBridge.spawnBtwNode('main-sess-1', { question: '解释 /plan 机制', target: 'antigravity', explicitTarget: true });
-      childAgents.get(agBtwSpawn.childId).session.log = FULL_ACCESS;
+      childAgents.get(agBtwSpawn.childId).session.snapshotEvents = () => FULL_ACCESS;
       const agCalls = [];
       let agSeq = 0;
       const fakeAgClient = {
@@ -674,7 +676,7 @@ export async function run({ test, tmpRoot, bridgeRpc }) {
       session: {
         id: 'local-parent-1',
         header: { cwd: localWsDir, delegationDepth: 0 },
-        messages: () => [{ role: 'user', content: '本机研究主线' }],
+        deriveMessages: () => [{ role: 'user', content: '本机研究主线' }],
       },
       model: { current: () => ({ provider: 'antigravity', model: 'gemini-4-neon', reasoningEffort: 'high' }) },
       followup() {},
@@ -684,7 +686,7 @@ export async function run({ test, tmpRoot, bridgeRpc }) {
       session: {
         id: 'remote-parent-1',
         header: { cwd: anchorDir, delegationDepth: 0 },
-        messages: () => [{ role: 'user', content: '远端实验主线' }],
+        deriveMessages: () => [{ role: 'user', content: '远端实验主线' }],
       },
       model: { current: () => ({ provider: 'codex', model: 'gpt-6.2-sol', reasoningEffort: 'low' }) },
       followup() {},
@@ -731,7 +733,7 @@ export async function run({ test, tmpRoot, bridgeRpc }) {
                 title: spec.label,
                 delegationDepth: 1,
               },
-              messages: () => [],
+              deriveMessages: () => [],
             },
           };
           childAgents.set(spec.childId, childAgent);
@@ -941,8 +943,8 @@ export async function run({ test, tmpRoot, bridgeRpc }) {
     const mountManager = new MountManager({ store, hostRunner });
     let permMode = 'plan';
     let askCalls = 0;
-    const agentA = { id: 'sess-a', session: { id: 'sess-a', header: { cwd: tmpRoot }, log: [] } };
-    const agentB = { id: 'sess-b', session: { id: 'sess-b', header: { cwd: tmpRoot }, log: [] } };
+    const agentA = { id: 'sess-a', session: { id: 'sess-a', header: { cwd: tmpRoot }, snapshotEvents: () => [] } };
+    const agentB = { id: 'sess-b', session: { id: 'sess-b', header: { cwd: tmpRoot }, snapshotEvents: () => [] } };
     const mockCtx = {
       agents: new Map([['sess-a', agentA], ['sess-b', agentB]]),
       agentPresets: { presetForSession: () => 'external-agent', list: async () => [{ id: 'external-agent' }] },
@@ -2034,7 +2036,7 @@ export async function run({ test, tmpRoot, bridgeRpc }) {
     const parentAgent = {
       id: 'parent-zp-1',
       status: 'idle',
-      session: { id: 'parent-zp-1', header: { cwd: tmpRoot }, messages: () => [] },
+      session: { id: 'parent-zp-1', header: { cwd: tmpRoot }, deriveMessages: () => [] },
       followup(msg) { parentFollowups.push(msg); },
       steer(msg) { parentSteers.push(msg); },
     };
@@ -2828,8 +2830,8 @@ export async function run({ test, tmpRoot, bridgeRpc }) {
             async read() {
               return {
                 events: [
-                  { type: 'user/message', data: { content: [{ type: 'text', text: 'question from disk' }] } },
-                  { type: 'assistant/message', data: { content: [{ type: 'text', text: 'answer from disk' }] } },
+                  { type: 'user/message', data: { role: 'user', content: [{ type: 'text', text: 'question from disk' }] } },
+                  { type: 'assistant/message', data: { message: { role: 'assistant', content: [{ type: 'text', text: 'answer from disk' }] } } },
                 ],
               };
             },
@@ -2859,8 +2861,8 @@ export async function run({ test, tmpRoot, bridgeRpc }) {
     const snapshotOnlyAgent = {
       session: {
         snapshotEvents: () => [
-          { type: 'user/message', data: { content: 'hi snapshot' } },
-          { type: 'assistant/message', data: { content: 'hello snapshot' } },
+          { type: 'user/message', data: { role: 'user', content: 'hi snapshot' } },
+          { type: 'assistant/message', data: { message: { role: 'assistant', content: 'hello snapshot' } } },
         ],
       },
     };
