@@ -265,6 +265,29 @@ export async function run({ test, tmpRoot, bridgeRpc }) {
     }
   });
 
+  await test('Side conversation summaries contain the original relay and human follow-ups only', () => {
+    const relay = { role: 'user', source: { kind: 'agent-message', form: 'relay' }, content: [
+      { type: 'text', text: 'Agent lead sent a message: ' }, { type: 'text', text: 'Check the build' },
+    ] };
+    const first = { role: 'assistant', content: 'Build passed' };
+    const follow = { role: 'user', source: { kind: 'user' }, content: '<system-reminder> is literal text here' };
+    const messages = [
+      relay,
+      ...['time-context', 'skill-catalog', 'runtime-context', 'ptc-mode', 'compact-checkpoint', 'plugin:test']
+        .map((kind) => ({ role: 'user', source: { kind }, content: 'synthetic instruction' })),
+      first, follow, { role: 'user', source: { kind: 'time-context' }, content: 'new clock' },
+      { role: 'assistant', content: 'Follow-up answer' },
+    ];
+    const turns = extractSessionTurns({ session: { deriveMessages: () => messages } });
+    const log = messages.map((data) => ({ type: data.role + '/message', data }));
+    assert.deepEqual(extractSessionTurns(null, log), turns);
+    assert.deepEqual(turns.map((turn) => turn.text), ['Check the build', first.content, follow.content, 'Follow-up answer']);
+    const initial = formatBtwBackMessage({ turns: turns.slice(0, 2) });
+    assert.doesNotMatch(initial, /Agent lead|最新追问/);
+    assert.match(formatBtwBackMessage({ turns }), /最新追问：<system-reminder> is literal text here/);
+    assert.doesNotMatch(formatBtwBackMessage({ turns, mode: 'full' }), /new clock|synthetic instruction/);
+  });
+
   await test('Native [BTW] subagent node lifecycle: /btw @target routing, open-subagent SSE, send-back (/btw-back), and promote-to-standalone continuity', async () => {
     // 1. Parser & label helpers
     assert.deepEqual(parseBtwCommandInput('@codex 为什么这样写？'), {

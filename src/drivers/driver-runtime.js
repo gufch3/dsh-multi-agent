@@ -8,7 +8,9 @@ const DEFAULT_LIFECYCLE_CONFIG = Object.freeze({
   idleHostTtlMinutes: 35,
 });
 
-const NON_USER_TURN_SOURCES = new Set([
+// DSH writes passive context after the prompt, also with role 'user'.
+const HOST_CONTEXT = new Set(['runtime-context', 'time-context', 'skill-catalog', 'ptc-mode']);
+const PREVIOUS_NON_USER_SOURCES = new Set([
   'subagent-settled', 'schedule', 'tool-jobs', 'webhook', 'agent-instructions', 'system', 'plugin',
   'runtime-context', 'compact-checkpoint',
 ]);
@@ -77,17 +79,21 @@ export function createContextWindowReporter(session, resolvedModel, fallbackReas
   };
 }
 
-function isRealUserTurn(message) {
-  const kind = String(message?.source?.kind || '');
-  return message?.role === 'user' && !NON_USER_TURN_SOURCES.has(kind) && !kind.startsWith('plugin:');
+export function isConversationInput(message) {
+  const kind = message?.source?.kind;
+  return message?.role === 'user' && (!kind || kind === 'user' || kind === 'agent-message');
 }
 
 export function extractCommittedUserTurnHashes(messages = []) {
+  return turnHashes(messages, isConversationInput);
+}
+
+function turnHashes(messages, include) {
   let count = 0;
   const tailHashes = [];
   for (let i = messages.length - 1; i >= 0; i--) {
     const message = messages[i];
-    if (!isRealUserTurn(message)) continue;
+    if (!include(message)) continue;
     count++;
     if (tailHashes.length === MAX_SYNCED_TURN_HASHES) continue;
     const blocks = Array.isArray(message.content) ? message.content : [];
@@ -106,8 +112,15 @@ export function extractCommittedUserTurnHashes(messages = []) {
   return { count, tailHashes: tailHashes.reverse() };
 }
 
+function priorMessages(messages) {
+  let end = messages.length;
+  while (end && HOST_CONTEXT.has(messages[end - 1]?.source?.kind)) end--;
+  if (end && isConversationInput(messages[end - 1])) end--;
+  return messages.slice(0, end);
+}
+
 export function extractPriorUserTurnHashes(messages = []) {
-  return extractCommittedUserTurnHashes(isRealUserTurn(messages.at(-1)) ? messages.slice(0, -1) : messages);
+  return extractCommittedUserTurnHashes(priorMessages(messages));
 }
 
 export function isConversationRewound(recorded, currentPrior) {
@@ -121,10 +134,27 @@ export function isConversationRewound(recorded, currentPrior) {
   return false;
 }
 
+// Earlier releases counted skill and clock records. Only translate a saved
+// position when its original hashes still match the same prefix exactly.
+export function matchSyncedTurns(recorded, prior, messages) {
+  if (!recorded?.tailHashes?.length || !isConversationRewound(recorded, prior)) return recorded;
+  const prefix = [];
+  for (const message of priorMessages(messages)) {
+    const kind = String(message?.source?.kind || '');
+    if (message?.role !== 'user' || PREVIOUS_NON_USER_SOURCES.has(kind) || kind.startsWith('plugin:')) continue;
+    prefix.push(message);
+    if (prefix.length === recorded.count) break;
+  }
+  if (prefix.length !== recorded.count || prefix.every(isConversationInput)) return recorded;
+  const original = turnHashes(prefix, () => true);
+  if (original.tailHashes.length !== recorded.tailHashes.length || isConversationRewound(recorded, original)) return recorded;
+  return extractCommittedUserTurnHashes(prefix);
+}
+
 // Host-generated wakeups can be live prompts, but must not count as user turns.
 export function isPromptMessage(message) {
   const kind = String(message?.source?.kind || '');
-  return message?.role === 'user' && kind !== 'runtime-context' && kind !== 'compact-checkpoint' && !kind.startsWith('plugin:');
+  return message?.role === 'user' && !HOST_CONTEXT.has(kind) && kind !== 'compact-checkpoint' && !kind.startsWith('plugin:');
 }
 
 // Native DSH models leave the active external link unchanged. Count completed
@@ -186,7 +216,8 @@ function transcriptLine(msg, maxEntryChars) {
   if (!msg || typeof msg !== 'object') return null;
   const role = msg.role;
   if (role !== 'user' && role !== 'assistant') return null;
-  if (msg.source?.kind === 'runtime-context') return null;
+  if (role === 'user' && !isPromptMessage(msg)) return null;
+  if (String(msg.source?.kind || '').startsWith('plugin:')) return null;
   const txt = contentText(msg.content).trim();
   return txt ? `[${role === 'user' ? 'User' : 'Assistant'}]\n${txt.slice(0, maxEntryChars)}` : null;
 }
@@ -223,14 +254,13 @@ export function extractPriorMessagesTranscript(messages = [], maxChars = 16000, 
   let checkpoint = '';
   let seen = 0;
   for (const m of messages.slice(0, lastAssistantIdx + 1)) {
-    if (isRealUserTurn(m)) seen++;
+    if (isConversationInput(m)) seen++;
     if (skipTurns && seen <= skipTurns) continue;
     if (m?.source?.kind === 'compact-checkpoint') {
       checkpoint = '[Checkpoint]\n' + contentText(m.content);
       entries.length = 0;
       continue;
     }
-    if (String(m?.source?.kind || '').startsWith('plugin:')) continue;
     const line = transcriptLine(m, 2500);
     if (line) entries.push(line);
   }
@@ -253,7 +283,7 @@ function localCheckpoint(messages, maxTokens) {
   const entries = [];
   for (const msg of messages.slice(0, -1)) {
     const prior = msg?.source?.kind === 'compact-checkpoint';
-    if (!prior && !isRealUserTurn(msg) && msg?.role !== 'assistant') continue;
+    if (!prior && !isConversationInput(msg) && msg?.role !== 'assistant') continue;
     if (String(msg?.source?.kind || '').startsWith('plugin')) continue;
     const text = contentText(msg.content).replace(/<\/?compacted-summary>/gi, '').trim();
     if (text) entries.push({ role: prior ? 'checkpoint' : msg.role, text });

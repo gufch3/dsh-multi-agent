@@ -56,6 +56,7 @@ import {
 } from '../../src/drivers/codex.js';
 import {
   buildAgentTranscriptSnapshot,
+  matchSyncedTurns,
   extractAgentTranscriptEntries,
   extractPriorMessagesTranscript,
 } from '../../src/drivers/driver-runtime.js';
@@ -1955,6 +1956,28 @@ export async function run({ test, tmpRoot, REPO_ROOT }) {
     assert.equal(listener, null);
   });
 
+  await test('DSH context records do not become follow-ups or trigger a rewind after a model switch', () => {
+    const user = { role: 'user', source: { kind: 'user' }, content: 'Keep the tests' };
+    const answer = { role: 'assistant', content: 'Agreed' };
+    const context = ['time-context', 'skill-catalog', 'ptc-mode'].map((kind) => ({
+      role: 'user', source: { kind }, content: 'host metadata',
+    }));
+    const incoming = [user, ...context];
+    const history = [...incoming, answer, { ...user, content: 'Continue' }];
+    assert.equal(extractPriorUserTurnHashes(incoming).count, 0);
+    const old = extractCommittedUserTurnHashes(incoming.map(({ content }) => ({ role: 'user', content })));
+    const prior = extractPriorUserTurnHashes(history);
+    assert.deepEqual(matchSyncedTurns(old, prior, history), prior);
+    assert.equal(matchSyncedTurns(old, prior, [{ ...user, content: 'Edited' }, ...history.slice(1)]), old);
+    assert.equal(extractLatestUserPrompt(incoming), user.content);
+    assert.equal(extractLatestUserTurnBlocks(incoming).text, user.content);
+    assert.equal(extractPriorMessagesTranscript(history), '[User]\nKeep the tests\n\n[Assistant]\nAgreed');
+    assert.deepEqual(extractCommittedUserTurnHashes(incoming), extractPriorUserTurnHashes([user, answer, history.at(-1)]));
+    const wake = { role: 'user', source: { kind: 'subagent-settled', form: 'notice' }, content: 'Task finished' };
+    assert.equal(extractLatestUserTurnBlocks([user, answer, wake, ...context]).text, wake.content);
+    assert.equal(extractCommittedUserTurnHashes([user, answer, wake, ...context]).count, 1);
+  });
+
   await test('TASK-21.2 Cut 4: user turn fingerprints filter synthetic input and compare bounded overlapping history', () => {
     const user = (content, kind) => ({ role: 'user', content, ...(kind ? { source: { kind } } : {}) });
     const messages = Array.from({ length: 66 }, (_, i) => user(`Turn ${i + 1}`));
@@ -1963,7 +1986,8 @@ export async function run({ test, tmpRoot, REPO_ROOT }) {
     assert.equal(recorded.tailHashes.length, 64);
     assert.ok(recorded.tailHashes.every((hash) => /^[a-f0-9]{12}$/.test(hash)));
     for (const kind of ['subagent-settled', 'schedule', 'tool-jobs', 'webhook', 'agent-instructions', 'system', 'plugin', 'plugin:extension', 'runtime-context', 'compact-checkpoint']) {
-      assert.deepEqual(extractPriorUserTurnHashes([...messages, user('synthetic', kind)]), recorded);
+      assert.deepEqual(extractCommittedUserTurnHashes([...messages, user('synthetic', kind)]), recorded);
+      assert.deepEqual(extractPriorUserTurnHashes([...messages, { role: 'assistant', content: 'Done' }, user('synthetic', kind)]), recorded);
     }
     const extended = [...messages, user('Another prior turn'), user('Incoming', 'user')];
     assert.equal(isConversationRewound(recorded, extractPriorUserTurnHashes(extended)), false);
@@ -2055,7 +2079,16 @@ export async function run({ test, tmpRoot, REPO_ROOT }) {
       assert.equal(store.getLink(sessionId).syncedUserTurns, undefined);
       await run([turn1], 'legacy');
       assert.deepEqual(loaded, ['legacy']);
-      await run([...history1, turn2], 'legacy');
+      // Before 0.1.5 the saved position could include a DSH time record.
+      const clock = { ...user('Host time'), source: { kind: 'time-context' } };
+      store.setLink(sessionId, {
+        ...store.getLink(sessionId, engine),
+        syncedUserTurns: extractCommittedUserTurnHashes([turn1, user(clock.content)]),
+      });
+      const continued = await run([turn1, clock, history1[1], turn2, clock], 'legacy');
+      assert.match(continued, /Turn 2 original/);
+      assert.doesNotMatch(continued, /Host time|Turn 1 original|inherited_conversation_history/);
+      assert.equal(store.getLink(sessionId).syncedUserTurns.count, 2);
       await run([...history2, wakeup], 'legacy');
       const fingerprint = store.getLink(sessionId).syncedUserTurns;
       assert.equal(fingerprint.count, 2);

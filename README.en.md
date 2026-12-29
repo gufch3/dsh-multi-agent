@@ -54,6 +54,10 @@ You can also search for `@gufch3/dsh-multi-agent` in `dshmarket` ([DSH Plugin Ma
 2. Under **Hosts**, open Local or add an SSH host, click **Test**, and sign in (Codex supports browser OAuth, device code, and API key). Live quota meters appear below each signed-in engine.
 3. Click **Add workspace**, pick a local or SSH folder, and select an Antigravity or Codex model directly in **Standard** mode.
 
+### Review file changes
+
+Enable **Show coding view** in **Settings → General**. Click a file name below a Codex or Antigravity reply to review that turn’s diff in the right sidebar. Side conversations have their own file changes.
+
 ### Long conversations and model switching
 
 Switch to DeepSeek to add instructions, then switch back to Codex or Antigravity in the same conversation. The plugin passes the intervening turns to the original thread. Handoffs are limited to about 16,000 characters and may omit older details.

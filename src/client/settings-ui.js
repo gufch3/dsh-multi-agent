@@ -6525,7 +6525,7 @@ window.__ModuleLoader__.load({
 
       const React = require('react');
       const jsx = require('react/jsx-runtime');
-      const { useState, useEffect, useCallback, useMemo, useRef } = React;
+      const { useState, useCallback, useRef } = React;
       const { Button, Tag, Toast } = require('@deepseek-ai/dsh-client-ui-primitives');
       const { apiCall, copyToClipboard } = require('./api.cjs');
       const { t, useBridgeI18n, localizedError, translateMessage } = require('./i18n.cjs');
@@ -6566,24 +6566,11 @@ window.__ModuleLoader__.load({
         return clean || t('btw.promotedTitle');
       }
 
-      /**
-       * Lightweight client for v1.3+ native DSH `[BTW]` subagent nodes:
-       * - Listens to `/api/agent-bridge/events` SSE for `open_subagent` notifications
-       *   so `/btw` automatically focuses the native `subagentchat` tab in the right sidebar;
-       * - Exposes `btw-node/*` helper actions for `BtwNodeActionDock`.
-       */
+      // The bridge opens the tab. DSH owns the child's identity and lifecycle.
       function createBtwNodeClient({ onOpenSubagentRequest } = {}) {
-        const listeners = new Set();
-        const knownBtwNodeIds = new Set();
         let eventSource = null;
         let reconnectTimer = null;
         let disposed = false;
-
-        const notify = () => {
-          for (const fn of listeners) {
-            try { fn(); } catch {}
-          }
-        };
 
         const connectEvents = () => {
           if (disposed || typeof EventSource === 'undefined') return;
@@ -6599,9 +6586,7 @@ window.__ModuleLoader__.load({
               } catch {
                 return;
               }
-              if ((payload?.type === 'open-subagent' || payload?.type === 'open_subagent') && payload.childId) {
-                knownBtwNodeIds.add(String(payload.childId));
-                notify();
+              if (payload?.type === 'open-subagent' && payload.childId) {
                 try {
                   onOpenSubagentRequest?.({
                     parentSessionId: String(payload.parentSessionId || payload.sessionId || ''),
@@ -6629,25 +6614,6 @@ window.__ModuleLoader__.load({
         connectEvents();
 
         return {
-          subscribe(fn) {
-            listeners.add(fn);
-            return () => listeners.delete(fn);
-          },
-          isKnownBtwNode(childId) {
-            return Boolean(childId && knownBtwNodeIds.has(String(childId)));
-          },
-          markKnownBtwNode(childId) {
-            if (!childId) return;
-            const cid = String(childId);
-            if (!knownBtwNodeIds.has(cid)) {
-              knownBtwNodeIds.add(cid);
-              notify();
-            }
-          },
-          async getBtwNodeInfo(childId) {
-            if (!childId) return { ok: true, isBtw: false };
-            return apiCall('btw-node/info?childId=' + encodeURIComponent(String(childId)));
-          },
           async extractBtwNode(childId, { mode = 'latest', note = '' } = {}) {
             return apiCall('btw-node/extract', { childId, mode, note });
           },
@@ -6664,7 +6630,6 @@ window.__ModuleLoader__.load({
               try { eventSource.close(); } catch {}
               eventSource = null;
             }
-            listeners.clear();
           },
         };
       }
@@ -6673,77 +6638,21 @@ window.__ModuleLoader__.load({
        * Lightweight native dock rendered right above the composer ONLY inside `[BTW]`
        * native DSH child conversations (`subagentchat` tabs or focused BTW subagents).
        */
-      function BtwNodeActionDock({ sessionId, ctx, sessions, btwClient }) {
+      function BtwNodeActionDock({ session, useProjection, ctx, sessions, btwClient }) {
         const { t } = useBridgeI18n();
-        const [listSnap, setListSnap] = useState(() => sessions?.list?.getSnapshot?.() || { byId: {} });
-        const [remoteInfo, setRemoteInfo] = useState(null);
+        const { sessionId, running: isRunning } = session;
+        const parentSessionId = session.subagent?.address.parentSessionId;
+        // The creation label survives a rename. A user-editable title cannot turn
+        // an ordinary subagent into a side conversation.
+        const label = useProjection('subagent')?.label;
+        const title = useProjection('title');
+        const isBtwNode = parentSessionId && /^\[BTW\b/i.test(label || '');
         const [busyAction, setBusyAction] = useState('');
         const [feedback, setFeedback] = useState(null);
         const feedbackId = useRef(0);
-        const checkedRef = useRef('');
-
-        useEffect(() => {
-          if (!sessions?.list?.subscribe) return;
-          const sync = () => {
-            try {
-              setListSnap(sessions.list.getSnapshot() || { byId: {} });
-            } catch {}
-          };
-          sync();
-          return sessions.list.subscribe(sync);
-        }, [sessions]);
-
-        useEffect(() => {
-          if (!btwClient?.subscribe) return;
-          return btwClient.subscribe(() => {
-            setRemoteInfo((prev) => (prev ? { ...prev } : prev));
-          });
-        }, [btwClient]);
-
-        const summary = sessionId ? listSnap?.byId?.[sessionId] : null;
-        const subagentAddr = useMemo(() => {
-          if (!sessionId || !sessions?.subagentAddress) return undefined;
-          try {
-            return sessions.subagentAddress(sessionId);
-          } catch {
-            return undefined;
-          }
-        }, [sessions, sessionId, listSnap]);
-
-        const isSubagentSession = Boolean(subagentAddr || summary?.origin === 'subagent');
-        const titleLooksBtw = /^\[BTW\b/i.test(String(summary?.displayTitle || ''));
-        const knownLocalBtw = Boolean(sessionId && btwClient?.isKnownBtwNode?.(sessionId));
-
-        useEffect(() => {
-          if (!sessionId || !isSubagentSession) {
-            setRemoteInfo(null);
-            return;
-          }
-          if (checkedRef.current === sessionId) return;
-          checkedRef.current = sessionId;
-          let cancelled = false;
-          btwClient?.getBtwNodeInfo?.(sessionId)
-            .then((info) => {
-              if (cancelled) return;
-              setRemoteInfo(info || null);
-              if (info?.isBtw) btwClient?.markKnownBtwNode?.(sessionId);
-            })
-            .catch(() => {});
-          return () => { cancelled = true; };
-        }, [sessionId, isSubagentSession, btwClient]);
-
-        const isBtwNode = Boolean(
-          isSubagentSession && (knownLocalBtw || titleLooksBtw || remoteInfo?.isBtw)
-        );
-
         const showToast = useCallback((kind, message) => {
           setFeedback({ kind, message, sessionId, id: ++feedbackId.current });
         }, [sessionId]);
-
-        const parentSessionId = String(
-          subagentAddr?.parentSessionId || summary?.parentId || remoteInfo?.parentSessionId || ''
-        );
-        const isRunning = Boolean(summary?.running);
 
         const handleFillParent = useCallback(async () => {
           if (!sessionId || busyAction) return;
@@ -6795,7 +6704,7 @@ window.__ModuleLoader__.load({
           setFeedback(null);
           try {
             const newId = await sessions.fork({ sessionId, increaseTitle: true });
-            const cleanTitle = stripBtwPrefixTitle(summary?.displayTitle || remoteInfo?.label);
+            const cleanTitle = stripBtwPrefixTitle(title || label);
             try {
               await apiCall('btw-node/promote-link', {
                 newSessionId: newId,
@@ -6819,7 +6728,7 @@ window.__ModuleLoader__.load({
           } finally {
             setBusyAction('');
           }
-        }, [sessionId, busyAction, isRunning, sessions, summary, remoteInfo, ctx, showToast]);
+        }, [sessionId, busyAction, isRunning, sessions, title, label, ctx, showToast]);
 
         if (!isBtwNode) return null;
 
@@ -6897,7 +6806,7 @@ window.__ModuleLoader__.load({
       const React = require('react');
       const { Fragment, useCallback, useEffect, useId, useMemo, useRef, useState } = React;
       const { jsx, jsxs } = require('react/jsx-runtime');
-      const { createSnapshotStore, defineStore } = require('@deepseek-ai/dsh-client-store');
+      const { defineStore } = require('@deepseek-ai/dsh-client-store');
       const {
         Button,
         DiffBlock,
@@ -7157,20 +7066,15 @@ window.__ModuleLoader__.load({
         }));
       }
 
-      function selectTurnFileNodes(nodes) {
-        return nodes.filter(
-          (node) => node?.kind === EXT_TOOL_NODE_KIND
-            && node.data?.status === 'completed'
-            && !(typeof node.data?.exitCode === 'number' && node.data.exitCode !== 0)
-            && node.data?.diffs?.length
-        );
+      function appliedEdits(tools) {
+        return tools.filter((data) => data.status === 'completed'
+          && !(typeof data.exitCode === 'number' && data.exitCode !== 0)
+          && data.diffs?.length);
       }
 
-      function groupChangedFiles(nodes, sessionId, cwd) {
+      function groupChangedFiles(tools, sessionId, cwd) {
         const files = new Map();
-        for (const node of nodes) {
-          if (node?.kind !== EXT_TOOL_NODE_KIND) continue;
-          const data = node.data;
+        for (const data of tools) {
           for (const diff of normalizedDiffs(data)) {
             const lineStart = diffOpeningLine(diff);
             const hunks = parseUnifiedDiffToHunks(diff);
@@ -7278,83 +7182,38 @@ window.__ModuleLoader__.load({
         });
       }
 
-      function turnChangesKey(sessionId, turn) {
-        return String(sessionId || '') + '\0' + String(turn);
-      }
-
-      function summarySignature(summary) {
-        if (!summary) return '';
-        return [
-          summary.cwd || '',
-          summary.isRemote ? '1' : '0',
-          ...summary.files.map((file) => [
-            file.path, file.display, file.added, file.deleted, file.hunks.length, file.truncated ? '1' : '0',
-          ].join(':')),
-        ].join('|');
-      }
-
-      function createTurnChangesRegistry() {
-        const state = createSnapshotStore({});
-        const signatures = new Map();
-        const nodesByTurn = new Map();
-
-        function commit(sessionId, turn, summary) {
-          if (!sessionId || !Number.isSafeInteger(turn) || turn < 1) return;
-          const key = turnChangesKey(sessionId, turn);
-          const sig = summarySignature(summary);
-          if (signatures.get(key) === sig) return;
-          signatures.set(key, sig);
-          state.update((draft) => {
-            if (summary && summary.files.length > 0) draft[key] = summary;
-            else delete draft[key];
-          });
-        }
-
-        return {
-          state,
-          recordTurn(sessionId, turn, files, { cwd, isRemote } = {}) {
-            if (!sessionId || !Number.isSafeInteger(turn) || turn < 1) return;
-            const totals = files.reduce(
-              (sum, file) => ({ added: sum.added + file.added, deleted: sum.deleted + file.deleted }),
-              { added: 0, deleted: 0 }
-            );
-            commit(sessionId, turn, files.length > 0 ? {
-              sessionId,
-              turn,
-              cwd: cwd || '',
-              isRemote: Boolean(isRemote),
-              files,
-              total: files.length,
-              added: totals.added,
-              deleted: totals.deleted,
-            } : null);
-          },
-          recordNode(node) {
-            const data = node?.data;
-            const turn = node?.location?.turn;
-            const sessionId = data?.sessionId;
-            if (!sessionId || !Number.isSafeInteger(turn) || turn < 1) return;
-            if (!selectTurnFileNodes([node]).length) return;
-            const key = turnChangesKey(sessionId, turn);
-            let bucket = nodesByTurn.get(key);
-            if (!bucket) {
-              bucket = new Map();
-              nodesByTurn.set(key, bucket);
-            }
-            bucket.set(data.callId || String(node.anchorSeq), node);
-            const existing = state.getSnapshot()[key];
-            const files = groupChangedFiles([...bucket.values()], sessionId, existing?.cwd);
-            this.recordTurn(sessionId, turn, files, {
-              cwd: existing?.cwd,
-              isRemote: Boolean(data.isRemote || existing?.isRemote),
-            });
-          },
-          reset() {
-            signatures.clear();
-            nodesByTurn.clear();
-            state.set({});
-          },
+      // A review can outlive its card, or belong to a child displayed beside the
+      // main conversation. Keep that exact DSH session alive only while reviewing.
+      function observeTurnTools(sessions, conversation, { sessionId, turn }, onTools) {
+        let ref;
+        let source;
+        let stopTools;
+        let stopChat;
+        const release = () => {
+          stopTools?.();
+          stopChat?.();
+          ref?.release();
         };
+        try {
+          ref = sessions.retain(sessionId, { source: 'agentBridgeReview', facets: { conversation: true } });
+          const chat = conversation.binding(ref.binding).target('chat');
+          const sync = () => {
+            const next = chat.getSnapshot()?.nodes.turnDataSource(turn, EXT_TOOL_NODE_KIND);
+            if (source === next) return;
+            stopTools?.();
+            source = next;
+            const read = () => onTools(next?.getSnapshot() ?? []);
+            stopTools = next?.subscribe(read);
+            read();
+          };
+          stopChat = chat.subscribe(sync);
+          sync();
+          return release;
+        } catch {
+          // A restored tab may refer to a session that was already removed.
+          release();
+          onTools([]);
+        }
       }
 
       // =========================================================================
@@ -7611,19 +7470,6 @@ window.__ModuleLoader__.load({
         });
       }
 
-      const EMPTY_TURN_NODES = [];
-
-      function sameTurnNodes(left, right) {
-        return left.length === right.length && left.every((node, index) => node === right[index]);
-      }
-
-      function selectTurnDiffNodes(snapshot, turnNumber) {
-        const keys = snapshot?.locations?.getTurn?.(turnNumber);
-        if (!keys || !keys.length) return EMPTY_TURN_NODES;
-        const selected = selectTurnFileNodes(keys.map((key) => snapshot?.nodes?.get?.(key)));
-        return selected.length ? selected : EMPTY_TURN_NODES;
-      }
-
       function selectSessionLinkMeta(snapshot, fallbackSessionId) {
         let sessionId = fallbackSessionId || '';
         let isRemote = false;
@@ -7644,9 +7490,10 @@ window.__ModuleLoader__.load({
         openFile,
         sessionId,
         useChat,
-        useSessions,
+        useSession,
+        useTurnTools,
+        useShowCodeDiff,
         fileLinks,
-        turnChanges,
         openChangesReview,
       }) {
         const { t } = useBridgeI18n();
@@ -7656,32 +7503,23 @@ window.__ModuleLoader__.load({
         const [expanded, setExpanded] = useState(false);
 
         const turnNumber = turn?.turn ?? turn;
-        const currentNodes = useChat((snapshot) => selectTurnDiffNodes(snapshot, turnNumber), sameTurnNodes);
+        const tools = useTurnTools(String(turnNumber));
+        const showCodeDiff = useShowCodeDiff((enabled) => enabled);
         const metaKey = useChat((snapshot) => selectSessionLinkMeta(snapshot, sessionId));
         const sep = metaKey.indexOf('\0');
         const trackedSessionId = sep >= 0 ? metaKey.slice(0, sep) : (sessionId || '');
         const isRemote = sep >= 0 && metaKey.slice(sep + 1) === '1';
-        const cwd = typeof useSessions === 'function'
-          ? useSessions((sessions) => sessions?.byId?.[trackedSessionId]?.cwd)
-          : undefined;
-
-        const hasNativeDeliverables = Boolean(turn?.data?.get?.('deliverables')?.changes);
+        const cwd = useSession((session) => session.cwd);
+        const showChanges = showCodeDiff && !turn?.data?.get('deliverables')?.changes;
         const files = useMemo(
-          () => (hasNativeDeliverables ? [] : groupChangedFiles(currentNodes, trackedSessionId || sessionId, cwd)),
-          [hasNativeDeliverables, currentNodes, trackedSessionId, sessionId, cwd]
+          () => showChanges && tools?.length ? groupChangedFiles(appliedEdits(tools), trackedSessionId, cwd) : [],
+          [showChanges, tools, trackedSessionId, cwd]
         );
 
         useEffect(
           () => fileLinks?.track(marker.current, { sessionId: trackedSessionId, openFile, isRemote }),
           [fileLinks, openFile, trackedSessionId, isRemote]
         );
-
-        useEffect(() => {
-          if (!turnChanges || !trackedSessionId || !Number.isSafeInteger(turnNumber) || turnNumber < 1) return;
-          if (files.length > 0) {
-            turnChanges.recordTurn(trackedSessionId, turnNumber, files, { cwd, isRemote });
-          }
-        }, [turnChanges, trackedSessionId, turnNumber, files, cwd, isRemote]);
 
         const hiddenMarker = jsx('span', { ref: marker, hidden: true });
         if (!files.length) return hiddenMarker;
@@ -7694,7 +7532,6 @@ window.__ModuleLoader__.load({
 
         const openReview = (index) => {
           if (!trackedSessionId || !Number.isSafeInteger(turnNumber)) return;
-          turnChanges?.recordTurn(trackedSessionId, turnNumber, files, { cwd, isRemote });
           openChangesReview?.({ sessionId: trackedSessionId, turn: turnNumber }, index);
         };
 
@@ -7742,6 +7579,7 @@ window.__ModuleLoader__.load({
               ref: cardRef,
               className: 'dab-cf-card',
               'data-changed-files': '',
+              'data-turn-card': '',
               'data-single': singleFile ? 'true' : undefined,
               children: [
                 singleFile
@@ -7818,7 +7656,7 @@ window.__ModuleLoader__.load({
         useSessions,
         useStore,
         actions,
-        useTurnChanges,
+        observeTools,
       }) {
         const { t } = useBridgeI18n();
         const { tab } = useTabInfo();
@@ -7826,12 +7664,17 @@ window.__ModuleLoader__.load({
         const coordinates = useMemo(() => parseChangesReviewAddress(tab.contentId), [tab.contentId]);
         const targetSessionId = coordinates?.sessionId || sessionId;
         const targetTurn = coordinates?.turn;
-        const cwd = typeof useSessions === 'function'
-          ? useSessions((sessions) => sessions?.byId?.[targetSessionId]?.cwd)
-          : undefined;
-        const summary = useTurnChanges((map) => (
-          coordinates ? map[turnChangesKey(coordinates.sessionId, coordinates.turn)] : undefined
-        ));
+        const cwd = useSessions((sessions) => sessions.byId[targetSessionId]?.cwd);
+        const [review, setReview] = useState(null);
+        useEffect(() => {
+          if (!coordinates) return;
+          return observeTools(coordinates, (tools) => setReview({ address: tab.contentId, tools }));
+        }, [observeTools, coordinates, tab.contentId]);
+        const tools = review?.address === tab.contentId ? review.tools : undefined;
+        const files = useMemo(
+          () => tools ? groupChangedFiles(appliedEdits(tools), targetSessionId, cwd) : [],
+          [tools, targetSessionId, cwd]
+        );
         const tabState = useStore((store) => store.byTab[tab.id]);
         const [menuOpen, setMenuOpen] = useState(false);
 
@@ -7847,7 +7690,6 @@ window.__ModuleLoader__.load({
           return () => signal.removeEventListener('abort', forget);
         }, [signal, actions, tab.id]);
 
-        const files = summary?.files || [];
         const index = tabState !== undefined && files[tabState.index] !== undefined ? tabState.index : 0;
         const file = files[index];
         const split = tabState?.split !== false;
@@ -7859,7 +7701,7 @@ window.__ModuleLoader__.load({
           if (file.isRemote) {
             tab.actions.openResource(remoteFileAddress(targetSessionId, file.path), lineOpts);
           } else {
-            tab.actions.openResource(localFileAddress(targetSessionId, cwd || summary?.cwd, file.path), lineOpts);
+            tab.actions.openResource(localFileAddress(targetSessionId, cwd, file.path), lineOpts);
           }
         };
 
@@ -8166,13 +8008,7 @@ window.__ModuleLoader__.load({
       function ExternalToolNodeView({ node, cwd, openFile, openSubagent, sessionId, fileLinks, useDisclosure }) {
         const { t } = useBridgeI18n();
         const data = node?.data || {};
-        const nativeDisclosure = typeof useDisclosure === 'function' ? useDisclosure() : null;
-        const [localOpen, setLocalOpen] = useState(false);
-        const expanded = nativeDisclosure ? nativeDisclosure.expanded : localOpen;
-        const toggleExpand = useCallback(() => {
-          if (nativeDisclosure) nativeDisclosure.toggle();
-          else setLocalOpen((v) => !v);
-        }, [nativeDisclosure]);
+        const { expanded, toggle: toggleExpand } = useDisclosure();
 
         const isRunning = data.status === 'running';
         const isError = data.status === 'failed' || (typeof data.exitCode === 'number' && data.exitCode !== 0);
@@ -8191,7 +8027,7 @@ window.__ModuleLoader__.load({
           : rawTarget;
 
         const files = useMemo(
-          () => groupChangedFiles([node], sessionId || data.sessionId, cwd),
+          () => groupChangedFiles([data], sessionId || data.sessionId, cwd),
           [node, sessionId, data.sessionId, cwd]
         );
         const diffs = useMemo(() => files.flatMap((file) => file.diffs), [files]);
@@ -8442,14 +8278,12 @@ window.__ModuleLoader__.load({
         parseChangesReviewAddress,
         changesReviewTabDefinition,
         createReviewStore,
-        createTurnChangesRegistry,
+        observeTurnTools,
         mergeExternalToolState,
         parseUnifiedDiffToHunks,
         unifiedDiffToDiffBlocks,
         diffOpeningLine,
         groupChangedFiles,
-        selectTurnFileNodes,
-        selectTurnDiffNodes,
         selectSessionLinkMeta,
         FileDiff,
         ExternalTurnTailView,
@@ -8491,7 +8325,7 @@ window.__ModuleLoader__.load({
         changesReviewAddress,
         changesReviewTabDefinition,
         createReviewStore,
-        createTurnChangesRegistry,
+        observeTurnTools,
         mergeExternalToolState,
         ExternalToolNodeView,
         ExternalTurnTailView,
@@ -8581,12 +8415,6 @@ window.__ModuleLoader__.load({
       function apply(ctx) {
         ctx.effect(() => acquireStyle(), 'dsh-agent-bridge: styles');
         let officialSidebarCtrl = null;
-        const turnChanges = createTurnChangesRegistry();
-        ctx.effect(() => () => turnChanges.reset(), 'dsh-agent-bridge: turn changes');
-        if (typeof ctx.on === 'function') {
-          ctx.on('connection/reset', () => turnChanges.reset());
-        }
-
         const openRemoteFile = (file) => {
           if (!file?.sessionId || !file?.path || typeof officialSidebarCtrl?.openResource !== 'function') return;
           officialSidebarCtrl.openResource(
@@ -8606,15 +8434,27 @@ window.__ModuleLoader__.load({
           return () => document.removeEventListener?.('click', fileLinks.onClick, true);
         }, 'dsh-agent-bridge: chat file links');
 
-        ctx.slots.inject('conversation.chat.turnTail', () => ctx.slots.register(
-          {
-            name: 'conversation.chat.turnTail',
-            id: 'dsh-multi-agent-turn-tail',
-            order: 20,
-            inject: () => ({ fileLinks, turnChanges, openChangesReview }),
-          },
-          ExternalTurnTailView
-        ));
+        ctx.inject(['configForms', 'uiConversation'], (view) => {
+          view.slots.inject('conversation.chat.turnTail', () => view.slots.register(
+            {
+              name: 'conversation.chat.turnTail',
+              id: 'dsh-multi-agent-turn-tail',
+              order: 20,
+              inject: (sessionId) => {
+                const chat = view.uiConversation.binding(sessionId).target('chat');
+                return {
+                  fileLinks,
+                  openChangesReview,
+                  hooks: { showCodeDiff: view.configForms.developerTools.enabled },
+                  keyedHooks: {
+                    turnTools: (turn) => chat.getSnapshot()?.nodes.turnDataSource(Number(turn), EXT_TOOL_NODE_KIND),
+                  },
+                };
+              },
+            },
+            ExternalTurnTailView
+          ));
+        });
 
         // Bind to DSH native `ctx.locale` when mounted so language toggles in
         // General Settings immediately switch our plugin's UI between zh & en.
@@ -8747,7 +8587,7 @@ window.__ModuleLoader__.load({
                   ) {
                     return current;
                   }
-                  const viewNode = {
+                  return {
                     key: context.key,
                     kind: EXT_TOOL_NODE_KIND,
                     id: context.id,
@@ -8757,8 +8597,6 @@ window.__ModuleLoader__.load({
                     visibility: 'visible',
                     data: state,
                   };
-                  queueMicrotask(() => turnChanges.recordNode(viewNode));
-                  return viewNode;
                 },
               }),
             'dsh-agent-bridge: ext-tool conversation node'
@@ -8847,32 +8685,21 @@ window.__ModuleLoader__.load({
             try {
               const row = sessionsSvc?.list?.getSnapshot?.()?.byId?.[childId];
               if (!row) return false;
-              const subLabel = row.projectionValues !== undefined
-                ? row.projectionValues?.subagent?.label?.trim?.()
-                : row.displayTitle?.trim?.();
+              const subLabel = row.projectionValues?.subagent?.label?.trim();
               return Boolean(subLabel && subLabel !== childId);
             } catch {
               return false;
             }
           };
-          const refresh = () => {
-            try { sessionsSvc?.refresh?.()?.catch?.(() => {}); } catch {}
-            try { sessionsSvc?.refreshProjections?.(childId)?.catch?.(() => {}); } catch {}
-            try { sessionsSvc?.refreshProjections?.(parentSessionId)?.catch?.(() => {}); } catch {}
-          };
-
-          refresh();
           if (!sessionsSvc || isReady()) {
             open();
             return;
           }
           let unsubscribe;
-          let pollTimer;
           let timeout;
           const cancel = () => {
             if (!pendingSidebarOpens.delete(cancel)) return false;
             clearTimeout(timeout);
-            clearInterval(pollTimer);
             try { unsubscribe?.(); } catch {}
             return true;
           };
@@ -8883,15 +8710,15 @@ window.__ModuleLoader__.load({
             if (isReady()) finish();
           };
           pendingSidebarOpens.add(cancel);
-          pollTimer = setInterval(() => {
-            refresh();
-            check();
-          }, 180);
           timeout = setTimeout(finish, 2500);
-          try {
-            unsubscribe = sessionsSvc.list?.subscribe?.(check);
-            if (!pendingSidebarOpens.has(cancel)) unsubscribe?.();
-          } catch {}
+          unsubscribe = sessionsSvc.list.subscribe(check);
+          if (!pendingSidebarOpens.has(cancel)) return unsubscribe();
+          // DSH publishes the catalog and label through sessions.list. Request
+          // their initial values once, then let the subscription do the rest.
+          void sessionsSvc.refresh().catch(() => {});
+          void sessionsSvc.refreshProjections(parentSessionId).catch(() => {});
+          void sessionsSvc.refreshProjections(childId).catch(() => {});
+          check();
         };
 
         ctx.slots.inject('conversation.chat.node', () =>
@@ -8918,8 +8745,7 @@ window.__ModuleLoader__.load({
                 name: 'conversation.input.dock',
                 id: 'dsh-agent-bridge-btw-actions',
                 order: 5,
-                inject: (sessionId) => ({
-                  sessionId,
+                inject: () => ({
                   ctx: sessCtx,
                   sessions: sessCtx.sessions,
                   btwClient,
@@ -8953,7 +8779,10 @@ window.__ModuleLoader__.load({
                 name: 'sidebar.right.pane.tab',
                 key: CHANGES_REVIEW_TAB_ID,
                 store: createReviewStore(),
-                inject: () => ({ hooks: { turnChanges: turnChanges.state } }),
+                inject: () => ({
+                  observeTools: (coordinates, onTools) =>
+                    observeTurnTools(tabsCtx.get('sessions'), tabsCtx.get('uiConversation'), coordinates, onTools),
+                }),
               },
               ExternalChangesReviewTab
             )),

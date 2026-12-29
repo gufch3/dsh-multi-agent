@@ -3,7 +3,7 @@
 const React = require('react');
 const { Fragment, useCallback, useEffect, useId, useMemo, useRef, useState } = React;
 const { jsx, jsxs } = require('react/jsx-runtime');
-const { createSnapshotStore, defineStore } = require('@deepseek-ai/dsh-client-store');
+const { defineStore } = require('@deepseek-ai/dsh-client-store');
 const {
   Button,
   DiffBlock,
@@ -263,20 +263,15 @@ function normalizedDiffs(data) {
   }));
 }
 
-function selectTurnFileNodes(nodes) {
-  return nodes.filter(
-    (node) => node?.kind === EXT_TOOL_NODE_KIND
-      && node.data?.status === 'completed'
-      && !(typeof node.data?.exitCode === 'number' && node.data.exitCode !== 0)
-      && node.data?.diffs?.length
-  );
+function appliedEdits(tools) {
+  return tools.filter((data) => data.status === 'completed'
+    && !(typeof data.exitCode === 'number' && data.exitCode !== 0)
+    && data.diffs?.length);
 }
 
-function groupChangedFiles(nodes, sessionId, cwd) {
+function groupChangedFiles(tools, sessionId, cwd) {
   const files = new Map();
-  for (const node of nodes) {
-    if (node?.kind !== EXT_TOOL_NODE_KIND) continue;
-    const data = node.data;
+  for (const data of tools) {
     for (const diff of normalizedDiffs(data)) {
       const lineStart = diffOpeningLine(diff);
       const hunks = parseUnifiedDiffToHunks(diff);
@@ -384,83 +379,38 @@ function createReviewStore() {
   });
 }
 
-function turnChangesKey(sessionId, turn) {
-  return String(sessionId || '') + '\0' + String(turn);
-}
-
-function summarySignature(summary) {
-  if (!summary) return '';
-  return [
-    summary.cwd || '',
-    summary.isRemote ? '1' : '0',
-    ...summary.files.map((file) => [
-      file.path, file.display, file.added, file.deleted, file.hunks.length, file.truncated ? '1' : '0',
-    ].join(':')),
-  ].join('|');
-}
-
-function createTurnChangesRegistry() {
-  const state = createSnapshotStore({});
-  const signatures = new Map();
-  const nodesByTurn = new Map();
-
-  function commit(sessionId, turn, summary) {
-    if (!sessionId || !Number.isSafeInteger(turn) || turn < 1) return;
-    const key = turnChangesKey(sessionId, turn);
-    const sig = summarySignature(summary);
-    if (signatures.get(key) === sig) return;
-    signatures.set(key, sig);
-    state.update((draft) => {
-      if (summary && summary.files.length > 0) draft[key] = summary;
-      else delete draft[key];
-    });
-  }
-
-  return {
-    state,
-    recordTurn(sessionId, turn, files, { cwd, isRemote } = {}) {
-      if (!sessionId || !Number.isSafeInteger(turn) || turn < 1) return;
-      const totals = files.reduce(
-        (sum, file) => ({ added: sum.added + file.added, deleted: sum.deleted + file.deleted }),
-        { added: 0, deleted: 0 }
-      );
-      commit(sessionId, turn, files.length > 0 ? {
-        sessionId,
-        turn,
-        cwd: cwd || '',
-        isRemote: Boolean(isRemote),
-        files,
-        total: files.length,
-        added: totals.added,
-        deleted: totals.deleted,
-      } : null);
-    },
-    recordNode(node) {
-      const data = node?.data;
-      const turn = node?.location?.turn;
-      const sessionId = data?.sessionId;
-      if (!sessionId || !Number.isSafeInteger(turn) || turn < 1) return;
-      if (!selectTurnFileNodes([node]).length) return;
-      const key = turnChangesKey(sessionId, turn);
-      let bucket = nodesByTurn.get(key);
-      if (!bucket) {
-        bucket = new Map();
-        nodesByTurn.set(key, bucket);
-      }
-      bucket.set(data.callId || String(node.anchorSeq), node);
-      const existing = state.getSnapshot()[key];
-      const files = groupChangedFiles([...bucket.values()], sessionId, existing?.cwd);
-      this.recordTurn(sessionId, turn, files, {
-        cwd: existing?.cwd,
-        isRemote: Boolean(data.isRemote || existing?.isRemote),
-      });
-    },
-    reset() {
-      signatures.clear();
-      nodesByTurn.clear();
-      state.set({});
-    },
+// A review can outlive its card, or belong to a child displayed beside the
+// main conversation. Keep that exact DSH session alive only while reviewing.
+function observeTurnTools(sessions, conversation, { sessionId, turn }, onTools) {
+  let ref;
+  let source;
+  let stopTools;
+  let stopChat;
+  const release = () => {
+    stopTools?.();
+    stopChat?.();
+    ref?.release();
   };
+  try {
+    ref = sessions.retain(sessionId, { source: 'agentBridgeReview', facets: { conversation: true } });
+    const chat = conversation.binding(ref.binding).target('chat');
+    const sync = () => {
+      const next = chat.getSnapshot()?.nodes.turnDataSource(turn, EXT_TOOL_NODE_KIND);
+      if (source === next) return;
+      stopTools?.();
+      source = next;
+      const read = () => onTools(next?.getSnapshot() ?? []);
+      stopTools = next?.subscribe(read);
+      read();
+    };
+    stopChat = chat.subscribe(sync);
+    sync();
+    return release;
+  } catch {
+    // A restored tab may refer to a session that was already removed.
+    release();
+    onTools([]);
+  }
 }
 
 // =========================================================================
@@ -717,19 +667,6 @@ function ChangedFileHoverPreview({ file, t }) {
   });
 }
 
-const EMPTY_TURN_NODES = [];
-
-function sameTurnNodes(left, right) {
-  return left.length === right.length && left.every((node, index) => node === right[index]);
-}
-
-function selectTurnDiffNodes(snapshot, turnNumber) {
-  const keys = snapshot?.locations?.getTurn?.(turnNumber);
-  if (!keys || !keys.length) return EMPTY_TURN_NODES;
-  const selected = selectTurnFileNodes(keys.map((key) => snapshot?.nodes?.get?.(key)));
-  return selected.length ? selected : EMPTY_TURN_NODES;
-}
-
 function selectSessionLinkMeta(snapshot, fallbackSessionId) {
   let sessionId = fallbackSessionId || '';
   let isRemote = false;
@@ -750,9 +687,10 @@ function ExternalTurnTailView({
   openFile,
   sessionId,
   useChat,
-  useSessions,
+  useSession,
+  useTurnTools,
+  useShowCodeDiff,
   fileLinks,
-  turnChanges,
   openChangesReview,
 }) {
   const { t } = useBridgeI18n();
@@ -762,32 +700,23 @@ function ExternalTurnTailView({
   const [expanded, setExpanded] = useState(false);
 
   const turnNumber = turn?.turn ?? turn;
-  const currentNodes = useChat((snapshot) => selectTurnDiffNodes(snapshot, turnNumber), sameTurnNodes);
+  const tools = useTurnTools(String(turnNumber));
+  const showCodeDiff = useShowCodeDiff((enabled) => enabled);
   const metaKey = useChat((snapshot) => selectSessionLinkMeta(snapshot, sessionId));
   const sep = metaKey.indexOf('\0');
   const trackedSessionId = sep >= 0 ? metaKey.slice(0, sep) : (sessionId || '');
   const isRemote = sep >= 0 && metaKey.slice(sep + 1) === '1';
-  const cwd = typeof useSessions === 'function'
-    ? useSessions((sessions) => sessions?.byId?.[trackedSessionId]?.cwd)
-    : undefined;
-
-  const hasNativeDeliverables = Boolean(turn?.data?.get?.('deliverables')?.changes);
+  const cwd = useSession((session) => session.cwd);
+  const showChanges = showCodeDiff && !turn?.data?.get('deliverables')?.changes;
   const files = useMemo(
-    () => (hasNativeDeliverables ? [] : groupChangedFiles(currentNodes, trackedSessionId || sessionId, cwd)),
-    [hasNativeDeliverables, currentNodes, trackedSessionId, sessionId, cwd]
+    () => showChanges && tools?.length ? groupChangedFiles(appliedEdits(tools), trackedSessionId, cwd) : [],
+    [showChanges, tools, trackedSessionId, cwd]
   );
 
   useEffect(
     () => fileLinks?.track(marker.current, { sessionId: trackedSessionId, openFile, isRemote }),
     [fileLinks, openFile, trackedSessionId, isRemote]
   );
-
-  useEffect(() => {
-    if (!turnChanges || !trackedSessionId || !Number.isSafeInteger(turnNumber) || turnNumber < 1) return;
-    if (files.length > 0) {
-      turnChanges.recordTurn(trackedSessionId, turnNumber, files, { cwd, isRemote });
-    }
-  }, [turnChanges, trackedSessionId, turnNumber, files, cwd, isRemote]);
 
   const hiddenMarker = jsx('span', { ref: marker, hidden: true });
   if (!files.length) return hiddenMarker;
@@ -800,7 +729,6 @@ function ExternalTurnTailView({
 
   const openReview = (index) => {
     if (!trackedSessionId || !Number.isSafeInteger(turnNumber)) return;
-    turnChanges?.recordTurn(trackedSessionId, turnNumber, files, { cwd, isRemote });
     openChangesReview?.({ sessionId: trackedSessionId, turn: turnNumber }, index);
   };
 
@@ -848,6 +776,7 @@ function ExternalTurnTailView({
         ref: cardRef,
         className: 'dab-cf-card',
         'data-changed-files': '',
+        'data-turn-card': '',
         'data-single': singleFile ? 'true' : undefined,
         children: [
           singleFile
@@ -924,7 +853,7 @@ function ExternalChangesReviewTab({
   useSessions,
   useStore,
   actions,
-  useTurnChanges,
+  observeTools,
 }) {
   const { t } = useBridgeI18n();
   const { tab } = useTabInfo();
@@ -932,12 +861,17 @@ function ExternalChangesReviewTab({
   const coordinates = useMemo(() => parseChangesReviewAddress(tab.contentId), [tab.contentId]);
   const targetSessionId = coordinates?.sessionId || sessionId;
   const targetTurn = coordinates?.turn;
-  const cwd = typeof useSessions === 'function'
-    ? useSessions((sessions) => sessions?.byId?.[targetSessionId]?.cwd)
-    : undefined;
-  const summary = useTurnChanges((map) => (
-    coordinates ? map[turnChangesKey(coordinates.sessionId, coordinates.turn)] : undefined
-  ));
+  const cwd = useSessions((sessions) => sessions.byId[targetSessionId]?.cwd);
+  const [review, setReview] = useState(null);
+  useEffect(() => {
+    if (!coordinates) return;
+    return observeTools(coordinates, (tools) => setReview({ address: tab.contentId, tools }));
+  }, [observeTools, coordinates, tab.contentId]);
+  const tools = review?.address === tab.contentId ? review.tools : undefined;
+  const files = useMemo(
+    () => tools ? groupChangedFiles(appliedEdits(tools), targetSessionId, cwd) : [],
+    [tools, targetSessionId, cwd]
+  );
   const tabState = useStore((store) => store.byTab[tab.id]);
   const [menuOpen, setMenuOpen] = useState(false);
 
@@ -953,7 +887,6 @@ function ExternalChangesReviewTab({
     return () => signal.removeEventListener('abort', forget);
   }, [signal, actions, tab.id]);
 
-  const files = summary?.files || [];
   const index = tabState !== undefined && files[tabState.index] !== undefined ? tabState.index : 0;
   const file = files[index];
   const split = tabState?.split !== false;
@@ -965,7 +898,7 @@ function ExternalChangesReviewTab({
     if (file.isRemote) {
       tab.actions.openResource(remoteFileAddress(targetSessionId, file.path), lineOpts);
     } else {
-      tab.actions.openResource(localFileAddress(targetSessionId, cwd || summary?.cwd, file.path), lineOpts);
+      tab.actions.openResource(localFileAddress(targetSessionId, cwd, file.path), lineOpts);
     }
   };
 
@@ -1272,13 +1205,7 @@ function SubagentSummary({ entry, action, t }) {
 function ExternalToolNodeView({ node, cwd, openFile, openSubagent, sessionId, fileLinks, useDisclosure }) {
   const { t } = useBridgeI18n();
   const data = node?.data || {};
-  const nativeDisclosure = typeof useDisclosure === 'function' ? useDisclosure() : null;
-  const [localOpen, setLocalOpen] = useState(false);
-  const expanded = nativeDisclosure ? nativeDisclosure.expanded : localOpen;
-  const toggleExpand = useCallback(() => {
-    if (nativeDisclosure) nativeDisclosure.toggle();
-    else setLocalOpen((v) => !v);
-  }, [nativeDisclosure]);
+  const { expanded, toggle: toggleExpand } = useDisclosure();
 
   const isRunning = data.status === 'running';
   const isError = data.status === 'failed' || (typeof data.exitCode === 'number' && data.exitCode !== 0);
@@ -1297,7 +1224,7 @@ function ExternalToolNodeView({ node, cwd, openFile, openSubagent, sessionId, fi
     : rawTarget;
 
   const files = useMemo(
-    () => groupChangedFiles([node], sessionId || data.sessionId, cwd),
+    () => groupChangedFiles([data], sessionId || data.sessionId, cwd),
     [node, sessionId, data.sessionId, cwd]
   );
   const diffs = useMemo(() => files.flatMap((file) => file.diffs), [files]);
@@ -1548,14 +1475,12 @@ module.exports = {
   parseChangesReviewAddress,
   changesReviewTabDefinition,
   createReviewStore,
-  createTurnChangesRegistry,
+  observeTurnTools,
   mergeExternalToolState,
   parseUnifiedDiffToHunks,
   unifiedDiffToDiffBlocks,
   diffOpeningLine,
   groupChangedFiles,
-  selectTurnFileNodes,
-  selectTurnDiffNodes,
   selectSessionLinkMeta,
   FileDiff,
   ExternalTurnTailView,

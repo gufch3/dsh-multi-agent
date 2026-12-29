@@ -28,7 +28,7 @@ const {
   changesReviewAddress,
   changesReviewTabDefinition,
   createReviewStore,
-  createTurnChangesRegistry,
+  observeTurnTools,
   mergeExternalToolState,
   ExternalToolNodeView,
   ExternalTurnTailView,
@@ -118,12 +118,6 @@ const inject = ['slots'];
 function apply(ctx) {
   ctx.effect(() => acquireStyle(), 'dsh-agent-bridge: styles');
   let officialSidebarCtrl = null;
-  const turnChanges = createTurnChangesRegistry();
-  ctx.effect(() => () => turnChanges.reset(), 'dsh-agent-bridge: turn changes');
-  if (typeof ctx.on === 'function') {
-    ctx.on('connection/reset', () => turnChanges.reset());
-  }
-
   const openRemoteFile = (file) => {
     if (!file?.sessionId || !file?.path || typeof officialSidebarCtrl?.openResource !== 'function') return;
     officialSidebarCtrl.openResource(
@@ -143,15 +137,27 @@ function apply(ctx) {
     return () => document.removeEventListener?.('click', fileLinks.onClick, true);
   }, 'dsh-agent-bridge: chat file links');
 
-  ctx.slots.inject('conversation.chat.turnTail', () => ctx.slots.register(
-    {
-      name: 'conversation.chat.turnTail',
-      id: 'dsh-multi-agent-turn-tail',
-      order: 20,
-      inject: () => ({ fileLinks, turnChanges, openChangesReview }),
-    },
-    ExternalTurnTailView
-  ));
+  ctx.inject(['configForms', 'uiConversation'], (view) => {
+    view.slots.inject('conversation.chat.turnTail', () => view.slots.register(
+      {
+        name: 'conversation.chat.turnTail',
+        id: 'dsh-multi-agent-turn-tail',
+        order: 20,
+        inject: (sessionId) => {
+          const chat = view.uiConversation.binding(sessionId).target('chat');
+          return {
+            fileLinks,
+            openChangesReview,
+            hooks: { showCodeDiff: view.configForms.developerTools.enabled },
+            keyedHooks: {
+              turnTools: (turn) => chat.getSnapshot()?.nodes.turnDataSource(Number(turn), EXT_TOOL_NODE_KIND),
+            },
+          };
+        },
+      },
+      ExternalTurnTailView
+    ));
+  });
 
   // Bind to DSH native `ctx.locale` when mounted so language toggles in
   // General Settings immediately switch our plugin's UI between zh & en.
@@ -284,7 +290,7 @@ function apply(ctx) {
             ) {
               return current;
             }
-            const viewNode = {
+            return {
               key: context.key,
               kind: EXT_TOOL_NODE_KIND,
               id: context.id,
@@ -294,8 +300,6 @@ function apply(ctx) {
               visibility: 'visible',
               data: state,
             };
-            queueMicrotask(() => turnChanges.recordNode(viewNode));
-            return viewNode;
           },
         }),
       'dsh-agent-bridge: ext-tool conversation node'
@@ -384,32 +388,21 @@ function apply(ctx) {
       try {
         const row = sessionsSvc?.list?.getSnapshot?.()?.byId?.[childId];
         if (!row) return false;
-        const subLabel = row.projectionValues !== undefined
-          ? row.projectionValues?.subagent?.label?.trim?.()
-          : row.displayTitle?.trim?.();
+        const subLabel = row.projectionValues?.subagent?.label?.trim();
         return Boolean(subLabel && subLabel !== childId);
       } catch {
         return false;
       }
     };
-    const refresh = () => {
-      try { sessionsSvc?.refresh?.()?.catch?.(() => {}); } catch {}
-      try { sessionsSvc?.refreshProjections?.(childId)?.catch?.(() => {}); } catch {}
-      try { sessionsSvc?.refreshProjections?.(parentSessionId)?.catch?.(() => {}); } catch {}
-    };
-
-    refresh();
     if (!sessionsSvc || isReady()) {
       open();
       return;
     }
     let unsubscribe;
-    let pollTimer;
     let timeout;
     const cancel = () => {
       if (!pendingSidebarOpens.delete(cancel)) return false;
       clearTimeout(timeout);
-      clearInterval(pollTimer);
       try { unsubscribe?.(); } catch {}
       return true;
     };
@@ -420,15 +413,15 @@ function apply(ctx) {
       if (isReady()) finish();
     };
     pendingSidebarOpens.add(cancel);
-    pollTimer = setInterval(() => {
-      refresh();
-      check();
-    }, 180);
     timeout = setTimeout(finish, 2500);
-    try {
-      unsubscribe = sessionsSvc.list?.subscribe?.(check);
-      if (!pendingSidebarOpens.has(cancel)) unsubscribe?.();
-    } catch {}
+    unsubscribe = sessionsSvc.list.subscribe(check);
+    if (!pendingSidebarOpens.has(cancel)) return unsubscribe();
+    // DSH publishes the catalog and label through sessions.list. Request
+    // their initial values once, then let the subscription do the rest.
+    void sessionsSvc.refresh().catch(() => {});
+    void sessionsSvc.refreshProjections(parentSessionId).catch(() => {});
+    void sessionsSvc.refreshProjections(childId).catch(() => {});
+    check();
   };
 
   ctx.slots.inject('conversation.chat.node', () =>
@@ -455,8 +448,7 @@ function apply(ctx) {
           name: 'conversation.input.dock',
           id: 'dsh-agent-bridge-btw-actions',
           order: 5,
-          inject: (sessionId) => ({
-            sessionId,
+          inject: () => ({
             ctx: sessCtx,
             sessions: sessCtx.sessions,
             btwClient,
@@ -490,7 +482,10 @@ function apply(ctx) {
           name: 'sidebar.right.pane.tab',
           key: CHANGES_REVIEW_TAB_ID,
           store: createReviewStore(),
-          inject: () => ({ hooks: { turnChanges: turnChanges.state } }),
+          inject: () => ({
+            observeTools: (coordinates, onTools) =>
+              observeTurnTools(tabsCtx.get('sessions'), tabsCtx.get('uiConversation'), coordinates, onTools),
+          }),
         },
         ExternalChangesReviewTab
       )),

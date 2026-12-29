@@ -2,7 +2,7 @@
 
 const React = require('react');
 const jsx = require('react/jsx-runtime');
-const { useState, useEffect, useCallback, useMemo, useRef } = React;
+const { useState, useCallback, useRef } = React;
 const { Button, Tag, Toast } = require('@deepseek-ai/dsh-client-ui-primitives');
 const { apiCall, copyToClipboard } = require('./api.cjs');
 const { t, useBridgeI18n, localizedError, translateMessage } = require('./i18n.cjs');
@@ -43,24 +43,11 @@ function stripBtwPrefixTitle(rawTitle) {
   return clean || t('btw.promotedTitle');
 }
 
-/**
- * Lightweight client for v1.3+ native DSH `[BTW]` subagent nodes:
- * - Listens to `/api/agent-bridge/events` SSE for `open_subagent` notifications
- *   so `/btw` automatically focuses the native `subagentchat` tab in the right sidebar;
- * - Exposes `btw-node/*` helper actions for `BtwNodeActionDock`.
- */
+// The bridge opens the tab. DSH owns the child's identity and lifecycle.
 function createBtwNodeClient({ onOpenSubagentRequest } = {}) {
-  const listeners = new Set();
-  const knownBtwNodeIds = new Set();
   let eventSource = null;
   let reconnectTimer = null;
   let disposed = false;
-
-  const notify = () => {
-    for (const fn of listeners) {
-      try { fn(); } catch {}
-    }
-  };
 
   const connectEvents = () => {
     if (disposed || typeof EventSource === 'undefined') return;
@@ -76,9 +63,7 @@ function createBtwNodeClient({ onOpenSubagentRequest } = {}) {
         } catch {
           return;
         }
-        if ((payload?.type === 'open-subagent' || payload?.type === 'open_subagent') && payload.childId) {
-          knownBtwNodeIds.add(String(payload.childId));
-          notify();
+        if (payload?.type === 'open-subagent' && payload.childId) {
           try {
             onOpenSubagentRequest?.({
               parentSessionId: String(payload.parentSessionId || payload.sessionId || ''),
@@ -106,25 +91,6 @@ function createBtwNodeClient({ onOpenSubagentRequest } = {}) {
   connectEvents();
 
   return {
-    subscribe(fn) {
-      listeners.add(fn);
-      return () => listeners.delete(fn);
-    },
-    isKnownBtwNode(childId) {
-      return Boolean(childId && knownBtwNodeIds.has(String(childId)));
-    },
-    markKnownBtwNode(childId) {
-      if (!childId) return;
-      const cid = String(childId);
-      if (!knownBtwNodeIds.has(cid)) {
-        knownBtwNodeIds.add(cid);
-        notify();
-      }
-    },
-    async getBtwNodeInfo(childId) {
-      if (!childId) return { ok: true, isBtw: false };
-      return apiCall('btw-node/info?childId=' + encodeURIComponent(String(childId)));
-    },
     async extractBtwNode(childId, { mode = 'latest', note = '' } = {}) {
       return apiCall('btw-node/extract', { childId, mode, note });
     },
@@ -141,7 +107,6 @@ function createBtwNodeClient({ onOpenSubagentRequest } = {}) {
         try { eventSource.close(); } catch {}
         eventSource = null;
       }
-      listeners.clear();
     },
   };
 }
@@ -150,77 +115,21 @@ function createBtwNodeClient({ onOpenSubagentRequest } = {}) {
  * Lightweight native dock rendered right above the composer ONLY inside `[BTW]`
  * native DSH child conversations (`subagentchat` tabs or focused BTW subagents).
  */
-function BtwNodeActionDock({ sessionId, ctx, sessions, btwClient }) {
+function BtwNodeActionDock({ session, useProjection, ctx, sessions, btwClient }) {
   const { t } = useBridgeI18n();
-  const [listSnap, setListSnap] = useState(() => sessions?.list?.getSnapshot?.() || { byId: {} });
-  const [remoteInfo, setRemoteInfo] = useState(null);
+  const { sessionId, running: isRunning } = session;
+  const parentSessionId = session.subagent?.address.parentSessionId;
+  // The creation label survives a rename. A user-editable title cannot turn
+  // an ordinary subagent into a side conversation.
+  const label = useProjection('subagent')?.label;
+  const title = useProjection('title');
+  const isBtwNode = parentSessionId && /^\[BTW\b/i.test(label || '');
   const [busyAction, setBusyAction] = useState('');
   const [feedback, setFeedback] = useState(null);
   const feedbackId = useRef(0);
-  const checkedRef = useRef('');
-
-  useEffect(() => {
-    if (!sessions?.list?.subscribe) return;
-    const sync = () => {
-      try {
-        setListSnap(sessions.list.getSnapshot() || { byId: {} });
-      } catch {}
-    };
-    sync();
-    return sessions.list.subscribe(sync);
-  }, [sessions]);
-
-  useEffect(() => {
-    if (!btwClient?.subscribe) return;
-    return btwClient.subscribe(() => {
-      setRemoteInfo((prev) => (prev ? { ...prev } : prev));
-    });
-  }, [btwClient]);
-
-  const summary = sessionId ? listSnap?.byId?.[sessionId] : null;
-  const subagentAddr = useMemo(() => {
-    if (!sessionId || !sessions?.subagentAddress) return undefined;
-    try {
-      return sessions.subagentAddress(sessionId);
-    } catch {
-      return undefined;
-    }
-  }, [sessions, sessionId, listSnap]);
-
-  const isSubagentSession = Boolean(subagentAddr || summary?.origin === 'subagent');
-  const titleLooksBtw = /^\[BTW\b/i.test(String(summary?.displayTitle || ''));
-  const knownLocalBtw = Boolean(sessionId && btwClient?.isKnownBtwNode?.(sessionId));
-
-  useEffect(() => {
-    if (!sessionId || !isSubagentSession) {
-      setRemoteInfo(null);
-      return;
-    }
-    if (checkedRef.current === sessionId) return;
-    checkedRef.current = sessionId;
-    let cancelled = false;
-    btwClient?.getBtwNodeInfo?.(sessionId)
-      .then((info) => {
-        if (cancelled) return;
-        setRemoteInfo(info || null);
-        if (info?.isBtw) btwClient?.markKnownBtwNode?.(sessionId);
-      })
-      .catch(() => {});
-    return () => { cancelled = true; };
-  }, [sessionId, isSubagentSession, btwClient]);
-
-  const isBtwNode = Boolean(
-    isSubagentSession && (knownLocalBtw || titleLooksBtw || remoteInfo?.isBtw)
-  );
-
   const showToast = useCallback((kind, message) => {
     setFeedback({ kind, message, sessionId, id: ++feedbackId.current });
   }, [sessionId]);
-
-  const parentSessionId = String(
-    subagentAddr?.parentSessionId || summary?.parentId || remoteInfo?.parentSessionId || ''
-  );
-  const isRunning = Boolean(summary?.running);
 
   const handleFillParent = useCallback(async () => {
     if (!sessionId || busyAction) return;
@@ -272,7 +181,7 @@ function BtwNodeActionDock({ sessionId, ctx, sessions, btwClient }) {
     setFeedback(null);
     try {
       const newId = await sessions.fork({ sessionId, increaseTitle: true });
-      const cleanTitle = stripBtwPrefixTitle(summary?.displayTitle || remoteInfo?.label);
+      const cleanTitle = stripBtwPrefixTitle(title || label);
       try {
         await apiCall('btw-node/promote-link', {
           newSessionId: newId,
@@ -296,7 +205,7 @@ function BtwNodeActionDock({ sessionId, ctx, sessions, btwClient }) {
     } finally {
       setBusyAction('');
     }
-  }, [sessionId, busyAction, isRunning, sessions, summary, remoteInfo, ctx, showToast]);
+  }, [sessionId, busyAction, isRunning, sessions, title, label, ctx, showToast]);
 
   if (!isBtwNode) return null;
 

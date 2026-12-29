@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { isConversationInput } from '../drivers/driver-runtime.js';
 
 export function extractTextFromContentBlocks(blocks) {
   if (!Array.isArray(blocks)) return '';
@@ -125,14 +126,16 @@ export function extractSessionTurns(agent = null, rawEvents = null) {
   const pushFromMessage = (msg) => {
     if (!msg || typeof msg !== 'object') return;
     const role = msg.role;
-    if (role !== 'user' && role !== 'assistant') return;
-    const srcKind = String(msg.source?.kind || '');
-    if (srcKind === 'runtime-context' || srcKind.startsWith('plugin:')) return;
+    if (role !== 'assistant' && !isConversationInput(msg)) return;
+    if (String(msg.source?.kind || '').startsWith('plugin:')) return;
     let txt = '';
     if (typeof msg.content === 'string') {
       txt = msg.content;
     } else if (Array.isArray(msg.content)) {
-      txt = extractTextFromContentBlocks(msg.content);
+      // DSH prepends the sender as its own block on a relayed task.
+      const relay = msg.source?.kind === 'agent-message' && msg.source.form === 'relay'
+        && msg.content.length > 1 && /^Agent \S+ sent a message:\s*$/.test(msg.content[0]?.text);
+      txt = extractTextFromContentBlocks(relay ? msg.content.slice(1) : msg.content);
     }
     txt = txt.trim();
     if (!txt) return;

@@ -54,6 +54,10 @@ dsh plugin --profile <profile> add https://github.com/gufch3/dsh-multi-agent/rel
 2. 在 **主机** 里展开本机或添加 SSH 主机，点击 **探测** 后完成登录（Codex 支持浏览器 OAuth、设备码和 API Key），登录后即可在卡片下方看到实时额度。
 3. 点左侧栏 **添加工作区** 选择本机或 SSH 目录，在 **标准模式** 下直接选择 Antigravity 或 Codex 模型即可开始使用。
 
+### 查看文件变更
+
+在 **设置 → 通用设置** 打开 **显示代码工作视图**。点击 Codex 或 Antigravity 回复下方的文件名，即可在右侧栏对比这一轮的修改。旁问中的文件变更也可以单独查看。
+
 ### 长对话与模型切换
 
 在同一会话切到 DeepSeek 补充要求，再切回 Codex 或 Antigravity，插件会把中间的对话补给原线程。交接文本最多约 16,000 个字符，较早的内容可能被截断。

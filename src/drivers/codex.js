@@ -26,6 +26,7 @@ import {
   getDriverRuntimeStatus,
   hasActiveTurnsForHost,
   isConversationRewound,
+  matchSyncedTurns,
   resumeTranscript,
   pickDefaultModelSelection,
   readDriverLifecycleConfig,
@@ -679,7 +680,8 @@ export class CodexDriver {
     };
     const reusable = existing?.engine === 'codex' && existing.hostId === route.hostId && existing.threadId;
     const currentPrior = !isBtwNode && Array.isArray(messages) ? extractPriorUserTurnHashes(messages) : null;
-    const rewound = reusable && isConversationRewound(existing.syncedUserTurns, currentPrior);
+    const syncedTurns = reusable ? matchSyncedTurns(existing.syncedUserTurns, currentPrior, messages) : null;
+    const rewound = reusable && isConversationRewound(syncedTurns, currentPrior);
     if (rewound && this.activeTurns.has(existing.threadId)) {
       throw new Error('Wait for the active Codex turn to finish before rewinding.');
     }
@@ -736,7 +738,7 @@ export class CodexDriver {
           sel,
           isBtwNode,
           promotedViaFork: false,
-          ...resumeTranscript(existing.syncedUserTurns, currentPrior, switchedFromOtherEngine),
+          ...resumeTranscript(syncedTurns, currentPrior, switchedFromOtherEngine),
           promoInfo: null,
         };
       }

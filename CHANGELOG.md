@@ -11,9 +11,14 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) an
 - 从 Codex 或 Antigravity 切到 DeepSeek 补充要求，再切回原线程时，插件会补上中间的对话。DSH 压缩过的历史随交接内容传递，避免把旧摘要当作新指令。
 - Antigravity 支持在下一轮开始前自动执行 `/compact`。可在「设置 → 外部 Agent」关闭或调整阈值。连续提问时，压缩判断优先采用引擎报告的上下文占用，缺少该数据时采用最近一次请求的输入量。
 - Codex 和 Antigravity 优先沿用 DSH 会话标题。Antigravity 的自动标题不会覆盖手动改名。
+- 切换模型时，插件会跳过 DSH 自动插入的时间提醒和技能列表，避免将它们当作用户追问。
+
+#### 文件变更
+- 变更卡片跟随 DSH 的「显示代码工作视图」开关。点击卡片可查看对应会话这一轮的修改，主对话和旁问分开显示。
 
 #### 旁问
 - 新建 `/btw` 旁问时由 DSH 处理结果。恢复旁问后继续追问，主对话会保持安静。填入和发回的操作结果用 DSH 原生通知显示。
+- 修复旁问标签偶尔显示工作区编号，以及填回内容混入任务转发提示或时间提醒的问题。
 
 ### English
 
@@ -21,9 +26,14 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) an
 - When you switch to DeepSeek and back, Codex and Antigravity receive the intervening turns. DSH checkpoints stay in the conversation history, separate from the new prompt.
 - Antigravity can run `/compact` before the next turn. Change the threshold or disable it in Settings → External Agents. After follow-up questions, the threshold uses reported context occupancy or the latest prompt size.
 - Codex and Antigravity reuse DSH session titles. Antigravity no longer overwrites manual renames.
+- Switching models no longer treats DSH clock reminders or skill lists as follow-up questions.
+
+#### File changes
+- Changed-files cards follow the DSH **Show coding view** setting. Each card opens the diff for its own conversation and turn, including side conversations.
 
 #### Side conversations
 - DSH handles delivery for new `/btw` conversations. Follow-ups in a resumed conversation stay out of the main chat. Insert and send actions use native DSH notifications.
+- Fixed side tabs sometimes showing a workspace ID. Inserted and sent replies now omit task relay headers and clock reminders.
 
 ## [0.1.4] - 2026-12-19
 

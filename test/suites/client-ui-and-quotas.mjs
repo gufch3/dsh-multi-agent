@@ -24,7 +24,7 @@ import { apply as applyPlugin } from '../../src/index.js';
 import filePaths from '../../src/client/modules/file-paths.cjs';
 
 export async function run({ test, tmpRoot, REPO_ROOT }) {
-  await test('Native ChangedFiles card, Right Sidebar ReviewTab & RemoteFileTab, and DisclosureRow ToolRow follow DSH 0.2.2-rc.5 contracts', async () => {
+  await test('Native ChangedFiles card, Right Sidebar ReviewTab & RemoteFileTab, and DisclosureRow ToolRow use DSH session and turn data', async () => {
     const jsx = (type, props, key) => ({ type, props, key });
     const slots = { Fragment: Symbol('Fragment') };
     const t = (key, params = {}) => [key, ...Object.values(params)].join(':');
@@ -219,19 +219,20 @@ export async function run({ test, tmpRoot, REPO_ROOT }) {
     const remoteOpened = [];
     const reviewOpened = [];
     const fileLinks = preview.createFileLinkInterceptor({ onOpenRemoteFile: (f) => remoteOpened.push(f) });
-    const turnChanges = tools.createTurnChangesRegistry();
     const openFile = (...args) => localOpened.push(args);
     const openChangesReview = (coords, index) => reviewOpened.push({ coords, index });
     let current = new Map([['old', { ...node, data: { ...node.data, isRemote: true } }], ['change', node]]);
     let currentTurn = 5;
-    const snapshot = {
-      nodes: { values: () => [...current.values()], get: (id) => current.get(id) },
-      locations: { getTurn(turn) { assert.equal(turn, currentTurn); return [...current.keys()].filter((id) => id !== 'old'); } },
+    const useTurnTools = (turn) => {
+      assert.equal(turn, String(currentTurn));
+      return [...current].filter(([id]) => id !== 'old').map(([, entry]) => entry.data);
     };
+    const snapshot = { nodes: { values: () => [...current.values()] } };
     const useSessions = (sel) => sel({ byId: { 'session-demo': { cwd: 'D:\\demo' } } });
     const tailProps = {
       turn: { turn: currentTurn }, sessionId: 'session-demo', openFile,
-      useChat: (select) => select(snapshot), useSessions, fileLinks, turnChanges, openChangesReview,
+      useChat: (select) => select(snapshot), useSession: (sel) => sel({ cwd: 'D:\\demo' }),
+      useTurnTools, useShowCodeDiff: (select) => select(true), fileLinks, openChangesReview,
     };
     const scroll = { closest: (selector) => selector === '[data-conversation-scroll]' ? scroll : null };
     const flow = { parentElement: scroll, closest: (selector) => selector === '[data-chat-flow]' ? flow : null };
@@ -240,7 +241,6 @@ export async function run({ test, tmpRoot, REPO_ROOT }) {
     assert.equal(find(tail.view, 'span').props.hidden, true);
     find(tail.view, 'span').props.ref.current = marker;
     const release = tail.effects[0]();
-    tail.effects[1](); // recordTurn
 
     // Single-file card: collapsed 60px card with HoverCard preview, ZERO inline DiffBlock!
     assert.equal(find(tail.view, primitives.DiffBlock), undefined, 'turnTail must NOT auto-expand inline DiffBlock');
@@ -275,6 +275,13 @@ export async function run({ test, tmpRoot, REPO_ROOT }) {
     assert.equal(hidden.type, 'span');
     assert.equal(hidden.props.hidden, true);
 
+    const disabled = render(tools.ExternalTurnTailView, {
+      ...tailProps, useShowCodeDiff: (select) => select(false),
+    }).view;
+    assert.equal(disabled.type, 'span', 'Turning off the DSH coding view hides external change cards');
+    assert.equal(disabled.props.hidden, true, 'File link routing stays mounted');
+    assert.equal(card.props['data-turn-card'], '');
+
     // 4. Right Sidebar ExternalChangesReviewTab (Menu + Split/Unified + Wrap + Open whole file)
     const reviewStoreSpec = tools.createReviewStore();
     const reviewStoreState = reviewStoreSpec.init();
@@ -287,7 +294,11 @@ export async function run({ test, tmpRoot, REPO_ROOT }) {
       useSessions,
       useStore: (sel) => sel(reviewStoreState),
       actions: reviewActions,
-      useTurnChanges: (sel) => sel(turnChanges.state.getSnapshot()),
+      observeTools: (coords, onTools) => {
+        assert.deepEqual(coords, { sessionId: 'session-demo', turn: 5 });
+        onTools(useTurnTools(String(coords.turn)));
+        return () => {};
+      },
       useTabInfo: () => ({
         tab: {
           id: 'tab-review-1',
@@ -317,6 +328,58 @@ export async function run({ test, tmpRoot, REPO_ROOT }) {
       addr: 'dsh-resource://file/session/session-demo/a.ts',
       opts: { params: { line: 10 } },
     });
+
+    // Replaying the same totals with different text must refresh the exact child tab.
+    const subscriptions = new Set();
+    const chatListeners = new Set();
+    let released = 0;
+    let data = [node.data];
+    const observe = (listeners) => (listener) => {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    };
+    const source = { getSnapshot: () => data, subscribe: observe(subscriptions) };
+    let chatSnapshot;
+    const chat = { getSnapshot: () => chatSnapshot, subscribe: observe(chatListeners) };
+    const binding = {};
+    const sessions = { retain(id, opts) {
+      assert.equal(id, 'child');
+      assert.equal(opts.facets.conversation, true);
+      return { binding, release() { released++; } };
+    } };
+    const conversation = { binding(ref) {
+      assert.equal(ref, binding);
+      return { target(kind) { assert.equal(kind, 'chat'); return chat; } };
+    } };
+    const updates = [];
+    const stop = tools.observeTurnTools(sessions, conversation, { sessionId: 'child', turn: 9 }, (rows) => updates.push(rows));
+    chatSnapshot = { nodes: { turnDataSource(turn, kind) {
+      assert.equal(turn, 9);
+      assert.equal(kind, tools.EXT_TOOL_NODE_KIND);
+      return source;
+    } } };
+    for (const fn of chatListeners) fn();
+    assert.equal(updates[0], data);
+    data = [{ ...node.data, diffs: [{ ...diff, unifiedDiff: diff.unifiedDiff.replace('next', 'last') }] }];
+    for (const fn of subscriptions) fn();
+    for (const fn of chatListeners) fn();
+    assert.equal(updates.length, 2);
+    assert.match(updates[1][0].diffs[0].unifiedDiff, /last/);
+    chatSnapshot = undefined;
+    for (const fn of chatListeners) fn();
+    assert.deepEqual(updates[2], []);
+    stop();
+    assert.equal(released, 1);
+    assert.equal(subscriptions.size + chatListeners.size, 0);
+    const missing = [];
+    tools.observeTurnTools(sessions, {
+      binding() { throw new Error('Inactive session'); },
+    }, { sessionId: 'child', turn: 9 }, (rows) => missing.push(rows));
+    tools.observeTurnTools({
+      retain() { throw new Error('Archived session'); },
+    }, conversation, { sessionId: 'child', turn: 9 }, (rows) => missing.push(rows));
+    assert.deepEqual(missing, [[], []]);
+    assert.equal(released, 2);
 
     // 5. Unapplied edits excluded from turnTail; DisclosureRow ExternalToolNodeView renders DiffBlock/TerminalBlock/ReadBlock cleanly
     currentTurn = 6;
@@ -683,6 +746,7 @@ export async function run({ test, tmpRoot, REPO_ROOT }) {
 
     const registeredSlots = [];
     const registeredTabs = [];
+    const codingView = { getSnapshot: () => true, subscribe: () => () => {} };
     const injectedDeps = [];
     const registeredConvEvents = [];
     let disposeCapture;
@@ -696,7 +760,15 @@ export async function run({ test, tmpRoot, REPO_ROOT }) {
       },
       inject(deps, cb) {
         injectedDeps.push([...deps]);
-        if (deps.includes('uiConversation')) {
+        if (deps.includes('configForms')) {
+          cb({
+            slots: mockCtx.slots,
+            configForms: { developerTools: { enabled: codingView } },
+            uiConversation: { binding: (id) => ({ target: (target) => ({
+              getSnapshot: () => ({ nodes: { turnDataSource: (turn, kind) => ({ id, target, turn, kind }) } }),
+            }) }) },
+          });
+        } else if (deps.includes('uiConversation')) {
           cb({
             uiConversation: {
               events: {
@@ -747,14 +819,19 @@ export async function run({ test, tmpRoot, REPO_ROOT }) {
     const toolRow = registeredSlots.find(({ meta }) => meta.name === 'conversation.chat.node');
     assert.equal(tail.meta.id, 'dsh-multi-agent-turn-tail');
     assert.equal(tail.meta.order, 20);
-    assert.equal(toolRow.meta.inject().fileLinks, tail.meta.inject().fileLinks);
+    const injected = tail.meta.inject('test-session');
+    assert.equal(toolRow.meta.inject().fileLinks, injected.fileLinks);
+    assert.equal(injected.hooks.showCodeDiff, codingView);
+    assert.deepEqual(injected.keyedHooks.turnTools('7'), {
+      id: 'test-session', target: 'chat', turn: 7, kind: 'ext-tool-call',
+    });
     assert.ok(slotNames.includes('sidebar.workspaces.directoryFlow'));
     assert.ok(slotNames.includes('conversation.hero.workspace.directoryFlow'));
     assert.ok(slotNames.includes('workspace.picker.directoryFlow'));
     assert.ok(slotNames.includes('conversation.input.dock'));
     assert.equal(registeredConvEvents.length, 1);
     assert.deepEqual(Object.keys(registeredConvEvents[0].match), [EXTERNAL_TOOL_EVENT_TYPE]);
-    assert.deepEqual([...captureListeners], [tail.meta.inject().fileLinks.onClick]);
+    assert.deepEqual([...captureListeners], [injected.fileLinks.onClick]);
     disposeCapture();
     assert.equal(captureListeners.size, 0);
 
@@ -914,6 +991,7 @@ export async function run({ test, tmpRoot, REPO_ROOT }) {
     const probes = [];
     const opened = [];
     let childReady = false;
+    const refreshes = [];
     let toolInjection;
     let stream;
     let plugin;
@@ -1123,14 +1201,14 @@ export async function run({ test, tmpRoot, REPO_ROOT }) {
           },
           sessions: {
             list: {
-              getSnapshot: () => ({ byId: childReady ? { child: { projectionValues: { subagent: { label: '[BTW] Ready child' } } } } : {} }),
+              getSnapshot: () => ({ byId: childReady ? { child: { projectionValues: { subagent: { label: '[BTW] Ready child' } } } } : { child: { displayTitle: 'Workspace directory', projectionValues: {} } } }),
               subscribe(listener) {
                 sidebarListeners.add(listener);
                 return () => sidebarListeners.delete(listener);
               },
             },
-            refreshSubagents: async () => {},
-            refreshProjections: async () => {},
+            refresh: async () => { refreshes.push('list'); },
+            refreshProjections: async (id) => { refreshes.push(id); },
           },
           sidebarRight: { openResource: (address) => opened.push(address) },
           sidebarRightTabs: { register: () => () => {} },
@@ -1148,10 +1226,18 @@ export async function run({ test, tmpRoot, REPO_ROOT }) {
 
     const dock = mount(registered.get('conversation.input.dock'));
     const dockProps = {
-      sessionId: 'side',
-      sessions: { subagentAddress: () => ({ parentSessionId: 'parent' }) },
-      btwClient: { isKnownBtwNode: () => true, sendBackBtwNode: async () => {} },
+      session: { sessionId: 'side', running: false, subagent: { address: { parentSessionId: 'parent' } } },
+      useProjection: (key) => key === 'subagent' ? { label: '[BTW] Test' } : 'Renamed',
+      btwClient: { sendBackBtwNode: async () => {} },
     };
+    assert.equal(dock.render({
+      ...dockProps, useProjection: (key) => key === 'subagent' ? { label: 'Ordinary child' } : '[BTW] Renamed',
+    }), null);
+    assert.equal(dock.render({ ...dockProps, session: { sessionId: 'root', subagent: null } }), null);
+    const activeDock = dock.render({ ...dockProps, session: { ...dockProps.session, running: true } });
+    for (const key of ['fill', 'sendback', 'promote']) {
+      assert.equal(find(activeDock, ({ props }) => props['data-dab-btw-' + key]).props.disabled, true);
+    }
     const send = async () => {
       find(dock.render(dockProps), ({ props }) => props['data-dab-btw-sendback']).props.onClick();
       await flush();
@@ -1470,7 +1556,7 @@ export async function run({ test, tmpRoot, REPO_ROOT }) {
       [{ name: 'tool', label: 'Custom operation' }, 'Custom operation'],
     ]) {
       const row = mount(toolRow);
-      const props = { node: { data: { label: '工具调用', ...data } } };
+      const props = { node: { data: { label: '工具调用', ...data } }, useDisclosure: () => ({ expanded: false, toggle() {} }) };
       const getTitle = (tree) => find(tree, ({ type }) => type === mockPrimitives.DisclosureRow).props.title;
       const rendered = row.render(props);
       assert.equal(getTitle(rendered), label);
@@ -1553,7 +1639,8 @@ export async function run({ test, tmpRoot, REPO_ROOT }) {
     emit();
     assert.equal(sidebarListeners.size, 1);
     assert.equal(schedules.size, 1);
-    assert.equal(intervals.size, 1);
+    assert.equal(intervals.size, 0);
+    assert.deepEqual(refreshes, ['list', 'parent', 'child']);
     childReady = true;
     for (const listener of sidebarListeners) listener();
     assert.equal(opened.length, 1);
@@ -1562,11 +1649,12 @@ export async function run({ test, tmpRoot, REPO_ROOT }) {
     assert.equal(schedules.size, 0);
     assert.equal(intervals.size, 0);
     const spawnRow = mount(toolRow);
-    const spawnTree = spawnRow.render({ ...toolInjection, sessionId: 'tool-parent', node: {
+    const spawnTree = spawnRow.render({ ...toolInjection, useDisclosure: () => ({ expanded: false, toggle() {} }), sessionId: 'tool-parent', node: {
       data: { name: 'dsh_spawn_subagent', status: 'completed', output: '{"ok":true,"childId":"child"}' },
     } });
     find(spawnTree, ({ type }) => type === mockPrimitives.DisclosureRow).props.headerAccessory.props.onClick({ stopPropagation() {} });
     assert.equal(opened.length, 2);
+    assert.equal(refreshes.length, 3, 'A known child needs no catalog refresh');
     assert.match(opened[1], /subagentchat\/session\/child/);
     assert.equal(new URL(opened[1]).searchParams.get('parent'), 'tool-parent');
     spawnRow.dispose();

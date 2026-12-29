@@ -1536,6 +1536,7 @@ export async function run({ test, tmpRoot, REPO_ROOT, mountTestPlugin }) {
         // 2. Tool row preserves target command even when failed with error
         const toolView = slots.get('conversation.chat.node').comp;
         const failedTree = toolView({
+          useDisclosure: () => ({ expanded: false, toggle() {} }),
           node: {
             data: {
               callId: 't-err',
