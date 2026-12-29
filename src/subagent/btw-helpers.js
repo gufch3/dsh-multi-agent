@@ -273,53 +273,35 @@ export function makeSubagentLabel(target, label, prompt, hostBadge = '', targetT
   return `${prefix} ${base}`;
 }
 
-/**
- * Suppress DSH's automatic `subagent-settled` / `subagent-report` wakeups on
- * the parent agent ONLY when the sender is a `[BTW]` child node.
- */
-export function installParentBtwSettlementGuard({
-  parentAgent,
-  guardedParents,
-  guardedParentRestorers,
-  isBtwChild,
-}) {
-  if (!parentAgent || typeof parentAgent !== 'object') return;
-  if (guardedParents.has(parentAgent)) return;
-
-  const shouldSuppress = (input) => {
-    const src = input?.source;
-    if (!src || (src.kind !== 'subagent-settled' && src.kind !== 'subagent-report')) {
-      return false;
-    }
-    const senderId = String(src.senderSessionId || '');
-    return Boolean(senderId && isBtwChild(senderId));
-  };
-
-  const originals = {};
+// DSH restores a cold child with parent delivery. Filter only automatic
+// notifications from the affected runs, and leave later plugin hooks intact.
+export function installParentBtwSettlementGuard(parent, runs) {
+  const restorers = [];
   for (const method of ['followup', 'steer', 'inject']) {
-    if (typeof parentAgent[method] !== 'function') continue;
-    const orig = parentAgent[method];
-    originals[method] = orig;
-    parentAgent[method] = function wrappedBtwGuard(input, ...rest) {
-      if (shouldSuppress(input)) return;
-      return orig.call(this, input, ...rest);
-    };
+    const original = parent[method];
+    if (typeof original !== 'function') continue;
+    const own = Object.hasOwn(parent, method);
+    function wrappedBtwGuard(input, ...rest) {
+      const source = input?.source;
+      if ((source?.kind === 'subagent-settled' || source?.kind === 'subagent-report')
+          && runs.has(source.senderSessionId)) return;
+      return original.call(this, input, ...rest);
+    }
+    try {
+      parent[method] = wrappedBtwGuard;
+      restorers.push(() => {
+        if (parent[method] !== wrappedBtwGuard) return;
+        if (own) parent[method] = original;
+        else delete parent[method];
+      });
+    } catch {}
   }
-
-  const restore = () => {
-    for (const [method, orig] of Object.entries(originals)) {
-      try {
-        if (parentAgent[method]?.name === 'wrappedBtwGuard') {
-          parentAgent[method] = orig;
-        }
-      } catch {}
+  return () => {
+    runs.clear();
+    for (const restore of restorers) {
+      try { restore(); } catch {}
     }
   };
-  guardedParents.set(parentAgent, restore);
-  const parentId = String(parentAgent?.id || parentAgent?.session?.id || '');
-  if (parentId) {
-    guardedParentRestorers.set(parentId, restore);
-  }
 }
 
 export async function readChildSessionTurns({ childId, agents, sessionPersistence, activations }) {

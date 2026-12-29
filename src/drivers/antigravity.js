@@ -1739,7 +1739,7 @@ export class AntigravityDriver {
 
   async *stream(options) {
     if (options.purpose) {
-      yield* streamAuxiliary(options, 'Antigravity', 'Antigravity 对话');
+      yield* streamAuxiliary(options, 'Antigravity', 'Antigravity 对话', this.ctx);
       return;
     }
 
@@ -1946,14 +1946,6 @@ export class AntigravityDriver {
             this.availableCommands = update.availableCommands;
             try {
               this.onAvailableCommands?.(update.availableCommands);
-            } catch {}
-          } else if (kind === 'session_info_update' && update?.title && agent?.session && !ensured.isBtwNode && !this.subagentBridge?.isManagedChild?.(dshSessionId)) {
-            try {
-              const titleSvc = this.ctx?.get?.('sessionTitle');
-              const rawTitle = typeof update.title === 'string' ? update.title.trim() : '';
-              if (titleSvc?.rename && rawTitle) {
-                titleSvc.rename(agent.session, rawTitle);
-              }
             } catch {}
           } else if (kind === 'tool_call' || kind === 'tool_call_update') {
             const trustedAction = extractTrustedDshMcpAction(update);

@@ -1678,10 +1678,11 @@ export async function run({ test, tmpRoot, REPO_ROOT, mountTestPlugin }) {
       'IconPlusOutlineRegular', 'IconQuestionOutlineRegular', 'IconRefreshOutlineRegular',
       'IconSearchOutlineRegular', 'IconSparkleRegular', 'IconUsersOutlineRegular', 'IconWrapFillRegular',
       'Input', 'Menu', 'Modal', 'PathLabel', 'Pill', 'ReadBlock', 'SearchBlock', 'Switch', 'Tag',
-      'TerminalBlock', 'TextShimmer', 'Tooltip', 'WebBlock', 'languageForPath', 'useClipboardCopy',
+      'TerminalBlock', 'TextShimmer', 'Toast', 'Tooltip', 'WebBlock', 'languageForPath', 'useClipboardCopy',
       'useCodeHighlighter', 'writeClipboard',
     ]);
-    const liveUiPrimitivesDir = path.join(REPO_ROOT, '.local', 'deepseek-harness', 'packages', 'client', 'ui-primitives', 'src');
+    const uiSrc = path.join(REPO_ROOT, '.local', 'deepseek-harness', 'packages', 'client', 'ui-primitives', 'src');
+    const liveUiPrimitivesDir = fs.existsSync(path.join(uiSrc, 'client', 'index.ts')) ? path.join(uiSrc, 'client') : uiSrc;
     let allowedUiExports = VERIFIED_UI_PRIMITIVES_EXPORTS;
     if (fs.existsSync(path.join(liveUiPrimitivesDir, 'index.ts'))) {
       const liveExports = new Set();

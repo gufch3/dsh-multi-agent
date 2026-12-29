@@ -1032,19 +1032,6 @@ window.__ModuleLoader__.load({
           gap: 6px;
           min-width: 0;
         }
-        .dab-btw-dock-msg {
-          font-size: 11.5px;
-          white-space: nowrap;
-          overflow: hidden;
-          text-overflow: ellipsis;
-          max-width: 200px;
-        }
-        .dab-btw-dock-msg-ok {
-          color: var(--dsw-alias-state-success-primary);
-        }
-        .dab-btw-dock-msg-err {
-          color: var(--dsw-alias-state-error-primary);
-        }
         .dab-btw-dock-actions {
           display: inline-flex;
           align-items: center;
@@ -6539,7 +6526,7 @@ window.__ModuleLoader__.load({
       const React = require('react');
       const jsx = require('react/jsx-runtime');
       const { useState, useEffect, useCallback, useMemo, useRef } = React;
-      const { Button, Tag } = require('@deepseek-ai/dsh-client-ui-primitives');
+      const { Button, Tag, Toast } = require('@deepseek-ai/dsh-client-ui-primitives');
       const { apiCall, copyToClipboard } = require('./api.cjs');
       const { t, useBridgeI18n, localizedError, translateMessage } = require('./i18n.cjs');
 
@@ -6692,15 +6679,7 @@ window.__ModuleLoader__.load({
         const [remoteInfo, setRemoteInfo] = useState(null);
         const [busyAction, setBusyAction] = useState('');
         const [feedback, setFeedback] = useState(null);
-        const toastTimer = useRef(null);
-        const toastMounted = useRef(false);
-        useEffect(() => {
-          toastMounted.current = true;
-          return () => {
-            toastMounted.current = false;
-            clearTimeout(toastTimer.current);
-          };
-        }, []);
+        const feedbackId = useRef(0);
         const checkedRef = useRef('');
 
         useEffect(() => {
@@ -6758,12 +6737,8 @@ window.__ModuleLoader__.load({
         );
 
         const showToast = useCallback((kind, message) => {
-          if (!toastMounted.current) return;
-          clearTimeout(toastTimer.current);
-          setFeedback({ kind, message });
-          toastTimer.current = setTimeout(() => setFeedback(null), 3200);
-        }, []);
-        const feedbackText = feedback ? translateMessage(feedback.message) : '';
+          setFeedback({ kind, message, sessionId, id: ++feedbackId.current });
+        }, [sessionId]);
 
         const parentSessionId = String(
           subagentAddr?.parentSessionId || summary?.parentId || remoteInfo?.parentSessionId || ''
@@ -6859,13 +6834,12 @@ window.__ModuleLoader__.load({
                 className: 'dab-btw-dock-left',
                 children: [
                   jsx.jsx(Tag, { tone: 'neutral', children: t('btw.branchBadge') }),
-                  feedback && jsx.jsx('span', {
-                    role: feedback.kind === 'err' ? 'alert' : 'status',
-                    'aria-live': 'polite',
-                    className: 'dab-btw-dock-msg ' + (feedback.kind === 'ok' ? 'dab-btw-dock-msg-ok' : 'dab-btw-dock-msg-err'),
-                    title: feedbackText,
-                    children: feedbackText,
-                  }),
+                  feedback && feedback.sessionId === sessionId && jsx.jsx(Toast, {
+                    text: translateMessage(feedback.message),
+                    tone: feedback.kind === 'ok' ? 'success' : undefined,
+                    holdMs: feedback.kind === 'err' ? 5000 : undefined,
+                    onDone: () => setFeedback(null),
+                  }, feedback.id),
                 ],
               }),
               jsx.jsxs('div', {

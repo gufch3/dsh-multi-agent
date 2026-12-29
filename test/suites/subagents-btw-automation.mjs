@@ -411,6 +411,7 @@ export async function run({ test, tmpRoot, bridgeRpc }) {
     cmdBridge.syncAgent(parentAgent, 'external-agent');
 
     try {
+      const originalFollowup = parentAgent.followup;
       // /btw spawns native child node with CLEAN prompt (no XML wall in user bubble!) and emits open-subagent SSE
       const btwRes = await registeredCmds.get('btw').handler({
         agent: parentAgent,
@@ -426,9 +427,8 @@ export async function run({ test, tmpRoot, bridgeRpc }) {
       assert.equal(subBridge.isBtwChild(childId), true);
       assert.equal(sseEvents.some((e) => e.type === 'open-subagent' && e.childId === childId && e.parentSessionId === 'main-sess-1'), true);
 
-      // Settlement guard suppresses automatic `subagent-settled` wakeups from `[BTW]` children
-      // while allowing normal subagents and explicit user followups through untouched
-      parentAgent.followup({ source: { kind: 'subagent-settled', senderSessionId: childId }, content: [{ type: 'text', text: 'leaked btw' }] });
+      assert.equal(startedSpecs[0].delivery, 'caller');
+      assert.equal(parentAgent.followup, originalFollowup);
       assert.equal(parentFollowups.length, 0);
       parentAgent.followup({ source: { kind: 'subagent-settled', senderSessionId: 'normal-subagent-99' }, content: [{ type: 'text', text: 'normal done' }] });
       assert.equal(parentFollowups.length, 1);
@@ -2169,19 +2169,46 @@ export async function run({ test, tmpRoot, bridgeRpc }) {
       assert.equal(parentFollowups.length, followupsBeforeWait + 1);
       assert.equal(parentFollowups.at(-1)?.source?.senderSessionId, slowChild.childId);
 
-      // 6. /btw stays delivery: 'caller' and suppressed by installParentBtwSettlementGuard
+      // 6. Native caller delivery on spawn, scoped protection on cold resume.
+      const original = parentAgent.followup;
       const btwRes = await bridge.spawnBtwNode(parentAgent.id, {
         question: 'quick side question',
         target: 'codex',
         explicitTarget: true,
       });
       assert.equal(activationsStarted.at(-1)?.delivery, 'caller');
+      assert.equal(parentAgent.followup, original);
+      const another = await bridge.spawnBtwNode(parentAgent.id, {
+        question: 'second question', target: 'codex', explicitTarget: true,
+      });
+      const first = { id: btwRes.childId, parentSessionId: parentAgent.id, runId: 'r1' };
+      const second = { ...first, id: another.childId, runId: 'r2' };
+      bridge.beginBtwResume({ ...first, id: slowChild.childId });
+      assert.equal(parentAgent.followup, original);
+      bridge.beginBtwResume(first);
+      const wrapped = parentAgent.followup;
+      assert.notEqual(wrapped, original);
+      bridge.beginBtwResume(second);
+      bridge.endBtwResume({ ...first, runId: 'stale' });
+      assert.equal(parentAgent.followup, wrapped);
       const countBeforeBtw = parentFollowups.length;
       parentAgent.followup({
         content: [{ type: 'text', text: 'should be blocked' }],
         source: { kind: 'subagent-settled', senderSessionId: btwRes.childId },
       });
       assert.equal(parentFollowups.length, countBeforeBtw);
+      bridge.endBtwResume(first);
+      parentAgent.followup({ source: { kind: 'subagent-report', senderSessionId: second.id } });
+      assert.equal(parentFollowups.length, countBeforeBtw);
+      parentAgent.followup({ source: { kind: 'subagent-report', senderSessionId: first.id } });
+      parentAgent.followup({ source: { kind: 'subagent-settled', senderSessionId: slowChild.childId } });
+      parentAgent.followup({ source: { kind: 'user', senderSessionId: second.id } });
+      assert.equal(parentFollowups.length, countBeforeBtw + 3);
+      bridge.endBtwResume(second);
+      assert.equal(parentAgent.followup, original);
+      bridge.beginBtwResume(first);
+      bridge.cleanupParent(parentAgent.id);
+      assert.equal(parentAgent.followup, original);
     } finally {
       await bridge.dispose();
       await authManager.dispose();

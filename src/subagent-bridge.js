@@ -99,8 +99,7 @@ export class SubagentBridge {
     this.activations = new Map(); // childId -> record
     this.btwNodes = new Map(); // childId -> BTW child metadata
     this.promotedSessions = new Map(); // newStandaloneId -> { sourceSessionId, sourceLink, sourceBtwMeta, sourceRouteOverride, createdAt }
-    this.guardedParents = new WeakMap(); // parentAgent -> restore()
-    this.guardedParentRestorers = new Map(); // parentSessionId -> restore()
+    this.btwResumeGuards = new Map(); // parentSessionId -> { runs, restore }
     this.remotePorts = new Map(); // `${hostId}:${engine}` -> allocated remote loopback port
     this.lastRegisteredParentByHostEngine = new Map(); // `${hostId}:${engine}` -> dshSessionId
     this.automation = new NativeAutomationBridge({
@@ -111,21 +110,27 @@ export class SubagentBridge {
     });
   }
 
-  /**
-   * Suppress DSH's automatic `subagent-settled` / `subagent-report` wakeups on
-   * the parent agent ONLY when the sender is a `[BTW]` child node.
-   * This guarantees multi-turn follow-ups inside a right-sidebar `[BTW]` tab
-   * never pollute or trigger turns in the main conversation unless the user
-   * explicitly clicks "填入原对话" / "直接发回" or runs `/btw-back`.
-   * Normal (non-BTW) subagents are completely unaffected.
-   */
-  installParentBtwSettlementGuard(parentAgent) {
-    installParentBtwSettlementGuard({
-      parentAgent,
-      guardedParents: this.guardedParents,
-      guardedParentRestorers: this.guardedParentRestorers,
-      isBtwChild: (senderId) => this.isBtwChild(senderId),
-    });
+  beginBtwResume({ id, runId, parentSessionId }) {
+    if (!runId || !parentSessionId || this.getBtwChildMeta(id)?.parentSessionId !== parentSessionId) return;
+    let guard = this.btwResumeGuards.get(parentSessionId);
+    if (!guard) {
+      const parent = this.ctx?.agents?.get?.(parentSessionId);
+      if (!parent || parent.session?.header?.origin === 'subagent') return;
+      const runs = new Map();
+      guard = { runs, restore: installParentBtwSettlementGuard(parent, runs) };
+      this.btwResumeGuards.set(parentSessionId, guard);
+    }
+    guard.runs.set(id, runId);
+  }
+
+  endBtwResume({ id, runId, parentSessionId }) {
+    const guard = this.btwResumeGuards.get(parentSessionId);
+    if (!guard || !runId || guard.runs.get(id) !== runId) return;
+    guard.runs.delete(id);
+    if (!guard.runs.size) {
+      guard.restore();
+      this.btwResumeGuards.delete(parentSessionId);
+    }
   }
 
   getRemoteMcpBridgeSource() {
@@ -1772,7 +1777,6 @@ export class SubagentBridge {
     if (routeOverrideEntry) {
       this.sessionRouteOverrides.set(childId, routeOverrideEntry);
     }
-    this.installParentBtwSettlementGuard(parent);
 
     const localBtwCwdOverride = route.isOverride && !route.isRemote && route.cwd ? route.cwd : '';
     let activation;
@@ -2020,11 +2024,8 @@ export class SubagentBridge {
   cleanupParent(parentSessionId) {
     const pid = String(parentSessionId || '');
     if (!pid) return;
-    const restore = this.guardedParentRestorers.get(pid);
-    if (restore) {
-      try { restore(); } catch {}
-      this.guardedParentRestorers.delete(pid);
-    }
+    this.btwResumeGuards.get(pid)?.restore();
+    this.btwResumeGuards.delete(pid);
     for (const [k, v] of [...this.lastRegisteredParentByHostEngine.entries()]) {
       if (v === pid) this.lastRegisteredParentByHostEngine.delete(k);
     }
@@ -2046,10 +2047,8 @@ export class SubagentBridge {
   async dispose() {
     this._disposed = true;
     try { this.automation?.dispose?.(); } catch {}
-    for (const restore of [...this.guardedParentRestorers.values()]) {
-      try { restore(); } catch {}
-    }
-    this.guardedParentRestorers.clear();
+    for (const guard of this.btwResumeGuards.values()) guard.restore();
+    this.btwResumeGuards.clear();
     this.lastRegisteredParentByHostEngine.clear();
     for (const rec of this.activations.values()) {
       try { rec.abortController?.abort(); } catch {}

@@ -282,13 +282,13 @@ function localCheckpoint(messages, maxTokens) {
   return selected.size ? heading + [...selected.keys()].sort((a, b) => a - b).map(i => selected.get(i)).join('') : '';
 }
 
-export function* streamAuxiliary({ purpose, messages = [], maxTokens, signal }, engineName, fallback) {
+export function* streamAuxiliary({ purpose, sessionId, messages = [], maxTokens, signal }, engineName, fallback, ctx) {
   if (signal?.aborted) {
     yield { type: 'finish', reason: { kind: 'aborted', failure: { code: 'ABORTED', message: 'Cancelled' } } };
     return;
   }
   const kind = String(purpose).trim().toLowerCase();
-  const text = kind === 'session-title' ? extractPurposeTitle(messages, fallback)
+  const text = kind === 'session-title' ? sessionTitle(ctx, sessionId) || extractPurposeTitle(messages, fallback)
     : kind === 'compaction' ? localCheckpoint(messages, maxTokens) : '';
   if (!text) {
     const message = kind === 'compaction'
@@ -303,46 +303,33 @@ export function* streamAuxiliary({ purpose, messages = [], maxTokens, signal }, 
   yield { type: 'finish', reason: { kind: 'stop' } };
 }
 
-export function extractPurposeTitle(messages = [], fallback = 'Antigravity 对话') {
-  const unwrapJsonText = (raw) => {
-    const s = String(raw || '').trim();
-    if (!s || (s[0] !== '[' && s[0] !== '{')) return s;
-    try {
-      const parsed = JSON.parse(s);
-      if (Array.isArray(parsed)) {
-        for (const item of parsed) {
-          const t = typeof item === 'string'
-            ? item
-            : (item?.text || item?.content || '');
-          if (typeof t === 'string' && t.trim()) return t.trim();
-        }
-      } else if (parsed && typeof parsed === 'object') {
-        const t = parsed.title || parsed.text || parsed.content || '';
-        if (typeof t === 'string' && t.trim()) return t.trim();
-      }
-    } catch {}
-    return s;
-  };
+// DSH prepares a title before asking the auxiliary model. Keep that title
+// when this driver is the selected route, without opening an external thread.
+function sessionTitle(ctx, sessionId) {
+  if (!sessionId) return;
+  const session = ctx?.get?.('sessions')?.get?.(sessionId) || ctx?.agents?.get?.(sessionId)?.session;
+  if (session) return ctx?.get?.('sessionTitle')?.get?.(session)?.title;
+}
 
-  let title = '';
-  for (const m of messages) {
-    if (m?.role !== 'user') continue;
-    const txt =
-      typeof m.content === 'string'
-        ? m.content
-        : Array.isArray(m.content)
-          ? m.content.filter((b) => b?.type === 'text').map((b) => b.text).join('\n')
-          : '';
-    if (!txt) continue;
-    const lines = txt.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-    const nonMeta = lines.filter((l) => !/^(Generate|Return|Output|Rules|Format|Title|System|<\/?)/i.test(l));
-    const rawCandidate = nonMeta[nonMeta.length - 1] || '';
-    const candidate = unwrapJsonText(rawCandidate).replace(/\s+/g, ' ').trim();
-    if (candidate && !/^Generate the session/i.test(candidate)) {
-      title = candidate.replace(/^["'`「『]+|["'`」』]+$/g, '').slice(0, 28);
-    }
+export function extractPurposeTitle(messages = [], fallback = 'Antigravity 对话') {
+  const user = messages.findLast((m) => m?.role === 'user');
+  const line = contentText(user?.content).trim().split(/\r?\n/).at(-1).trim();
+  let text = line;
+  if (line.startsWith('[') || line.startsWith('{')) {
+    try {
+      const data = JSON.parse(line);
+      const items = Array.isArray(data) ? data : data.messages;
+      text = data.currentTitle || data.title || data.text || data.content;
+      if (!text && Array.isArray(items)) {
+        for (const item of items) {
+          text = typeof item === 'string' ? item : item?.text || item?.content;
+          if (typeof text === 'string' && text.trim()) break;
+        }
+      }
+    } catch { return fallback; }
   }
-  return title || fallback;
+  if (typeof text !== 'string' || /^(Generate|Update) the session title/i.test(text)) return fallback;
+  return Array.from(text.replace(/\s+/g, ' ').trim()).slice(0, 28).join('') || fallback;
 }
 
 /** Visible user/assistant turns of a DSH session: read from `session.deriveMessages()`, else `snapshotEvents()`. */

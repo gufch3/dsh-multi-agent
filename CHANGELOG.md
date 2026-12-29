@@ -3,21 +3,27 @@
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与 [语义化版本](https://semver.org/lang/zh-CN/) 规范。  
 This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.1.5] - 2026-12-28
+## [0.1.5] - 2026-12-29
 
 ### 中文
 
 #### 长对话和模型切换
 - 从 Codex 或 Antigravity 切到 DeepSeek 补充要求，再切回原线程时，插件会补上中间的对话。DSH 压缩过的历史随交接内容传递，避免把旧摘要当作新指令。
 - Antigravity 支持在下一轮开始前自动执行 `/compact`。可在「设置 → 外部 Agent」关闭或调整阈值。连续提问时，压缩判断优先采用引擎报告的上下文占用，缺少该数据时采用最近一次请求的输入量。
-- 两个引擎都将标题与压缩请求分开处理。生成本地交接摘录时不会启动新的外部对话。
+- Codex 和 Antigravity 优先沿用 DSH 会话标题。Antigravity 的自动标题不会覆盖手动改名。
+
+#### 旁问
+- 新建 `/btw` 旁问时由 DSH 处理结果。恢复旁问后继续追问，主对话会保持安静。填入和发回的操作结果用 DSH 原生通知显示。
 
 ### English
 
 #### Long conversations and model switching
 - When you switch to DeepSeek and back, Codex and Antigravity receive the intervening turns. DSH checkpoints stay in the conversation history, separate from the new prompt.
 - Antigravity can run `/compact` before the next turn. Change the threshold or disable it in Settings → External Agents. After follow-up questions, the threshold uses reported context occupancy or the latest prompt size.
-- Both engines handle titles and compaction separately. Local handoff excerpts require no extra external conversation.
+- Codex and Antigravity reuse DSH session titles. Antigravity no longer overwrites manual renames.
+
+#### Side conversations
+- DSH handles delivery for new `/btw` conversations. Follow-ups in a resumed conversation stay out of the main chat. Insert and send actions use native DSH notifications.
 
 ## [0.1.4] - 2026-12-19
 

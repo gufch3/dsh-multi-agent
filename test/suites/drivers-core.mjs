@@ -129,8 +129,10 @@ export async function run({ test, tmpRoot, REPO_ROOT }) {
         };
         const route = { ok: true, host: store.getLocalHost(), hostId: 'local', cwd, label: 'Demo', isRemote };
         const Driver = isAcp ? AntigravityDriver : CodexDriver;
+        const renames = [];
         const driver = new Driver({
           ctx: { agents: new Map([[sessionId, { session }]]),
+            get: (key) => key === 'sessionTitle' ? { rename: (_, title) => renames.push(title) } : undefined,
             agentPresets: { presetForSession: () => store.getPresetId() } },
           logger: { warn() {} },
           store,
@@ -151,6 +153,8 @@ export async function run({ test, tmpRoot, REPO_ROOT }) {
             client: {
               setUpdateListener(_id, handler) { listen = handler; },
               async prompt() {
+                listen({ sessionUpdate: 'session_info_update', title: 'Engine title' });
+                assert.deepEqual(renames, [], 'ACP cannot pin a DSH title');
                 listen({ sessionUpdate: 'usage_update', size: 220000 });
                 listen({ sessionUpdate: 'usage_update', size: 220000 });
                 assert.deepEqual(record(), [learned]);
@@ -251,6 +255,12 @@ export async function run({ test, tmpRoot, REPO_ROOT }) {
       ], 'Codex 对话'),
       '请只读运行 hostname 和 pwd'
     );
+    const update = (data) => extractPurposeTitle([{
+      role: 'user', content: 'Update the session title from this JSON object:\n' + JSON.stringify(data),
+    }], 'Codex 对话');
+    assert.equal(update({ currentTitle: '原会话', messages: [{ text: '补充' }] }), '原会话');
+    assert.equal(update({ messages: [{ text: '补充' }] }), '补充');
+    assert.equal(update({ messages: [] }), 'Codex 对话');
   });
 
   await test('AntigravityDriver asks for a `[BTW]` side session in its origin conversation and neutralizes slash commands', async () => {
@@ -2499,6 +2509,17 @@ export async function run({ test, tmpRoot, REPO_ROOT }) {
     };
 
     for (const [label, drv] of [['antigravity', agDriver], ['codex', cxDriver]]) {
+      const session = { id: 'native-title' };
+      const services = {
+        sessions: new Map([[session.id, session]]),
+        sessionTitle: { get: (s) => s === session ? { title: 'DSH 原标题' } : undefined },
+      };
+      drv.ctx.get = (key) => services[key];
+      const native = await drain(drv.stream({
+        purpose: 'session-title', sessionId: session.id,
+        messages: [{ role: 'user', content: 'Another title' }],
+      }));
+      assert.equal(native.find((c) => c.type === 'text-delta')?.text, 'DSH 原标题', label);
       const titleChunks = await drain(drv.stream({
         purpose: 'session-title',
         messages: [{ role: 'user', content: 'Fix compaction loop' }],

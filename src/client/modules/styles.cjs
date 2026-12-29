@@ -540,19 +540,6 @@ const CSS = `
     gap: 6px;
     min-width: 0;
   }
-  .dab-btw-dock-msg {
-    font-size: 11.5px;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    max-width: 200px;
-  }
-  .dab-btw-dock-msg-ok {
-    color: var(--dsw-alias-state-success-primary);
-  }
-  .dab-btw-dock-msg-err {
-    color: var(--dsw-alias-state-error-primary);
-  }
   .dab-btw-dock-actions {
     display: inline-flex;
     align-items: center;

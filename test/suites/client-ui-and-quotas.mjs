@@ -886,7 +886,8 @@ export async function run({ test, tmpRoot, REPO_ROOT }) {
     assert.match(uiSrc, /'aria-pressed'/);
     assert.match(uiSrc, /DisclosureRow/);
     assert.match(uiSrc, /Modal/);
-    assert.match(uiSrc, /'aria-live':\s*'polite'/);
+    // DSH Toast owns the alert role and live announcement.
+    assert.match(uiSrc, /jsx\.jsx\(Toast,/);
     assert.match(uiSrc, /:focus-visible/);
     assert.equal(/[💻🖥️📁✅❌📋🔧⏳]/u.test(uiSrc), false);
     assert.equal(runBuildClient({ checkOnly: true }).ok, true);
@@ -1017,7 +1018,7 @@ export async function run({ test, tmpRoot, REPO_ROOT }) {
         }
       },
     };
-    const js = (type, props) => ({ type, props });
+    const js = (type, props, key) => ({ type, props, key });
     const mockPrimitives = new Proxy({
       languageForPath: () => 'typescript',
       useCodeHighlighter: () => () => undefined,
@@ -1144,6 +1145,29 @@ export async function run({ test, tmpRoot, REPO_ROOT }) {
     assert.equal(registered.has('main'), false);
     assert.equal(registered.has('sidebar.panellist'), false);
     assert.equal(styleNodes.size, 1);
+
+    const dock = mount(registered.get('conversation.input.dock'));
+    const dockProps = {
+      sessionId: 'side',
+      sessions: { subagentAddress: () => ({ parentSessionId: 'parent' }) },
+      btwClient: { isKnownBtwNode: () => true, sendBackBtwNode: async () => {} },
+    };
+    const send = async () => {
+      find(dock.render(dockProps), ({ props }) => props['data-dab-btw-sendback']).props.onClick();
+      await flush();
+      return find(dock.render(dockProps), ({ type }) => type === mockPrimitives.Toast);
+    };
+    const success = await send();
+    assert.equal(success.props.text, 'Sent to the original conversation');
+    assert.equal(success.props.tone, 'success');
+    dockProps.btwClient.sendBackBtwNode = async () => { throw new Error('Parent unavailable'); };
+    const failure = await send();
+    assert.notEqual(failure.key, success.key);
+    assert.equal(failure.props.text, 'Parent unavailable');
+    assert.equal(failure.props.tone, undefined);
+    failure.props.onDone();
+    assert.equal(find(dock.render(dockProps), ({ type }) => type === mockPrimitives.Toast), undefined);
+    dock.dispose();
 
     const modal = registered.get('settings.section')();
     assert.equal(modal.props.variant, 'modal');

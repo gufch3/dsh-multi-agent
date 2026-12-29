@@ -968,7 +968,7 @@ export class CodexDriver {
 
   async *stream(options) {
     if (options.purpose) {
-      yield* streamAuxiliary(options, 'Codex', 'Codex 对话');
+      yield* streamAuxiliary(options, 'Codex', 'Codex 对话', this.ctx);
       return;
     }
 

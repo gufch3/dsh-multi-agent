@@ -358,6 +358,16 @@ function mountPlugin(ctx, config = {}, { detectRestartCapability, scheduleRestar
     }
   };
 
+  // New side conversations already use DSH's caller delivery. Only a cold
+  // resume loses that setting, and only until its settlement has been sent.
+  const resumedBtw = new Set();
+  ctx.on('subagent/start', (info) => {
+    if (info?.local && resumedBtw.delete(info.id)) subagentBridge.beginBtwResume(info);
+  });
+  ctx.on('subagent/end', (info) => {
+    if (info?.local) subagentBridge.endBtwResume(info);
+  });
+
   ctx.on('agent/created', (ev) => {
     try {
       const agent = ev?.agent || ev;
@@ -371,18 +381,13 @@ function mountPlugin(ctx, config = {}, { detectRestartCapability, scheduleRestar
       //    as a collapsed plugin context message before turn 1 claims input.
       const btwMeta = sid ? subagentBridge.getBtwChildMeta(sid) : null;
       const managedLabel = sid ? (btwMeta?.label || subagentBridge.getManagedChildLabel(sid)) : '';
-      if (managedLabel) {
+      if (managedLabel && ev?.source !== 'resume') {
         try {
           ctx.get?.('sessionTitle')?.rename?.(agent.session, managedLabel);
         } catch {}
       }
       if (btwMeta) {
-        // Lazily guard the origin parent agent only when a `[BTW]` child actually exists,
-        // leaving ordinary Standard-mode sessions completely untouched.
-        const parentAgent = btwMeta.parentSessionId ? ctx.agents?.get?.(btwMeta.parentSessionId) : null;
-        if (parentAgent && parentAgent.session?.header?.origin !== 'subagent') {
-          subagentBridge.installParentBtwSettlementGuard(parentAgent);
-        }
+        if (ev?.source === 'resume') resumedBtw.add(sid);
         // A side thread continues the origin conversation with the same permissions. DSH already delegates
         // the sandbox to a child session; this adds that conversation's preset with its approval policy.
         // Plan mode is not carried over: nothing inside a side thread can switch it off again.
@@ -452,6 +457,7 @@ function mountPlugin(ctx, config = {}, { detectRestartCapability, scheduleRestar
         commandsBridge.unbindAgent(agent);
         const sid = agent.id || agent.session?.id;
         if (sid) {
+          resumedBtw.delete(sid);
           subagentBridge.cleanupParent(sid);
         }
       }
